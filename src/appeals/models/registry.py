@@ -7,14 +7,32 @@ from contextlib import contextmanager
 
 from appeals.config import Settings
 from appeals.models.base import Method
+from appeals.models.embeddings import Embedder, FakeEmbedder
+from appeals.models.encoder import EncoderLR
 from appeals.models.keywords import Keywords
 from appeals.models.tfidf import TfidfLR
 from appeals.models.trivial import AllCB
 
 # Значение — фабрика `(settings=..., **параметры) -> Method`; класс, конструктор которого
 # принимает `settings=None`, сам является фабрикой.
-# Остальные методы (encoder_lr, llm_zero, llm_few, cascade, hybrid) регистрируются по мере реализации.
-_METHODS: dict[str, Callable[..., Method]] = {"all_cb": AllCB, "keywords": Keywords, "tfidf_lr": TfidfLR}
+# Остальные методы (llm_zero, llm_few, cascade, hybrid) регистрируются по мере реализации.
+
+
+def _encoder_lr(settings: Settings, **params) -> Method:
+    """Эмбеддер — подделка при `fake_backends`, иначе настоящий с кэшем в `<cache_dir>/embeddings`."""
+    if settings.fake_backends:
+        embedder = FakeEmbedder()
+    else:
+        embedder = Embedder(settings.embedder_path, settings.cache_dir / "embeddings")
+    return EncoderLR(embedder, **params)
+
+
+_METHODS: dict[str, Callable[..., Method]] = {
+    "all_cb": AllCB,
+    "keywords": Keywords,
+    "tfidf_lr": TfidfLR,
+    "encoder_lr": _encoder_lr,
+}
 
 
 class UnknownMethodError(KeyError):
