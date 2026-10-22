@@ -5,6 +5,15 @@ import pytest
 from appeals.config import ConfigError, load_settings
 
 
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    import os
+
+    for k in list(os.environ):
+        if k.startswith(("APPEALS_", "LLM_")) or k in ("EMBEDDER_PATH", "FORBIDDEN_PATTERNS_FILE"):
+            monkeypatch.delenv(k)
+
+
 def test_load_settings_reads_env(tmp_path, monkeypatch):
     monkeypatch.setenv("APPEALS_DATA_DIR", str(tmp_path))
     s = load_settings(env_file=None)

@@ -11,3 +11,4 @@ repos:
         entry: uv run python scripts/check_forbidden.py
         language: system
         types: [text]
+        verbose: true

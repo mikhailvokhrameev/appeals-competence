@@ -66,3 +66,35 @@ def test_cli_missing_patterns_file_exits_2(tmp_path, monkeypatch):
     f.write_text("x = 1\n")
     monkeypatch.setenv("FORBIDDEN_PATTERNS_FILE", str(tmp_path / "nope.txt"))
     assert main([str(f)]) == 2
+
+
+def test_cli_reads_patterns_path_from_dotenv(tmp_path, monkeypatch):
+    pats = tmp_path / "p.txt"
+    pats.write_text("SECRET\\d+\n")
+    env = tmp_path / ".env"
+    env.write_text(f"FORBIDDEN_PATTERNS_FILE={pats}\n")
+    f = tmp_path / "a.py"
+    f.write_text("x = 'SECRET42'\n")
+    monkeypatch.delenv("FORBIDDEN_PATTERNS_FILE", raising=False)
+    assert main([str(f)], env_file=env) == 1
+
+
+def test_cli_environment_wins_over_dotenv(tmp_path, monkeypatch):
+    pats = tmp_path / "p.txt"
+    pats.write_text("NOPE\n")
+    env = tmp_path / ".env"
+    env.write_text(f"FORBIDDEN_PATTERNS_FILE={tmp_path / 'missing.txt'}\n")
+    f = tmp_path / "a.py"
+    f.write_text("x = 1\n")
+    monkeypatch.setenv("FORBIDDEN_PATTERNS_FILE", str(pats))
+    assert main([str(f)], env_file=env) == 0
+
+
+def test_cli_empty_patterns_file_warns(tmp_path, monkeypatch, capsys):
+    pats = tmp_path / "p.txt"
+    pats.write_text("# only comment\n\n")
+    f = tmp_path / "a.py"
+    f.write_text("x = 1\n")
+    monkeypatch.setenv("FORBIDDEN_PATTERNS_FILE", str(pats))
+    assert main([str(f)], env_file=tmp_path / "none.env") == 0
+    assert "WARNING" in capsys.readouterr().err

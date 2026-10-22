@@ -9,7 +9,7 @@
 
 В вывод попадают только файл, номер строки и номер шаблона — ни сам шаблон,
 ни найденный текст не печатаются. Нет переменной — предупреждение и код 0;
-есть совпадения — код 1; нечитаемый файл шаблонов или
+пустой файл шаблонов — тоже предупреждение и код 0; есть совпадения — код 1; нечитаемый файл шаблонов или
 невалидная регулярка (печатается только её номер) — код 2.
 """
 
@@ -17,6 +17,10 @@ import os
 import re
 import sys
 from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def find_forbidden(
@@ -47,8 +51,9 @@ def _load_patterns(path: Path) -> list[str]:
     return [ln for ln in lines if ln.strip() and not ln.startswith("#")]
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, env_file: Path | None = None) -> int:
     files = [Path(a) for a in (sys.argv[1:] if argv is None else argv)]
+    load_dotenv(ROOT / ".env" if env_file is None else env_file, override=False)
     patterns_file = os.environ.get("FORBIDDEN_PATTERNS_FILE")
     if not patterns_file:
         print(
@@ -58,6 +63,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         patterns = _load_patterns(Path(patterns_file))
+        if not patterns:
+            print(
+                "WARNING: FORBIDDEN_PATTERNS_FILE не содержит шаблонов, проверка запрещённых строк пропущена",
+                file=sys.stderr,
+            )
+            return 0
         hits = find_forbidden(files, patterns)
     except OSError:
         print("ERROR: не удалось прочитать FORBIDDEN_PATTERNS_FILE", file=sys.stderr)
