@@ -1,0 +1,110 @@
+"""Запись агрегатов прогона (`metrics.json`, `manifest.json`) с проверкой на утечку сырых данных.
+
+В `experiments/results/` попадают только агрегаты: перед записью `check_no_raw` ищет в
+сериализованном JSON любой ID набора (как целый токен) и любой фрагмент текста обращения длиной
+`WINDOW` символов. Поштучные оценки сюда не пишутся — они хранятся вне git (`<APPEALS_DATA_DIR>/runs`).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+
+WINDOW = 30
+_TOKEN = re.compile(r"[^\W_]+")  # буквы и цифры; границы ID — всё остальное
+
+
+class RawLeakError(ValueError):
+    """В результатах есть ID или фрагмент текста обращения."""
+
+
+def _strings(obj) -> list[str]:
+    """Все строки (ключи и значения) вложенной структуры."""
+    if isinstance(obj, str):
+        return [obj]
+    if isinstance(obj, dict):
+        return [s for k, v in obj.items() for s in (*_strings(k), *_strings(v))]
+    if isinstance(obj, (list, tuple, set)):
+        return [s for item in obj for s in _strings(item)]
+    return []
+
+
+def _dumps(obj) -> str:
+    return json.dumps(_clean(obj), ensure_ascii=False, indent=2, allow_nan=False, default=str)
+
+
+def _clean(obj):
+    """NaN/inf -> None (строгий JSON), numpy-скаляры -> Python."""
+    if isinstance(obj, dict):
+        return {str(k): _clean(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_clean(v) for v in obj]
+    if hasattr(obj, "item") and not isinstance(obj, (str, bytes)):
+        obj = obj.item()
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
+    return obj
+
+
+def check_no_raw(payload: dict, df: pd.DataFrame) -> None:
+    """`RawLeakError`, если в payload есть ID из `df` или фрагмент текста длиной `WINDOW`.
+
+    Проверяются сериализованный JSON и сами строки payload (до экранирования). Время — O(суммарной
+    длины текстов + размера payload): окна payload кладутся в множество, окна текстов ищутся в нём.
+    Тексты короче `WINDOW` не проверяются. Сообщение об ошибке не содержит ID и текстов.
+    """
+    sources = [_dumps(payload), *_strings(payload)]
+    tokens = {t for s in sources for t in _TOKEN.findall(s)}
+    windows = {s[i:i + WINDOW] for s in sources for i in range(len(s) - WINDOW + 1)}
+    joined = "\n".join(sources)
+
+    leaked_ids = 0
+    for record_id in df["id"].astype(str):
+        if _TOKEN.fullmatch(record_id):
+            leaked_ids += record_id in tokens
+        else:  # ID с разделителями: ищем с границами «не буква/цифра»
+            pattern = rf"(?<![^\W_]){re.escape(record_id)}(?![^\W_])"
+            leaked_ids += re.search(pattern, joined) is not None
+    leaked_texts = 0
+    for text in df["text"].astype(str):
+        leaked_texts += any(text[i:i + WINDOW] in windows for i in range(len(text) - WINDOW + 1))
+    if leaked_ids or leaked_texts:
+        raise RawLeakError(
+            f"в результатах сырые данные: ID — {leaked_ids}, фрагменты текстов — {leaked_texts}; запись отменена"
+        )
+
+
+def git_commit() -> str:
+    try:
+        out = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True,
+                             cwd=Path(__file__).resolve().parent)
+        return out.stdout.strip() or "unknown"
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+def write_results(out_dir: Path, payload: dict, df: pd.DataFrame) -> Path:
+    """Записать `metrics.json` (payload без ключа `manifest`) и `manifest.json`.
+
+    Манифест — `payload["manifest"]` (data_hash, split_fingerprint, config_hash, seed, beta,
+    cost_per_item, …) плюс `git_commit` и `timestamp` (ISO, UTC). Сначала проверка `check_no_raw`
+    для обоих файлов; при утечке ничего не пишется.
+    """
+    metrics = {k: v for k, v in payload.items() if k != "manifest"}
+    manifest = {
+        "git_commit": git_commit(),
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        **payload.get("manifest", {}),
+    }
+    check_no_raw({"metrics": metrics, "manifest": manifest}, df)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "metrics.json").write_text(_dumps(metrics) + "\n", encoding="utf-8")
+    (out_dir / "manifest.json").write_text(_dumps(manifest) + "\n", encoding="utf-8")
+    return out_dir
