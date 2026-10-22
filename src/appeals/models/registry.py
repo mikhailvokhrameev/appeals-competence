@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 from appeals.config import Settings
 from appeals.models.base import Method
+from appeals.models.keywords import Keywords
+from appeals.models.tfidf import TfidfLR
 from appeals.models.trivial import AllCB
 
-# Остальные методы (keywords, tfidf_lr, encoder_lr, llm_zero, llm_few, cascade, hybrid)
-# регистрируются по мере реализации.
-_METHODS: dict[str, type] = {"all_cb": AllCB}
+# Значение — фабрика `(settings=..., **параметры) -> Method`; класс, конструктор которого
+# принимает `settings=None`, сам является фабрикой.
+# Остальные методы (encoder_lr, llm_zero, llm_few, cascade, hybrid) регистрируются по мере реализации.
+_METHODS: dict[str, Callable[..., Method]] = {"all_cb": AllCB, "keywords": Keywords, "tfidf_lr": TfidfLR}
 
 
 class UnknownMethodError(KeyError):
@@ -35,8 +38,8 @@ def build(spec: dict, settings: Settings) -> Method:
 
 
 @contextmanager
-def override(name: str, cls: type) -> Iterator[None]:
-    """Временно зарегистрировать `cls` под именем `name` (для тестов)."""
+def override(name: str, cls: Callable[..., Method]) -> Iterator[None]:
+    """Временно зарегистрировать фабрику `cls` под именем `name` (для тестов)."""
     missing = object()
     previous = _METHODS.get(name, missing)
     _METHODS[name] = cls
