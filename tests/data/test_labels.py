@@ -1,0 +1,53 @@
+import pandas as pd
+import pytest
+
+from appeals.data.labels import LabelRule
+from appeals.data.schema import UnknownCodeError
+
+RULE = LabelRule(
+    other_body_codes={"SYN-OTHER"},
+    known_codes={"SYN-OTHER", "SYN-CB", "SYN-CB-442", "SYN-MIXED"},
+)
+
+
+def test_only_other_body_is_not_cb():
+    s = RULE.apply(pd.Series(["SYN-OTHER", "SYN-CB", "SYN-CB-442", "SYN-MIXED"]))
+    assert s.tolist() == [0, 1, 1, 1]
+    assert str(s.dtype) == "Int8"
+
+
+def test_unknown_code_raises_and_lists_codes():
+    with pytest.raises(UnknownCodeError) as e:
+        RULE.apply(pd.Series(["SYN-CB", "NEW-CODE", "NEW-CODE", "ANOTHER"]))
+    msg = str(e.value)
+    assert "NEW-CODE" in msg and "ANOTHER" in msg
+
+
+def test_apply_keeps_index():
+    s = RULE.apply(pd.Series(["SYN-OTHER", "SYN-CB"], index=[5, 9]))
+    assert s.index.tolist() == [5, 9]
+
+
+def test_from_yaml(tmp_path):
+    p = tmp_path / "rule.yaml"
+    p.write_text(
+        "other_body_codes: [SYN-OTHER]\n"
+        "known_codes: [SYN-OTHER, SYN-CB]\n"
+        "columns: {Номер: id, Текст: text}\n",
+        encoding="utf-8",
+    )
+    rule = LabelRule.from_yaml(p)
+    assert rule.other_body_codes == {"SYN-OTHER"}
+    assert rule.known_codes == {"SYN-OTHER", "SYN-CB"}
+    assert rule.columns == {"Номер": "id", "Текст": "text"}
+
+
+def test_from_yaml_without_columns(sample_dir):
+    rule = LabelRule.from_yaml(sample_dir / "label_rule.yaml")
+    assert rule.columns == {}
+    assert rule.other_body_codes <= rule.known_codes
+
+
+def test_other_body_code_must_be_known():
+    with pytest.raises(ValueError):
+        LabelRule(other_body_codes={"X"}, known_codes={"Y"})
