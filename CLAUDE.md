@@ -11,7 +11,11 @@
 - Утверждённый состав НИР, метка, протокол, эксперименты: `docs/superpowers/specs/2026-10-22-nir-scope-design.md` (при расхождении с файлами в `docs/nir/` приоритет у него)
 
 ## Команды
-Пока не заведены. Когда появятся (pyproject / Makefile / dvc.yaml) — вписать сюда: тесты, прогон эксперимента, сборка DOCX отчёта, gitleaks.
+- `uv sync` — окружение (extra для эмбеддера: `uv sync --extra embed`)
+- `uv run pytest` — тесты
+- `uv run pre-commit run --all-files` — проверки перед коммитом
+
+Прогон эксперимента, сборка DOCX отчёта, gitleaks — добавляются по мере появления.
 
 ## Git
 - Не упоминать Claude/ИИ в коммитах: без `Co-Authored-By`, без «Generated with».
