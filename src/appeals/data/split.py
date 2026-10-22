@@ -105,12 +105,15 @@ def make_split(
     n_repeats: int = 3,
     seed: int = DEFAULT_SEED,
     near_dup_threshold: float = DEFAULT_THRESHOLD,
+    data_hash: str | None = None,
 ) -> Split:
     """Отложенная выборка и `n_repeats` повторов `n_folds`-фолдового разбиения dev.
 
     `groups[i]` — группа строки `df.iloc[i]` (см. `near_duplicate_groups`); `near_dup_threshold` —
     порог, с которым они посчитаны, он лишь записывается в `Split.params` (харнесс пересчитывает
-    группы отложенной выборки с тем же порогом). Отложенная выборка — один фолд из
+    группы отложенной выборки с тем же порогом). `data_hash` — версия данных, на которой построено
+    разбиение; тоже только записывается в `Split.params` (CLI сверяет её при повторной загрузке).
+    Отложенная выборка — один фолд из
     `round(1 / holdout_frac)`; повтор r разбивает dev с сидом `seed + 1 + r`.
     """
     groups = np.asarray(groups)
@@ -118,9 +121,13 @@ def make_split(
         raise ValueError(f"длина groups ({len(groups)}) не равна числу строк ({len(df)})")
     if df["label"].isna().any():
         raise ValueError("в наборе есть строки без метки")
+    if not 0 < holdout_frac <= 0.5:
+        raise SplitError(f"holdout_frac должна быть в (0; 0.5], получено {holdout_frac}")
+    if int(n_folds) != n_folds or n_folds < 2:
+        raise SplitError(f"n_folds должно быть целым не меньше 2, получено {n_folds}")
+    if int(n_repeats) != n_repeats or n_repeats < 1:
+        raise SplitError(f"n_repeats должно быть целым не меньше 1, получено {n_repeats}")
     n_hold = round(1 / holdout_frac)
-    if n_hold < 2:
-        raise ValueError("holdout_frac должна быть не больше 0.5")
 
     ids = df["id"].astype(str).tolist()
     if len(set(ids)) != len(ids):
@@ -150,4 +157,6 @@ def make_split(
 
     params = {"holdout_frac": holdout_frac, "n_folds": n_folds, "n_repeats": n_repeats,
               "near_dup_threshold": near_dup_threshold}
+    if data_hash is not None:
+        params["data_hash"] = data_hash
     return Split(holdout_ids, dev_ids, folds, seed, params)

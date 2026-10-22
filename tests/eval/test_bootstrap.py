@@ -107,3 +107,18 @@ def test_mcnemar_direction_and_types():
     res = mcnemar(y, a, b)
     assert res == {"b": 1, "c": 2, "pvalue": res["pvalue"]}
     assert type(res["b"]) is int and type(res["c"]) is int and type(res["pvalue"]) is float
+
+
+def test_valid_resample_count_reported():
+    y = np.r_[np.ones(5), np.zeros(95)]
+
+    def stat(idx):
+        return float(y[idx].mean()) if y[idx].sum() > 0 else float("nan")
+
+    est, lo, hi, n_valid = group_bootstrap_ci(stat, 100, np.arange(100), n_boot=300, return_n_valid=True)
+    assert (est, lo, hi) == group_bootstrap_ci(stat, 100, np.arange(100), n_boot=300)
+    assert 0 < n_valid < 300
+    *_, n_all = group_bootstrap_ci(lambda i: y[i].mean(), 100, np.arange(100), n_boot=50, return_n_valid=True)
+    assert n_all == 50
+    *_, n_diff = paired_bootstrap_diff(stat, stat, 100, np.arange(100), n_boot=300, return_n_valid=True)
+    assert n_diff == n_valid

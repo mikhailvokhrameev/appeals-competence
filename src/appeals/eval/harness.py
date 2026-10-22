@@ -3,16 +3,20 @@
 На dev для каждого повтора и фолда строится новый экземпляр метода из реестра, `fit` — на train
 фолда, `predict_proba` — на val; порог решения — медиана по повторам порогов с максимумом Fβ на
 OOF-оценках. На отложенной выборке ничего не настраивается: метод обучается на всём dev, порог
-берётся из dev. Отложенная выборка оценивается один раз на конфигурацию: после первого прогона
-пишется замок `<lock_dir>/<config_hash>.lock`, повтор — только с `force=True` и записью в
-`<lock_dir>/overrides.log`. Сообщения об ошибках не содержат ID и текстов.
+берётся из dev. Отложенная выборка оценивается один раз на метод для данного разбиения и данных:
+после оценки пишется замок `<lock_dir>/<config_hash>.lock` (со статусом `started`; CLI меняет его
+на `results_written` после записи агрегатов). Повтор — с той же или с изменённой конфигурацией
+метода (другой config_hash) — только с `force=True` и записью в `<lock_dir>/overrides.log`.
+Каждая оценка отложенной выборки дописывается в `<lock_dir>/holdout_access.log`
+(время, метод, config_hash, отпечаток разбиения, data_hash, forced=yes|no). Сообщения об ошибках
+не содержат ID и текстов.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,6 +34,9 @@ from appeals.models.base import CostLog
 
 CI_METRICS = ("precision", "recall", "fbeta", "pr_auc")
 OVERRIDES_LOG = "overrides.log"
+ACCESS_LOG = "holdout_access.log"
+STATUS_STARTED = "started"
+STATUS_WRITTEN = "results_written"
 
 
 class HarnessError(RuntimeError):
@@ -57,6 +64,8 @@ class HoldoutResult:
     subgroups: dict
     cost: CostLog
     config_hash: str = ""
+    frozen: dict = field(default_factory=dict)  # frozen_state() метода, обученного на всём dev
+    evaluations: int = 0  # оценок отложенной выборки этим методом на этом разбиении и данных, включая эту
 
 
 def _canonical(obj) -> str:
@@ -91,6 +100,13 @@ def _predict(method, texts: list[str], meta: pd.DataFrame) -> np.ndarray:
     return scores
 
 
+def _require_finite(scores: np.ndarray, where: str) -> None:
+    """NaN (отказ метода) и ±inf недопустимы; в сообщении — только число."""
+    n_bad = int((~np.isfinite(scores)).sum())
+    if n_bad:
+        raise HarnessError(f"{where} {n_bad} не конечных оценок (NaN/inf) из {len(scores)} (отказы метода)")
+
+
 def _safe_pr_auc(y: np.ndarray, p: np.ndarray) -> float:
     """PR-AUC; NaN без положительных примеров (sklearn в этом случае предупреждает)."""
     return pr_auc(y, p) if y.sum() > 0 else float("nan")
@@ -116,9 +132,7 @@ def run_dev(method_spec: dict, df: pd.DataFrame, split: Split, settings: Setting
     if method is None:
         raise HarnessError("в разбиении нет фолдов")
     oof = pd.concat(rows, ignore_index=True)
-    n_nan = int(oof["score"].isna().sum())
-    if n_nan:
-        raise HarnessError(f"в OOF {n_nan} оценок NaN из {len(oof)} (отказы метода)")
+    _require_finite(oof["score"].to_numpy(), "в OOF")
 
     labels = by_id["label"].astype(int)
     per_repeat = []
@@ -152,21 +166,86 @@ def _stats(y: np.ndarray, p: np.ndarray, yhat: np.ndarray, beta: float):
 
 
 def _metrics_with_ci(y, p, threshold, groups, beta, n_boot, seed) -> dict:
-    """`binary_metrics` при пороге и интервалы `[оценка, нижняя, верхняя]` для CI_METRICS."""
+    """`binary_metrics` при пороге и интервалы `[оценка, нижняя, верхняя]` для CI_METRICS.
+
+    `n_boot_valid[name]` — сколько ресэмплов из `n_boot` вошло в интервал `name` (вырожденные,
+    например без положительных примеров, пропускаются).
+    """
     yhat = (p >= threshold).astype(int)
     out: dict = binary_metrics(y, yhat, beta)
     out["n"], out["n_pos"] = int(len(y)), int(y.sum())
     if len(y) == 0:
         return out
+    out["n_boot_valid"] = {}
     for name, stat in _stats(y, p, yhat, beta).items():
-        out[name] = list(group_bootstrap_ci(stat, len(y), groups, n_boot=n_boot, seed=seed))
+        est, lo, hi, n_valid = group_bootstrap_ci(stat, len(y), groups, n_boot=n_boot, seed=seed,
+                                                  return_n_valid=True)
+        out[name] = [est, lo, hi]
+        out["n_boot_valid"][name] = n_valid
     return out
 
 
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
 def _append_override(lock_dir: Path, digest: str, method: str) -> None:
-    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with (lock_dir / OVERRIDES_LOG).open("a", encoding="utf-8") as log:
-        log.write(f"{stamp}\t{digest}\t{method}\tforce: повторная оценка отложенной выборки\n")
+        log.write(f"{_now()}\t{digest}\t{method}\tforce: повторная оценка отложенной выборки\n")
+
+
+def _append_access(lock_dir: Path, method: str, digest: str, fingerprint: str, dhash: str, forced: bool) -> int:
+    """Дописать оценку в журнал доступа; вернуть число оценок (метод, разбиение, данные), включая эту."""
+    path = lock_dir / ACCESS_LOG
+    with path.open("a", encoding="utf-8") as log:
+        log.write(f"{_now()}\t{method}\t{digest}\t{fingerprint}\t{dhash}\tforced={'yes' if forced else 'no'}\n")
+    key = [method, fingerprint, dhash]
+    count = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        fields = line.split("\t")
+        count += len(fields) == 6 and [fields[1], fields[3], fields[4]] == key
+    return count
+
+
+def _read_lock(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}  # повреждённый замок всё равно блокирует (по имени файла)
+
+
+def _blocking_locks(lock_dir: Path, digest: str, method: str, fingerprint: str, dhash: str) -> list[dict]:
+    """Замки этой конфигурации и замки того же метода на том же разбиении и данных."""
+    if not lock_dir.is_dir():
+        return []
+    found = []
+    for path in sorted(lock_dir.glob("*.lock")):
+        info = _read_lock(path)
+        same_config = path.stem == digest
+        same_target = (info.get("method") == method and info.get("split_fingerprint") == fingerprint
+                       and info.get("data_hash") == dhash)
+        if same_config or same_target:
+            found.append({"config_hash": path.stem, "status": info.get("status", "неизвестен"),
+                          "same_config": same_config})
+    return found
+
+
+def _locked_message(method: str, locks: list[dict]) -> str:
+    lock = next((x for x in locks if x["same_config"]), locks[0])
+    which = "этой конфигурации" if lock["same_config"] else "другой конфигурации этого метода"
+    hint = ("агрегаты прошлого прогона записаны" if lock["status"] == STATUS_WRITTEN
+            else "прошлый прогон, возможно, оборвался до записи агрегатов")
+    return (f"отложенная выборка для метода {method} на этом разбиении и данных уже оценивалась "
+            f"({which}, замок {lock['config_hash'][:12]}…, статус {lock['status']}: {hint}); "
+            "повтор — только с --force и записью в docs/journal")
+
+
+def set_lock_status(lock_dir: Path, digest: str, status: str) -> None:
+    """Обновить статус замка `<digest>.lock` (например, `results_written` после записи агрегатов)."""
+    path = Path(lock_dir) / f"{digest}.lock"
+    info = _read_lock(path)
+    info.update(status=status, status_time=_now())
+    path.write_text(_canonical(info) + "\n", encoding="utf-8")
 
 
 def run_holdout(
@@ -187,28 +266,26 @@ def run_holdout(
     """
     by_id = _indexed(df, split)
     lock_dir = Path(lock_dir)
-    digest = config_hash(method_spec, dev.frozen, split.fingerprint(), data_hash(df))
-    lock = lock_dir / f"{digest}.lock"
-    if lock.exists() and not force:
-        raise HoldoutLockedError(
-            f"отложенная выборка для этой конфигурации уже оценивалась (замок {lock.name}); "
-            "повтор — только с force и записью в журнал"
-        )
+    name, fingerprint, dhash = str(method_spec.get("method")), split.fingerprint(), data_hash(df)
+    digest = config_hash(method_spec, dev.frozen, fingerprint, dhash)
+    locks = _blocking_locks(lock_dir, digest, name, fingerprint, dhash)
+    if locks and not force:
+        raise HoldoutLockedError(_locked_message(name, locks))
 
     method = registry.build(method_spec, settings)
     method.fit(*_part(by_id, split.dev_ids))
     texts, y, meta = _part(by_id, split.holdout_ids)
     p = _predict(method, texts, meta)
-    n_nan = int(np.isnan(p).sum())
-    if n_nan:
-        raise HarnessError(f"на отложенной выборке {n_nan} оценок NaN из {len(p)} (отказы метода)")
+    _require_finite(p, "на отложенной выборке")
 
     lock_dir.mkdir(parents=True, exist_ok=True)
-    if force and lock.exists():
-        _append_override(lock_dir, digest, str(method_spec.get("method")))
-    lock.write_text(_canonical({"config_hash": digest, "method": method_spec.get("method"),
-                                "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds")}) + "\n",
-                    encoding="utf-8")
+    if force and locks:
+        _append_override(lock_dir, digest, name)
+    evaluations = _append_access(lock_dir, name, digest, fingerprint, dhash, force)
+    (lock_dir / f"{digest}.lock").write_text(
+        _canonical({"config_hash": digest, "method": name, "split_fingerprint": fingerprint, "data_hash": dhash,
+                    "status": STATUS_STARTED, "timestamp": _now()}) + "\n",
+        encoding="utf-8")
 
     threshold_dup = split.params.get("near_dup_threshold", DEFAULT_THRESHOLD)
     all_groups = near_duplicate_groups(df["text"].astype(str).tolist(), threshold=threshold_dup)
@@ -223,4 +300,4 @@ def run_holdout(
     metrics = evaluate(everything)
     subgroups = {"banks": evaluate(banks), "other": evaluate(~banks)}
     scores = pd.DataFrame({"id": split.holdout_ids, "score": p})
-    return HoldoutResult(scores, metrics, subgroups, method.cost, digest)
+    return HoldoutResult(scores, metrics, subgroups, method.cost, digest, method.frozen_state(), evaluations)

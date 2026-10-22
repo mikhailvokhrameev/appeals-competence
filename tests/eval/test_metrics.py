@@ -40,6 +40,15 @@ def test_best_threshold_prefers_higher_on_tie():
     assert best_threshold(np.array([0, 1, 1]), np.array([0.2, 0.8, 0.9])) == 0.8
 
 
+def test_best_threshold_real_tie_takes_higher():
+    # t=0.9: TP=1, FP=0, FN=3; t=0.7: TP=2, FP=1, FN=2 — обе дают F0.5 = 0.625, ниже — меньше.
+    y = np.array([1, 0, 1, 0, 0, 0, 0, 0, 1, 1])
+    p = np.array([0.9, 0.8, 0.7, 0.3, 0.3, 0.3, 0.3, 0.3, 0.1, 0.1])
+    f = {t: binary_metrics(y, (p >= t).astype(int), beta=0.5)["fbeta"] for t in (0.9, 0.7)}
+    assert f[0.9] == pytest.approx(f[0.7]) == pytest.approx(0.625)
+    assert best_threshold(y, p, beta=0.5) == 0.9
+
+
 def test_best_threshold_maximizes_fbeta():
     # t=0.9 даёт точность 1, полноту 1/2; t=0.4 — точность 2/3, полноту 1.
     y = np.array([0, 1, 0, 1])

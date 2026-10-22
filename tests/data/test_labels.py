@@ -51,3 +51,12 @@ def test_from_yaml_without_columns(sample_dir):
 def test_other_body_code_must_be_known():
     with pytest.raises(ValueError):
         LabelRule(other_body_codes={"X"}, known_codes={"Y"})
+
+
+def test_integer_codes_from_yaml_match_string_codes(tmp_path):
+    p = tmp_path / "rule.yaml"
+    p.write_text("other_body_codes: [12]\nknown_codes: [12, 30]\n", encoding="utf-8")
+    rule = LabelRule.from_yaml(p)
+    assert rule.other_body_codes == {"12"} and rule.known_codes == {"12", "30"}
+    assert rule.apply(pd.Series(["12", "30"])).tolist() == [0, 1]
+    assert rule.apply(pd.Series([12, 30, None])).tolist()[:2] == [0, 1]

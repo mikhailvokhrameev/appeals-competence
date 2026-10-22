@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from appeals import cli
 
@@ -18,8 +19,31 @@ def env(tmp_path, monkeypatch):
     return data, tmp_path / "results"
 
 
-def _run(stage, results, *extra):
-    return cli.main(["run", str(SMOKE), "--stage", stage, "--results-dir", str(results), *extra])
+def _run(stage, results, *extra, config=SMOKE):
+    return cli.main(["run", str(config), "--stage", stage, "--results-dir", str(results), *extra])
+
+
+def _config(tmp_path, **changes):
+    """Копия smoke.yaml с изменёнными ключами верхнего уровня (`split` — дополняется)."""
+    cfg = yaml.safe_load(SMOKE.read_text(encoding="utf-8"))
+    split = changes.pop("split", None)
+    if split is not None:
+        cfg["split"] = {**cfg["split"], **split}
+    cfg.update(changes)
+    path = tmp_path / "cfg.yaml"
+    path.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+    return path
+
+
+def _refused(capsys, *args, **kwargs):
+    """Прогон завершается кодом 2 с одной строкой «ошибка: …» в stderr; возвращает её."""
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        _run(*args, **kwargs)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err.strip()
+    assert err.startswith("ошибка: ") and len(err.splitlines()) == 1 and "Traceback" not in err
+    return err
 
 
 def test_cli_smoke_dev_then_holdout(env, capsys):
@@ -51,6 +75,85 @@ def test_cli_holdout_twice_needs_force(env, capsys):
     assert _run("holdout", results, "--force") == 0
     assert "docs/journal" in capsys.readouterr().out
     assert (data / "locks" / "overrides.log").exists()
+
+
+def test_cli_second_holdout_refused_cleanly(env, capsys, sample_df):
+    data, results = env
+    _run("dev", results)
+    _run("holdout", results)
+    err = _refused(capsys, "holdout", results)
+    assert "results_written" in err and "--force" in err
+    assert not any(i in err for i in sample_df.id)
+
+
+def test_cli_force_writes_next_holdout_dir(env):
+    data, results = env
+    base = results / "smoke" / "all_cb"
+    _run("dev", results)
+    _run("holdout", results)
+    first = (base / "holdout" / "metrics.json").read_bytes()
+    assert _run("holdout", results, "--force") == 0
+    assert _run("holdout", results, "--force") == 0
+    assert (base / "holdout" / "metrics.json").read_bytes() == first
+    for n in (2, 3):
+        manifest = json.loads((base / f"holdout-{n}" / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["holdout_evaluations"] == n
+    access = (data / "locks" / "holdout_access.log").read_text(encoding="utf-8").strip().splitlines()
+    assert len(access) == 3
+
+
+def test_cli_manifests_record_frozen_state_and_git(env):
+    data, results = env
+    _run("dev", results)
+    _run("holdout", results)
+    base = results / "smoke" / "all_cb"
+    dev = json.loads((base / "dev" / "manifest.json").read_text(encoding="utf-8"))
+    hold = json.loads((base / "holdout" / "manifest.json").read_text(encoding="utf-8"))
+    assert dev["frozen"] == {} and hold["frozen"] == {} and hold["holdout_frozen"] == {}
+    assert hold["holdout_evaluations"] == 1
+    assert isinstance(dev["git_dirty"], bool) and isinstance(hold["git_dirty"], bool)
+    state = json.loads((data / "runs" / "smoke" / "all_cb" / "dev.json").read_text(encoding="utf-8"))
+    assert hold["dev_git_commit"] == state["git_commit"] == dev["git_commit"]
+    metrics = json.loads((base / "holdout" / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["metrics"]["n_boot_valid"]["precision"] == 500
+    locks = list((data / "locks").glob("*.lock"))
+    assert [json.loads(p.read_text(encoding="utf-8"))["status"] for p in locks] == ["results_written"]
+
+
+def test_cli_leak_leaves_started_lock_and_clean_error(env, capsys, sample_df, tmp_path):
+    data, results = env
+    _run("dev", results)
+    leaky = _config(tmp_path, hypotheses=[f"обращение {sample_df.id.iloc[0]}"])
+    err = _refused(capsys, "holdout", results, config=leaky)
+    assert "сырые данные" in err and sample_df.id.iloc[0] not in err
+    assert not (results / "smoke" / "all_cb" / "holdout").exists()
+    err = _refused(capsys, "holdout", results)
+    assert "started" in err
+
+
+def test_cli_unknown_method_clean_error(env, capsys, tmp_path):
+    _, results = env
+    err = _refused(capsys, "dev", results, config=_config(tmp_path, methods=[{"method": "nope"}]))
+    assert "nope" in err
+
+
+@pytest.mark.parametrize("split", [{"n_folds": 1}, {"n_repeats": 0}, {"holdout_frac": 0}, {"folds": 3}])
+def test_cli_bad_split_params_clean_error(env, capsys, tmp_path, split):
+    _, results = env
+    err = _refused(capsys, "dev", results, config=_config(tmp_path, split=split))
+    assert next(iter(split)) in err
+
+
+def test_cli_split_tied_to_data_version(env, capsys):
+    data, results = env
+    _run("dev", results)
+    path = data / "splits" / "smoke.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert len(saved["params"]["data_hash"]) == 64
+    saved["params"]["data_hash"] = "0" * 64
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    err = _refused(capsys, "dev", results)
+    assert "данные изменились" in err and "smoke.json" in err
 
 
 def test_cli_reuses_split(env):

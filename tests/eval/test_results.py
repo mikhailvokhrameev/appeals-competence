@@ -58,3 +58,4 @@ def test_write_results_writes_metrics_and_manifest(sample_df, tmp_path):
                 "cost_per_item"):
         assert key in manifest
     assert manifest["timestamp"].endswith("+00:00")
+    assert isinstance(manifest["git_dirty"], bool)

@@ -3,10 +3,14 @@
 Раскладка (всё с ID и оценками — вне git, в APPEALS_DATA_DIR):
 - данные — `data.dir` конфига (путь от корня репозитория), иначе APPEALS_DATA_DIR;
 - разбиение — `<APPEALS_DATA_DIR>/splits/<name>.json`: создаётся при первом прогоне dev, дальше
-  только читается (отложенная выборка оценивается на том же разбиении);
+  только читается (отложенная выборка оценивается на том же разбиении); привязано к версии данных
+  (`params.data_hash`): если данные изменились, прогон отказывается, файл перестраивается осознанно;
 - состояние dev и поштучные оценки — `<APPEALS_DATA_DIR>/runs/<name>/<method>/`;
-- замки отложенной выборки — `<APPEALS_DATA_DIR>/locks/`;
-- агрегаты — `<results-dir>/<name>/<method>/{dev,holdout}/` (по умолчанию experiments/results).
+- замки и журналы отложенной выборки — `<APPEALS_DATA_DIR>/locks/`;
+- агрегаты — `<results-dir>/<name>/<method>/{dev,holdout}/` (по умолчанию experiments/results);
+  повторная оценка с `--force` пишется в `holdout-2/`, `holdout-3/`, … — первая не перезаписывается.
+
+Ошибки (данные, разбиение, метод, утечка, замок) — одна строка в stderr и код 2, без трассировки.
 """
 
 from __future__ import annotations
@@ -23,13 +27,25 @@ from appeals.config import ConfigError, Settings, load_settings
 from appeals.data.groups import DEFAULT_THRESHOLD, near_duplicate_groups
 from appeals.data.labels import LabelRule
 from appeals.data.load import data_hash, load_labeled
-from appeals.data.split import DEFAULT_SEED, Split, make_split
-from appeals.eval.harness import DevResult, HarnessError, config_hash, run_dev, run_holdout
-from appeals.eval.results import write_results
+from appeals.data.schema import DataValidationError
+from appeals.data.split import DEFAULT_SEED, Split, SplitError, make_split
+from appeals.eval.harness import (
+    STATUS_WRITTEN,
+    DevResult,
+    HarnessError,
+    config_hash,
+    run_dev,
+    run_holdout,
+    set_lock_status,
+)
+from appeals.eval.results import RawLeakError, git_commit, write_results
 from appeals.models.base import CostLog
+from appeals.models.registry import UnknownMethodError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SPLIT_KEYS = ("holdout_frac", "n_folds", "n_repeats", "near_dup_threshold")
+# Ошибки, о которых достаточно одной строки: сообщения не содержат ID и текстов.
+CLEAN_ERRORS = (ConfigError, DataValidationError, SplitError, HarnessError, RawLeakError, UnknownMethodError)
 
 
 def _fail(message: str) -> None:
@@ -44,28 +60,45 @@ def _load_data(cfg: dict, settings: Settings) -> pd.DataFrame:
     return load_labeled([base / p for p in data["labeled"]], rule)
 
 
-def _split(cfg: dict, df: pd.DataFrame, path: Path) -> Split:
+def _split(cfg: dict, df: pd.DataFrame, path: Path, df_hash: str) -> Split:
+    given = cfg.get("split") or {}
+    unknown = sorted(set(given) - {*SPLIT_KEYS, "seed"})
+    if unknown:
+        raise SplitError(f"неизвестные ключи split: {', '.join(map(str, unknown))}; "
+                         f"допустимые: {', '.join((*SPLIT_KEYS, 'seed'))}")
     params = {"holdout_frac": 0.5, "n_folds": 5, "n_repeats": 3, "near_dup_threshold": DEFAULT_THRESHOLD,
-              "seed": DEFAULT_SEED, **cfg.get("split", {})}
+              "seed": DEFAULT_SEED, **given}
     if path.exists():
         split = Split.load(path)
-        if set(split.holdout_ids) | set(split.dev_ids) != set(df["id"].astype(str)):
-            _fail(f"разбиение {path.name} построено на другой версии данных")
+        if split.params.get("data_hash") != df_hash:
+            raise SplitError(
+                f"данные изменились с момента построения разбиения {path.name} (data_hash не совпадает): "
+                "перестройте разбиение осознанно — удалите файл и запустите --stage dev; новая оценка "
+                "отложенной выборки попадёт в holdout_access.log с новым отпечатком разбиения"
+            )
         saved = {**{k: split.params.get(k) for k in SPLIT_KEYS}, "seed": split.seed}
         if saved != {k: params[k] for k in (*SPLIT_KEYS, "seed")}:
-            _fail(f"параметры split в конфиге не совпадают с сохранённым разбиением {path.name}")
+            raise SplitError(f"параметры split в конфиге не совпадают с сохранённым разбиением {path.name}")
         return split
-    groups = near_duplicate_groups(df["text"].tolist(), threshold=params["near_dup_threshold"])
-    split = make_split(df, groups, **params)
+    split = make_split(df, _groups(df, params), **params, data_hash=df_hash)
     split.save(path)
     return split
 
 
+def _groups(df: pd.DataFrame, params: dict):
+    """Группы почти-дублей; параметры split проверяются в make_split, порог — здесь."""
+    threshold = params["near_dup_threshold"]
+    if not isinstance(threshold, (int, float)) or not 0 < threshold <= 1:
+        raise SplitError(f"near_dup_threshold должен быть в (0; 1], получено {threshold}")
+    return near_duplicate_groups(df["text"].tolist(), threshold=threshold)
+
+
 def _manifest(cfg: dict, spec: dict, digest: str, df_hash: str, split: Split, beta: float, cost: CostLog,
-              n: int, stage: str) -> dict:
+              n: int, stage: str, frozen: dict) -> dict:
+    """`frozen` — замороженное состояние метода на dev (промпты, примеры, …; проверяется на утечку)."""
     return {"name": cfg["name"], "stage": stage, "method_spec": spec, "data_hash": df_hash,
             "split_fingerprint": split.fingerprint(), "config_hash": digest, "seed": split.seed, "beta": beta,
-            "cost_per_item": cost.per_item(n)}
+            "cost_per_item": cost.per_item(n), "frozen": frozen}
 
 
 def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash) -> None:
@@ -75,18 +108,20 @@ def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash) -> Non
     dev.oof.to_csv(run_dir / "dev_oof.csv", index=False)
     state = {"method_spec": spec, "split_fingerprint": split.fingerprint(), "data_hash": df_hash, "beta": beta,
              "threshold": dev.threshold, "thresholds_by_repeat": dev.thresholds_by_repeat,
-             "dev_metrics": dev.dev_metrics, "frozen": dev.frozen, "cost": vars(dev.cost)}
+             "dev_metrics": dev.dev_metrics, "frozen": dev.frozen, "cost": vars(dev.cost),
+             "git_commit": git_commit()}
     (run_dir / "dev.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     payload = {"stage": "dev", "method": spec["method"], "hypotheses": cfg.get("hypotheses", []),
                "threshold": dev.threshold, "thresholds_by_repeat": dev.thresholds_by_repeat,
                "metrics": dev.dev_metrics, "n_dev": len(split.dev_ids), "n_repeats": len(split.folds),
-               "manifest": _manifest(cfg, spec, digest, df_hash, split, beta, dev.cost, len(dev.oof), "dev")}
+               "manifest": _manifest(cfg, spec, digest, df_hash, split, beta, dev.cost, len(dev.oof), "dev",
+                                     dev.frozen)}
     path = write_results(out_dir, payload, df)
     shown = ", ".join(f"{k}={v:.3f}" for k, v in dev.dev_metrics.items())
     print(f"dev {spec['method']}: порог {dev.threshold:.3f}; {shown} -> {path}")
 
 
-def _load_dev(run_dir: Path, spec: dict, split: Split, df_hash: str, beta: float) -> DevResult:
+def _load_dev(run_dir: Path, spec: dict, split: Split, df_hash: str, beta: float) -> tuple[DevResult, dict]:
     path = run_dir / "dev.json"
     if not path.exists():
         _fail(f"нет состояния dev для {spec['method']}: сначала запустите --stage dev")
@@ -96,21 +131,36 @@ def _load_dev(run_dir: Path, spec: dict, split: Split, df_hash: str, beta: float
         _fail(f"состояние dev для {spec['method']} устарело (метод, разбиение, данные или beta изменились): "
               "перезапустите --stage dev")
     oof = pd.read_csv(run_dir / "dev_oof.csv", dtype={"id": str})
-    return DevResult(oof, state["threshold"], state["thresholds_by_repeat"], state["dev_metrics"],
-                     CostLog(**state["cost"]), state["frozen"])
+    dev = DevResult(oof, state["threshold"], state["thresholds_by_repeat"], state["dev_metrics"],
+                    CostLog(**state["cost"]), state["frozen"])
+    return dev, state
+
+
+def _holdout_dir(out_dir: Path, force: bool) -> Path:
+    """`holdout/`; с --force, если он уже есть, — следующий свободный `holdout-2/`, `holdout-3/`, …"""
+    if not (force and out_dir.exists()):
+        return out_dir
+    n = 2
+    while (candidate := out_dir.with_name(f"{out_dir.name}-{n}")).exists():
+        n += 1
+    return candidate
 
 
 def _holdout(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, force) -> None:
-    dev = _load_dev(run_dir, spec, split, df_hash, beta)
+    dev, state = _load_dev(run_dir, spec, split, df_hash, beta)
     n_boot = int(cfg.get("bootstrap", {}).get("n_boot", 2000))
-    res = run_holdout(spec, dev, df, split, settings, lock_dir=settings.data_dir / "locks", beta=beta,
-                      force=force, n_boot=n_boot)
+    lock_dir = settings.data_dir / "locks"
+    res = run_holdout(spec, dev, df, split, settings, lock_dir=lock_dir, beta=beta, force=force, n_boot=n_boot)
     res.scores.to_csv(run_dir / "holdout_scores.csv", index=False)
+    manifest = _manifest(cfg, spec, res.config_hash, df_hash, split, beta, res.cost, len(res.scores), "holdout",
+                         dev.frozen)
+    manifest.update(holdout_frozen=res.frozen, holdout_evaluations=res.evaluations,
+                    dev_git_commit=state.get("git_commit", "unknown"))
     payload = {"stage": "holdout", "method": spec["method"], "hypotheses": cfg.get("hypotheses", []),
                "threshold": dev.threshold, "n_boot": n_boot, "metrics": res.metrics, "subgroups": res.subgroups,
-               "manifest": _manifest(cfg, spec, res.config_hash, df_hash, split, beta, res.cost, len(res.scores),
-                                     "holdout")}
-    path = write_results(out_dir, payload, df)
+               "manifest": manifest}
+    path = write_results(_holdout_dir(out_dir, force), payload, df)
+    set_lock_status(lock_dir, res.config_hash, STATUS_WRITTEN)
     shown = ", ".join(f"{k}={res.metrics[k][0]:.3f} [{res.metrics[k][1]:.3f}; {res.metrics[k][2]:.3f}]"
                       for k in ("precision", "recall", "fbeta", "pr_auc"))
     print(f"holdout {spec['method']}: {shown} -> {path}")
@@ -118,28 +168,29 @@ def _holdout(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, fo
 
 def run(args: argparse.Namespace) -> int:
     try:
-        settings = load_settings(Path(".env"))
-    except ConfigError as err:
+        _run(args)
+    except CLEAN_ERRORS as err:
         _fail(str(err))
+    return 0
+
+
+def _run(args: argparse.Namespace) -> None:
+    settings = load_settings(Path(".env"))
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
     name, beta = cfg["name"], float(cfg.get("beta", 0.5))
     df = _load_data(cfg, settings)
     df_hash = data_hash(df)
-    split = _split(cfg, df, settings.data_dir / "splits" / f"{name}.json")
+    split = _split(cfg, df, settings.data_dir / "splits" / f"{name}.json", df_hash)
     for spec in cfg["methods"]:
-        run_dir = settings.data_dir / "runs" / name / spec["method"]
-        out_dir = Path(args.results_dir) / name / spec["method"] / args.stage
-        try:
-            if args.stage == "dev":
-                _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash)
-            else:
-                _holdout(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, args.force)
-        except HarnessError as err:
-            _fail(str(err))
+        run_dir = settings.data_dir / "runs" / name / str(spec.get("method"))
+        out_dir = Path(args.results_dir) / name / str(spec.get("method")) / args.stage
+        if args.stage == "dev":
+            _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash)
+        else:
+            _holdout(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, args.force)
     if args.force and args.stage == "holdout":
         print(f"--force: повторная оценка отложенной выборки записана в {settings.data_dir / 'locks' / 'overrides.log'}; "
               "зафиксируйте это и причину в docs/journal")
-    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -149,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("config", help="YAML-конфиг эксперимента")
     p_run.add_argument("--stage", choices=["dev", "holdout"], required=True)
     p_run.add_argument("--force", action="store_true",
-                       help="повторно оценить отложенную выборку (пишется в overrides.log)")
+                       help="повторно оценить отложенную выборку (пишется в overrides.log; агрегаты — в holdout-N/)")
     p_run.add_argument("--results-dir", default=str(REPO_ROOT / "experiments" / "results"),
                        help="куда писать агрегаты (по умолчанию experiments/results)")
     args = parser.parse_args(argv)

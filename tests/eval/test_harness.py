@@ -1,12 +1,16 @@
+import json
+
 import numpy as np
 import pytest
 
+from appeals.data.load import data_hash
 from appeals.eval.harness import (
     HarnessError,
     HoldoutLockedError,
     config_hash,
     run_dev,
     run_holdout,
+    set_lock_status,
 )
 from appeals.models import registry
 from appeals.models.trivial import AllCB
@@ -112,3 +116,116 @@ def test_config_hash_depends_on_inputs():
 def test_split_mismatch_rejected(sample_df, sample_split, settings):
     with pytest.raises(HarnessError, match="разбиени"):
         run_dev({"method": "all_cb"}, sample_df.iloc[:-1], sample_split, settings)
+
+
+class _Tunable(AllCB):
+    """AllCB с параметром из конфигурации: другой `c` — другой config_hash."""
+
+    def __init__(self, settings=None, c=0):
+        super().__init__(settings)
+        self.c = c
+
+    def frozen_state(self):
+        return {"c": self.c}
+
+
+def _access_lines(lock_dir):
+    path = lock_dir / "holdout_access.log"
+    return path.read_text(encoding="utf-8").strip().splitlines() if path.exists() else []
+
+
+def test_param_tweak_blocked_without_force(sample_df, sample_split, settings, tmp_path):
+    with registry.override("tunable", _Tunable):
+        dev = run_dev({"method": "tunable", "c": 0}, sample_df, sample_split, settings)
+        run_holdout({"method": "tunable", "c": 0}, dev, sample_df, sample_split, settings, lock_dir=tmp_path,
+                    n_boot=20)
+        dev1 = run_dev({"method": "tunable", "c": 1}, sample_df, sample_split, settings)
+        with pytest.raises(HoldoutLockedError, match="tunable"):
+            run_holdout({"method": "tunable", "c": 1}, dev1, sample_df, sample_split, settings, lock_dir=tmp_path,
+                        n_boot=20)
+        res = run_holdout({"method": "tunable", "c": 1}, dev1, sample_df, sample_split, settings,
+                          lock_dir=tmp_path, n_boot=20, force=True)
+    assert res.evaluations == 2
+    assert len((tmp_path / "overrides.log").read_text(encoding="utf-8").strip().splitlines()) == 1
+
+
+def test_other_method_not_blocked(sample_df, sample_split, settings, tmp_path):
+    dev = run_dev({"method": "all_cb"}, sample_df, sample_split, settings)
+    run_holdout({"method": "all_cb"}, dev, sample_df, sample_split, settings, lock_dir=tmp_path, n_boot=20)
+    with registry.override("tunable", _Tunable):
+        dev_t = run_dev({"method": "tunable"}, sample_df, sample_split, settings)
+        res = run_holdout({"method": "tunable"}, dev_t, sample_df, sample_split, settings, lock_dir=tmp_path,
+                          n_boot=20)
+    assert res.evaluations == 1
+
+
+def test_access_log_grows_on_every_evaluation(sample_df, sample_split, settings, tmp_path):
+    dev = run_dev({"method": "all_cb"}, sample_df, sample_split, settings)
+    first = run_holdout({"method": "all_cb"}, dev, sample_df, sample_split, settings, lock_dir=tmp_path, n_boot=20)
+    assert first.evaluations == 1
+    assert len(_access_lines(tmp_path)) == 1
+    with pytest.raises(HoldoutLockedError):
+        run_holdout({"method": "all_cb"}, dev, sample_df, sample_split, settings, lock_dir=tmp_path, n_boot=20)
+    assert len(_access_lines(tmp_path)) == 1  # отказ — не оценка
+    second = run_holdout({"method": "all_cb"}, dev, sample_df, sample_split, settings, lock_dir=tmp_path,
+                         n_boot=20, force=True)
+    lines = _access_lines(tmp_path)
+    assert second.evaluations == 2 and len(lines) == 2
+    fields = lines[1].split("\t")
+    assert fields[1:] == ["all_cb", second.config_hash, sample_split.fingerprint(), data_hash(sample_df),
+                          "forced=yes"]
+    assert lines[0].endswith("forced=no")
+    assert not any(i in "\n".join(lines) for i in sample_df.id)
+
+
+def test_lock_status_started_then_updated(sample_df, sample_split, settings, tmp_path):
+    dev = run_dev({"method": "all_cb"}, sample_df, sample_split, settings)
+    res = run_holdout({"method": "all_cb"}, dev, sample_df, sample_split, settings, lock_dir=tmp_path, n_boot=20)
+    lock = tmp_path / f"{res.config_hash}.lock"
+    assert json.loads(lock.read_text(encoding="utf-8"))["status"] == "started"
+    with pytest.raises(HoldoutLockedError, match="started"):
+        run_holdout({"method": "all_cb"}, dev, sample_df, sample_split, settings, lock_dir=tmp_path, n_boot=20)
+    set_lock_status(tmp_path, res.config_hash, "results_written")
+    assert json.loads(lock.read_text(encoding="utf-8"))["status"] == "results_written"
+    with pytest.raises(HoldoutLockedError, match="results_written"):
+        run_holdout({"method": "all_cb"}, dev, sample_df, sample_split, settings, lock_dir=tmp_path, n_boot=20)
+
+
+def test_holdout_result_has_refit_frozen_state(sample_df, sample_split, settings, tmp_path):
+    with registry.override("tunable", _Tunable):
+        dev = run_dev({"method": "tunable", "c": 3}, sample_df, sample_split, settings)
+        res = run_holdout({"method": "tunable", "c": 3}, dev, sample_df, sample_split, settings, lock_dir=tmp_path,
+                          n_boot=20)
+    assert res.frozen == {"c": 3}
+
+
+@pytest.mark.parametrize("bad", [np.inf, -np.inf])
+def test_infinite_scores_rejected(sample_df, sample_split, settings, bad):
+    class Broken(AllCB):
+        def predict_proba(self, texts, meta):
+            out = np.ones(len(texts))
+            out[0] = bad
+            return out
+
+    with registry.override("broken", Broken), pytest.raises(HarnessError, match="inf") as err:
+        run_dev({"method": "broken"}, sample_df, sample_split, settings)
+    assert not any(i in str(err.value) for i in sample_df.id)
+
+
+def test_infinite_holdout_scores_rejected(sample_df, sample_split, settings, tmp_path):
+    class Broken(AllCB):
+        def predict_proba(self, texts, meta):
+            return np.full(len(texts), np.inf)
+
+    dev = run_dev({"method": "all_cb"}, sample_df, sample_split, settings)
+    with registry.override("all_cb", Broken), pytest.raises(HarnessError, match="inf"):
+        run_holdout({"method": "all_cb"}, dev, sample_df, sample_split, settings, lock_dir=tmp_path, n_boot=20)
+
+
+def test_holdout_metrics_report_valid_resamples(sample_df, sample_split, settings, tmp_path):
+    dev = run_dev({"method": "all_cb"}, sample_df, sample_split, settings)
+    res = run_holdout({"method": "all_cb"}, dev, sample_df, sample_split, settings, lock_dir=tmp_path, n_boot=40)
+    for block in (res.metrics, res.subgroups["banks"], res.subgroups["other"]):
+        assert set(block["n_boot_valid"]) == {"precision", "recall", "fbeta", "pr_auc"}
+        assert all(0 <= n <= 40 for n in block["n_boot_valid"].values())
+    assert res.metrics["n_boot_valid"]["precision"] == 40

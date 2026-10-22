@@ -125,7 +125,7 @@ def test_fold_without_minority_raises():
 
 def test_missing_cb_class_raises():
     df = _df(labels=[0] * 30 + [1] * 2)
-    with pytest.raises(SplitError, match="ЦБ"):
+    with pytest.raises(SplitError, match="«ЦБ»"):
         make_split(df, np.arange(len(df)), n_folds=5)
 
 
@@ -152,3 +152,21 @@ def test_holdout_frac_gives_expected_size():
     df = _balanced_df(200, minority=0.5)
     sp = make_split(df, np.arange(len(df)), holdout_frac=0.25, n_folds=3, n_repeats=1)
     assert len(sp.holdout_ids) == 50
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [({"holdout_frac": 0}, "holdout_frac"), ({"holdout_frac": -0.5}, "holdout_frac"),
+     ({"n_folds": 1}, "n_folds"), ({"n_repeats": 0}, "n_repeats")],
+)
+def test_bad_split_params_raise_split_error(kwargs, match):
+    df = _balanced_df(40)
+    with pytest.raises(SplitError, match=match):
+        make_split(df, np.arange(len(df)), **kwargs)
+
+
+def test_data_hash_recorded_in_params(sample_df):
+    g = near_duplicate_groups(sample_df.text.tolist())
+    sp = make_split(sample_df, g, n_folds=3, n_repeats=1, data_hash="dh")
+    assert sp.params["data_hash"] == "dh"
+    assert "data_hash" not in make_split(sample_df, g, n_folds=3, n_repeats=1).params

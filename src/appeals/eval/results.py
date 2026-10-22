@@ -89,16 +89,27 @@ def git_commit() -> str:
         return "unknown"
 
 
+def git_dirty() -> bool | None:
+    """Есть ли незакоммиченные изменения в отслеживаемых файлах; None, если git недоступен."""
+    try:
+        out = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], capture_output=True,
+                             text=True, check=True, cwd=Path(__file__).resolve().parent)
+        return bool(out.stdout.strip())
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 def write_results(out_dir: Path, payload: dict, df: pd.DataFrame) -> Path:
     """Записать `metrics.json` (payload без ключа `manifest`) и `manifest.json`.
 
     Манифест — `payload["manifest"]` (data_hash, split_fingerprint, config_hash, seed, beta,
-    cost_per_item, …) плюс `git_commit` и `timestamp` (ISO, UTC). Сначала проверка `check_no_raw`
+    cost_per_item, …) плюс `git_commit`, `git_dirty` и `timestamp` (ISO, UTC). Сначала проверка `check_no_raw`
     для обоих файлов; при утечке ничего не пишется.
     """
     metrics = {k: v for k, v in payload.items() if k != "manifest"}
     manifest = {
         "git_commit": git_commit(),
+        "git_dirty": git_dirty(),
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         **payload.get("manifest", {}),
     }

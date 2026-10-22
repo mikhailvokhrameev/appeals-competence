@@ -2,7 +2,8 @@
 
 Ресэмплируются группы целиком (почти-дубли держим вместе, иначе интервал оптимистичен);
 интервал — процентильный. Статистика может вернуть NaN на вырожденном ресэмпле
-(например, без положительных примеров): такие ресэмплы пропускаются.
+(например, без положительных примеров): такие ресэмплы пропускаются; их число видно через
+`return_n_valid=True` (четвёртый элемент — сколько ресэмплов из `n_boot` вошло в интервал).
 """
 
 from __future__ import annotations
@@ -36,13 +37,19 @@ def _resamples(
         yield order[pos]
 
 
-def _interval(values: list[float], alpha: float) -> tuple[float, float]:
+def _interval(values: list[float], alpha: float) -> tuple[float, float, int]:
+    """(нижняя, верхняя, число не-NaN ресэмплов)."""
     arr = np.asarray(values, dtype=float)
     arr = arr[~np.isnan(arr)]
     if arr.size == 0:
-        return float("nan"), float("nan")
+        return float("nan"), float("nan"), 0
     lo, hi = np.percentile(arr, [100 * alpha / 2, 100 * (1 - alpha / 2)])
-    return float(lo), float(hi)
+    return float(lo), float(hi), int(arr.size)
+
+
+def _result(head: float, values: list[float], alpha: float, return_n_valid: bool) -> tuple:
+    lo, hi, n_valid = _interval(values, alpha)
+    return (head, lo, hi, n_valid) if return_n_valid else (head, lo, hi)
 
 
 def group_bootstrap_ci(
@@ -52,11 +59,15 @@ def group_bootstrap_ci(
     n_boot: int = 2000,
     seed: int = 20261022,
     alpha: float = 0.05,
-) -> tuple[float, float, float]:
-    """(оценка на полной выборке, нижняя, верхняя граница) процентильного интервала."""
+    return_n_valid: bool = False,
+) -> tuple:
+    """(оценка на полной выборке, нижняя, верхняя граница) процентильного интервала.
+
+    С `return_n_valid=True` — ещё число ресэмплов, где статистика не NaN.
+    """
     estimate = float(stat(np.arange(n_items)))
     values = [float(stat(idx)) for idx in _resamples(n_items, groups, n_boot, seed)]
-    return (estimate, *_interval(values, alpha))
+    return _result(estimate, values, alpha, return_n_valid)
 
 
 def paired_bootstrap_diff(
@@ -67,15 +78,19 @@ def paired_bootstrap_diff(
     n_boot: int = 2000,
     seed: int = 20261022,
     alpha: float = 0.05,
-) -> tuple[float, float, float]:
-    """Интервал разности `stat_a − stat_b` на общих ресэмплах: (разность на полной, нижняя, верхняя)."""
+    return_n_valid: bool = False,
+) -> tuple:
+    """Интервал разности `stat_a − stat_b` на общих ресэмплах: (разность на полной, нижняя, верхняя).
+
+    С `return_n_valid=True` — ещё число ресэмплов, где разность не NaN.
+    """
     full = np.arange(n_items)
     diff = float(stat_a(full)) - float(stat_b(full))
     values = [
         float(stat_a(idx)) - float(stat_b(idx))
         for idx in _resamples(n_items, groups, n_boot, seed)
     ]
-    return (diff, *_interval(values, alpha))
+    return _result(diff, values, alpha, return_n_valid)
 
 
 def mcnemar(y, yhat_a, yhat_b) -> dict:
