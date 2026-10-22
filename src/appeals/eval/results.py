@@ -1,7 +1,7 @@
 """Запись агрегатов прогона (`metrics.json`, `manifest.json`) с проверкой на утечку сырых данных.
 
 В `experiments/results/` попадают только агрегаты: перед записью `check_no_raw` ищет в
-сериализованном JSON любой ID набора (как целый токен) и любой фрагмент текста обращения длиной
+payload любой ID набора (как целый токен или целое число) и любой фрагмент текста обращения длиной
 `WINDOW` символов. Поштучные оценки сюда не пишутся — они хранятся вне git (`<APPEALS_DATA_DIR>/runs`).
 """
 
@@ -35,6 +35,19 @@ def _strings(obj) -> list[str]:
     return []
 
 
+def _ints(obj) -> set[int]:
+    """Все целые значения вложенной структуры (bool и float не считаются)."""
+    if hasattr(obj, "item") and not isinstance(obj, (str, bytes)):
+        obj = obj.item()
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        return {obj}
+    if isinstance(obj, dict):
+        return {i for v in obj.values() for i in _ints(v)}
+    if isinstance(obj, (list, tuple, set)):
+        return {i for item in obj for i in _ints(item)}
+    return set()
+
+
 def _dumps(obj) -> str:
     return json.dumps(_clean(obj), ensure_ascii=False, indent=2, allow_nan=False, default=str)
 
@@ -55,19 +68,24 @@ def _clean(obj):
 def check_no_raw(payload: dict, df: pd.DataFrame) -> None:
     """`RawLeakError`, если в payload есть ID из `df` или фрагмент текста длиной `WINDOW`.
 
-    Проверяются сериализованный JSON и сами строки payload (до экранирования). Время — O(суммарной
+    Тексты ищутся в сериализованном JSON и в самих строках payload (до экранирования). ID ищутся
+    только в строках и ключах (как целый токен) и среди целых значений: цифры метрик вроде `0.750`
+    не совпадают с числовым ID `750`. Короткий числовой ID ещё может совпасть с частью строки
+    (например, даты в timestamp) — это ложный отказ, а не пропуск утечки. Время — O(суммарной
     длины текстов + размера payload): окна payload кладутся в множество, окна текстов ищутся в нём.
     Тексты короче `WINDOW` не проверяются. Сообщение об ошибке не содержит ID и текстов.
     """
-    sources = [_dumps(payload), *_strings(payload)]
-    tokens = {t for s in sources for t in _TOKEN.findall(s)}
+    strings = _strings(payload)
+    sources = [_dumps(payload), *strings]
+    tokens = {t for s in strings for t in _TOKEN.findall(s)}
+    ints = _ints(payload)
     windows = {s[i:i + WINDOW] for s in sources for i in range(len(s) - WINDOW + 1)}
-    joined = "\n".join(sources)
+    joined = "\n".join(strings)
 
     leaked_ids = 0
     for record_id in df["id"].astype(str):
         if _TOKEN.fullmatch(record_id):
-            leaked_ids += record_id in tokens
+            leaked_ids += record_id in tokens or (record_id.isdecimal() and int(record_id) in ints)
         else:  # ID с разделителями: ищем с границами «не буква/цифра»
             pattern = rf"(?<![^\W_]){re.escape(record_id)}(?![^\W_])"
             leaked_ids += re.search(pattern, joined) is not None

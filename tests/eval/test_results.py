@@ -1,5 +1,6 @@
 import json
 
+import pandas as pd
 import pytest
 
 from appeals.eval.results import RawLeakError, check_no_raw, write_results
@@ -34,6 +35,25 @@ def test_id_is_whole_token(sample_df):
     check_no_raw({"note": "X" + some_id + "9"}, sample_df)  # не целый токен — не утечка
     with pytest.raises(RawLeakError):
         check_no_raw({"note": f"see:{some_id}."}, sample_df)
+
+
+@pytest.fixture
+def numeric_id_df():
+    return pd.DataFrame({"id": ["750", "12"], "text": ["Синтетическое обращение о вкладе", "Ещё одно"]})
+
+
+def test_numeric_id_not_confused_with_metric_digits(numeric_id_df):
+    check_no_raw({"precision": 0.750, "recall": 0.1750, "share": 0.12, "n": 3}, numeric_id_df)
+
+
+def test_numeric_id_leak_as_int_detected(numeric_id_df):
+    with pytest.raises(RawLeakError):
+        check_no_raw({"worst": [750]}, numeric_id_df)
+
+
+def test_numeric_id_leak_as_string_detected(numeric_id_df):
+    with pytest.raises(RawLeakError):
+        check_no_raw({"worst": ["750"]}, numeric_id_df)
 
 
 def test_leak_message_has_no_raw(sample_df):
