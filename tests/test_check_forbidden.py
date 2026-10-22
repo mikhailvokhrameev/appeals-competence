@@ -1,4 +1,15 @@
+import pytest
+
+import check_forbidden
 from check_forbidden import find_forbidden, main
+
+
+@pytest.fixture(autouse=True)
+def _isolate_env(tmp_path, monkeypatch):
+    # настоящий .env репозитория не читается; переменные, выставленные load_dotenv, откатываются
+    monkeypatch.setattr(check_forbidden, "ROOT", tmp_path)
+    monkeypatch.setenv("FORBIDDEN_PATTERNS_FILE", "")
+    monkeypatch.delenv("FORBIDDEN_PATTERNS_FILE")
 
 
 def test_finds_pattern(tmp_path):

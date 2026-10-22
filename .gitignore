@@ -1,5 +1,6 @@
 .superpowers/
-.docs/nir/
+docs/superpowers/
+docs/nir/
 .env
 data/*
 !data/synthetic-sample/
