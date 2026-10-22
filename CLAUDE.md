@@ -13,9 +13,9 @@
 ## Команды
 - `uv sync` — окружение (extra для эмбеддера: `uv sync --extra embed`)
 - `uv run pytest` — тесты
-- `uv run pre-commit run --all-files` — проверки перед коммитом
+- `uv run pre-commit run --all-files` — проверки перед коммитом (gitleaks + check-forbidden; шаблоны запрещённых строк — файл вне git, путь в `FORBIDDEN_PATTERNS_FILE`)
 
-Прогон эксперимента, сборка DOCX отчёта, gitleaks — добавляются по мере появления.
+Прогон эксперимента, сборка DOCX отчёта — добавляются по мере появления.
 
 ## Git
 - Не упоминать Claude/ИИ в коммитах: без `Co-Authored-By`, без «Generated with».

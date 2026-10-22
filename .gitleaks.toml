@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Только необходимое"
+paths = ['''uv\.lock''']
