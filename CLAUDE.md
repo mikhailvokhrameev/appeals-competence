@@ -16,7 +16,7 @@
 - `uv run pre-commit run --all-files` — проверки перед коммитом (gitleaks + check-forbidden; шаблоны запрещённых строк — файл вне git, путь в `FORBIDDEN_PATTERNS_FILE`)
 - `uv run python scripts/check_chapter.py` — линтер главы (`--final` — перед сдачей: отсутствующие файлы и `TODO` — ошибки)
 - Сборка DOCX отчёта — скилл `build-nir-report`
-- `uv run python -m appeals.cli run experiments/configs/<name>.yaml --stage dev`, затем `--stage holdout` — прогон эксперимента: dev фиксирует порог; отложенная выборка оценивается один раз на сочетание «метод + разбиение + данные» (смена параметров не открывает её заново), каждая оценка пишется в `holdout_access.log`; `--force` — повтор в `holdout-N/` с записью в `overrides.log`, причину занести в журнал. Разбиение (привязано к хэшу данных: данные изменились — пересоздать), оценки, замки и журналы — в `APPEALS_DATA_DIR`, агрегаты — в `experiments/results/`
+- Прогон эксперимента — скилл `run-experiment`; смоук без данных: `uv run python -m appeals.cli run experiments/configs/<name>.yaml --stage dev --data synthetic --fake --out <tmp>`. Реальный прогон: `--stage dev` (фиксирует порог), затем `--stage holdout` — отложенная выборка оценивается один раз на сочетание «метод + разбиение + данные» (смена параметров не открывает её заново), каждая оценка пишется в `holdout_access.log`; `--force` — повтор в `holdout-N/` с записью в `overrides.log`, причину занести в журнал. Разбиение (привязано к хэшу данных: данные изменились — пересоздать), оценки, замки и журналы — в `APPEALS_DATA_DIR`, агрегаты — в `experiments/results/`
 
 ## Git
 - Не упоминать Claude/ИИ в коммитах: без `Co-Authored-By`, без «Generated with».

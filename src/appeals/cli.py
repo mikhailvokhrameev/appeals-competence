@@ -1,5 +1,11 @@
 """Прогон эксперимента: `python -m appeals.cli run CONFIG --stage dev|holdout [--force]`.
 
+Дымовой прогон конфига без данных Банка: `--data synthetic --fake --out DIR` — данные и правило метки из
+data/synthetic-sample (блок `data` конфига игнорируется), подделки вместо эмбеддера, всё состояние (разбиение,
+оценки, замки, кэш) — в `DIR/_state`, APPEALS_DATA_DIR не нужен и не затрагивается. Без `--out` синтетика
+пишется в experiments/results/smoke (в .gitignore). Подделки (`--fake`, APPEALS_FAKE_BACKENDS) допустимы только
+с `--data synthetic`: иначе они израсходовали бы единственную оценку отложенной выборки на настоящих данных.
+
 Раскладка (всё с ID и оценками — вне git, в APPEALS_DATA_DIR):
 - данные — `data.dir` конфига (путь от корня репозитория), иначе APPEALS_DATA_DIR;
 - разбиение — `<APPEALS_DATA_DIR>/splits/<name>.json`: создаётся при первом прогоне dev, дальше
@@ -16,6 +22,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 from pathlib import Path
@@ -43,6 +50,10 @@ from appeals.models.base import CostLog
 from appeals.models.registry import UnknownMethodError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+RESULTS_DIR = REPO_ROOT / "experiments" / "results"
+SMOKE_RESULTS_DIR = RESULTS_DIR / "smoke"  # в .gitignore: числа на синтетике — не результаты
+SYNTHETIC_DATA = {"dir": "data/synthetic-sample", "labeled": ["banks.jsonl", "other.jsonl"],
+                  "rule": "label_rule.yaml"}
 SPLIT_KEYS = ("holdout_frac", "n_folds", "n_repeats", "near_dup_threshold")
 # Ошибки, о которых достаточно одной строки: сообщения не содержат ID и текстов.
 CLEAN_ERRORS = (ConfigError, DataValidationError, SplitError, HarnessError, RawLeakError, UnknownMethodError)
@@ -53,8 +64,8 @@ def _fail(message: str) -> None:
     raise SystemExit(2)
 
 
-def _load_data(cfg: dict, settings: Settings) -> pd.DataFrame:
-    data = cfg["data"]
+def _load_data(cfg: dict, settings: Settings, synthetic: bool = False) -> pd.DataFrame:
+    data = SYNTHETIC_DATA if synthetic else cfg["data"]
     base = REPO_ROOT / data["dir"] if data.get("dir") else settings.data_dir
     rule = LabelRule.from_yaml(base / data["rule"])
     return load_labeled([base / p for p in data["labeled"]], rule)
@@ -98,6 +109,7 @@ def _manifest(cfg: dict, spec: dict, digest: str, df_hash: str, split: Split, be
     """`frozen` — замороженное состояние метода на dev (промпты, примеры, …; проверяется на утечку)."""
     return {"name": cfg["name"], "stage": stage, "method_spec": spec, "data_hash": df_hash,
             "split_fingerprint": split.fingerprint(), "config_hash": digest, "seed": split.seed, "beta": beta,
+            "data_source": cfg["data_source"],
             "cost_per_item": cost.per_item(n), "frozen": frozen}
 
 
@@ -175,15 +187,24 @@ def run(args: argparse.Namespace) -> int:
 
 
 def _run(args: argparse.Namespace) -> None:
-    settings = load_settings(Path(".env"))
+    synthetic = args.data == "synthetic"
+    results_dir = Path(args.results_dir or (SMOKE_RESULTS_DIR if synthetic else RESULTS_DIR))
+    # синтетика: всё состояние рядом с результатами, настоящий APPEALS_DATA_DIR не трогаем
+    settings = load_settings(Path(".env"), state_dir=results_dir / "_state" if synthetic else None)
+    if args.fake:
+        settings = dataclasses.replace(settings, fake_backends=True)
+    if settings.fake_backends and not synthetic:
+        _fail("подделки (--fake, APPEALS_FAKE_BACKENDS) допустимы только с --data synthetic: на настоящих данных "
+              "они израсходовали бы отложенную выборку")
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    cfg["data_source"] = "synthetic" if synthetic else "real"
     name, beta = cfg["name"], float(cfg.get("beta", 0.5))
-    df = _load_data(cfg, settings)
+    df = _load_data(cfg, settings, synthetic)
     df_hash = data_hash(df)
     split = _split(cfg, df, settings.data_dir / "splits" / f"{name}.json", df_hash)
     for spec in cfg["methods"]:
         run_dir = settings.data_dir / "runs" / name / str(spec.get("method"))
-        out_dir = Path(args.results_dir) / name / str(spec.get("method")) / args.stage
+        out_dir = results_dir / name / str(spec.get("method")) / args.stage
         if args.stage == "dev":
             _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash)
         else:
@@ -201,8 +222,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--stage", choices=["dev", "holdout"], required=True)
     p_run.add_argument("--force", action="store_true",
                        help="повторно оценить отложенную выборку (пишется в overrides.log; агрегаты — в holdout-N/)")
-    p_run.add_argument("--results-dir", default=str(REPO_ROOT / "experiments" / "results"),
-                       help="куда писать агрегаты (по умолчанию experiments/results)")
+    p_run.add_argument("--results-dir", "--out", dest="results_dir",
+                       help="куда писать агрегаты (по умолчанию experiments/results; с --data synthetic — "
+                            "experiments/results/smoke)")
+    p_run.add_argument("--data", choices=["synthetic"],
+                       help="synthetic: данные из data/synthetic-sample, состояние в <out>/_state (дымовой прогон)")
+    p_run.add_argument("--fake", action="store_true", help="подделки вместо эмбеддера (и LLM) — для дымового прогона")
     args = parser.parse_args(argv)
     return run(args)
 

@@ -42,15 +42,19 @@ def _get(name: str) -> str | None:
     return value if value else None
 
 
-def load_settings(env_file: Path | None = None) -> Settings:
-    """env_file=None читает только os.environ; иначе .env не перезаписывает уже заданное."""
+def load_settings(env_file: Path | None = None, *, state_dir: Path | None = None) -> Settings:
+    """env_file=None читает только os.environ; иначе .env не перезаписывает уже заданное.
+
+    `state_dir` (дымовой прогон на синтетике) подменяет APPEALS_DATA_DIR и APPEALS_CACHE_DIR: настоящий
+    каталог данных не нужен и не затрагивается; кэш — `<state_dir>/cache`.
+    """
     if env_file is not None:
         load_dotenv(env_file, override=False)
-    data_dir = _get("APPEALS_DATA_DIR")
+    data_dir = str(state_dir) if state_dir is not None else _get("APPEALS_DATA_DIR")
     if data_dir is None:
         raise ConfigError("Не задана переменная APPEALS_DATA_DIR (см. .env.example)")
     data_path = Path(data_dir)
-    cache = _get("APPEALS_CACHE_DIR")
+    cache = None if state_dir is not None else _get("APPEALS_CACHE_DIR")
     patterns = _get("FORBIDDEN_PATTERNS_FILE")
     fake = (_get("APPEALS_FAKE_BACKENDS") or "").lower() in {"1", "true"}
     return Settings(

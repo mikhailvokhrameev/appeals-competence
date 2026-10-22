@@ -15,6 +15,7 @@ def env(tmp_path, monkeypatch):
     data = tmp_path / "data"
     monkeypatch.setenv("APPEALS_DATA_DIR", str(data))
     monkeypatch.delenv("APPEALS_CACHE_DIR", raising=False)
+    monkeypatch.delenv("APPEALS_FAKE_BACKENDS", raising=False)
     monkeypatch.chdir(tmp_path)
     return data, tmp_path / "results"
 
@@ -163,3 +164,94 @@ def test_cli_reuses_split(env):
     before = path.read_text(encoding="utf-8")
     _run("dev", results)
     assert path.read_text(encoding="utf-8") == before
+
+
+def test_out_is_alias_of_results_dir(env, tmp_path):
+    data, _ = env
+    out = tmp_path / "via_out"
+    assert cli.main(["run", str(SMOKE), "--stage", "dev", "--out", str(out)]) == 0
+    assert (out / "smoke" / "all_cb" / "dev" / "metrics.json").exists()
+
+
+def test_data_synthetic_keeps_real_data_dir_untouched(env, tmp_path, monkeypatch):
+    data, _ = env
+    data.mkdir()
+    out = tmp_path / "out"
+    # конфиг указывает на другие данные — в режиме synthetic блок data игнорируется
+    cfg = _config(tmp_path, data={"labeled": ["nope.xlsx"], "rule": "nope.yaml"})
+    rc = cli.main(["run", str(cfg), "--stage", "dev", "--data", "synthetic", "--out", str(out)])
+    assert rc == 0
+    assert list(data.iterdir()) == []
+    assert (out / "_state" / "splits" / "smoke.json").exists()
+    assert (out / "_state" / "runs" / "smoke" / "all_cb" / "dev.json").exists()
+    assert (out / "smoke" / "all_cb" / "dev" / "metrics.json").exists()
+
+
+def test_data_synthetic_works_without_data_dir_env(env, tmp_path, monkeypatch):
+    monkeypatch.delenv("APPEALS_DATA_DIR")
+    assert cli.main(["run", str(SMOKE), "--stage", "dev", "--data", "synthetic", "--out", str(tmp_path / "o")]) == 0
+    # без synthetic переменная по-прежнему обязательна
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["run", str(SMOKE), "--stage", "dev", "--out", str(tmp_path / "o2")])
+    assert exc.value.code == 2
+
+
+def test_data_synthetic_holdout_uses_same_state(env, tmp_path):
+    out = tmp_path / "out"
+    base = ["run", str(SMOKE), "--data", "synthetic", "--out", str(out)]
+    assert cli.main([*base, "--stage", "dev"]) == 0
+    assert cli.main([*base, "--stage", "holdout"]) == 0
+    assert (out / "_state" / "locks").exists()
+    assert (out / "smoke" / "all_cb" / "holdout" / "metrics.json").exists()
+
+
+def test_fake_flag_selects_fake_embedder(env, tmp_path, capsys):
+    out = tmp_path / "out"
+    cfg = _config(tmp_path, methods=[{"method": "encoder_lr"}])
+    assert cli.main(["run", str(cfg), "--stage", "dev", "--data", "synthetic", "--fake", "--out", str(out)]) == 0
+    assert (out / "smoke" / "encoder_lr" / "dev" / "metrics.json").exists()
+
+
+def test_fake_refused_on_real_data_flag(env, tmp_path, capsys):
+    data, results = env
+    err = _refused(capsys, "holdout", results, "--fake")
+    assert "--data synthetic" in err
+    assert not data.exists() and not results.exists()
+
+
+def test_fake_refused_on_real_data_env(env, tmp_path, monkeypatch, capsys):
+    data, results = env
+    monkeypatch.setenv("APPEALS_FAKE_BACKENDS", "1")
+    err = _refused(capsys, "dev", results)
+    assert "APPEALS_FAKE_BACKENDS" in err
+    assert not data.exists() and not results.exists()
+
+
+def test_fake_env_allowed_with_synthetic(env, tmp_path, monkeypatch):
+    monkeypatch.setenv("APPEALS_FAKE_BACKENDS", "1")
+    assert cli.main(["run", str(SMOKE), "--stage", "dev", "--data", "synthetic", "--out", str(tmp_path / "o")]) == 0
+
+
+def test_synthetic_default_out_is_smoke_dir(env, tmp_path, monkeypatch):
+    smoke = tmp_path / "default_smoke"
+    monkeypatch.setattr(cli, "SMOKE_RESULTS_DIR", smoke)
+    monkeypatch.setattr(cli, "RESULTS_DIR", tmp_path / "must_stay_empty")
+    assert cli.main(["run", str(SMOKE), "--stage", "dev", "--data", "synthetic"]) == 0
+    assert (smoke / "smoke" / "all_cb" / "dev" / "metrics.json").exists()
+    assert (smoke / "_state" / "splits" / "smoke.json").exists()
+    assert not (tmp_path / "must_stay_empty").exists()
+    # явный --out главнее
+    other = tmp_path / "explicit"
+    assert cli.main(["run", str(SMOKE), "--stage", "dev", "--data", "synthetic", "--out", str(other)]) == 0
+    assert (other / "smoke" / "all_cb" / "dev" / "metrics.json").exists()
+
+
+def test_manifest_data_source(env, tmp_path):
+    data, results = env
+    out = tmp_path / "syn"
+    assert cli.main(["run", str(SMOKE), "--stage", "dev", "--data", "synthetic", "--out", str(out)]) == 0
+    manifest = json.loads((out / "smoke" / "all_cb" / "dev" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["data_source"] == "synthetic"
+    assert _run("dev", results) == 0
+    manifest = json.loads((results / "smoke" / "all_cb" / "dev" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["data_source"] == "real"
