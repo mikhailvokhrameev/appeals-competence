@@ -7,7 +7,9 @@ from appeals.data.load import data_hash
 from appeals.eval.harness import (
     HarnessError,
     HoldoutLockedError,
+    check_holdout_lock,
     config_hash,
+    prepare_holdout,
     run_dev,
     run_holdout,
     set_lock_status,
@@ -229,3 +231,20 @@ def test_holdout_metrics_report_valid_resamples(sample_df, sample_split, setting
         assert set(block["n_boot_valid"]) == {"precision", "recall", "fbeta", "pr_auc"}
         assert all(0 <= n <= 40 for n in block["n_boot_valid"].values())
     assert res.metrics["n_boot_valid"]["precision"] == 40
+
+
+def test_prepare_holdout_writes_nothing(sample_df, sample_split, settings, tmp_path):
+    lock_dir = tmp_path / "locks"
+    dev = run_dev({"method": "all_cb"}, sample_df, sample_split, settings)
+    pending = prepare_holdout({"method": "all_cb"}, dev, sample_df, sample_split, settings, lock_dir)
+    assert not lock_dir.exists()
+    assert pending.p.shape == (len(sample_split.holdout_ids),)
+
+
+def test_check_holdout_lock_after_run(sample_df, sample_split, settings, tmp_path):
+    spec = {"method": "all_cb"}
+    dev = run_dev(spec, sample_df, sample_split, settings)
+    assert check_holdout_lock(spec, dev, sample_df, sample_split, tmp_path) is None
+    run_holdout(spec, dev, sample_df, sample_split, settings, lock_dir=tmp_path, n_boot=50)
+    msg = check_holdout_lock(spec, dev, sample_df, sample_split, tmp_path)
+    assert "all_cb" in msg and "--force" in msg

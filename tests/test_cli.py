@@ -5,6 +5,8 @@ import pytest
 import yaml
 
 from appeals import cli
+from appeals.models import registry
+from appeals.models.trivial import AllCB
 
 SMOKE = Path(__file__).resolve().parents[1] / "experiments" / "configs" / "smoke.yaml"
 
@@ -257,3 +259,61 @@ def test_manifest_data_source(env, tmp_path):
     assert _run("dev", results) == 0
     manifest = json.loads((results / "smoke" / "all_cb" / "dev" / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["data_source"] == "real"
+
+
+class Flaky(AllCB):
+    fail = False
+
+    def predict_proba(self, texts, meta):
+        if Flaky.fail:
+            raise RuntimeError("boom")
+        return super().predict_proba(texts, meta)
+
+
+def test_cli_failed_method_leaves_no_locks(env, tmp_path):
+    data, results = env
+    cfg = _config(tmp_path, methods=[{"method": "all_cb"}, {"method": "flaky"}])
+    with registry.override("flaky", Flaky):
+        Flaky.fail = False
+        assert _run("dev", results, config=cfg) == 0
+        Flaky.fail = True
+        try:
+            with pytest.raises(RuntimeError):
+                _run("holdout", results, config=cfg)
+            assert not (data / "locks").exists()
+        finally:
+            Flaky.fail = False
+        assert _run("holdout", results, config=cfg) == 0
+    assert len(list((data / "locks").glob("*.lock"))) == 2
+
+
+def test_cli_all_locked_methods_named(env, capsys, tmp_path):
+    data, results = env
+    cfg = _config(tmp_path, methods=[{"method": "all_cb"}, {"method": "keywords"}])
+    _run("dev", results, config=cfg)
+    _run("holdout", results, config=cfg)
+    err = _refused(capsys, "holdout", results, config=cfg)
+    assert "all_cb" in err and "keywords" in err
+
+
+def test_cli_partially_locked_names_only_locked(env, capsys, tmp_path):
+    data, results = env
+    _run("dev", results)
+    _run("holdout", results)
+    cfg = _config(tmp_path, methods=[{"method": "all_cb"}, {"method": "keywords"}])
+    _run("dev", results, config=cfg)
+    err = _refused(capsys, "holdout", results, config=cfg)
+    assert "all_cb" in err and "keywords" not in err
+    assert len(list((data / "locks").glob("*.lock"))) == 1
+
+
+def test_cli_force_two_methods(env, tmp_path):
+    data, results = env
+    cfg = _config(tmp_path, methods=[{"method": "all_cb"}, {"method": "keywords"}])
+    _run("dev", results, config=cfg)
+    _run("holdout", results, config=cfg)
+    assert _run("holdout", results, "--force", config=cfg) == 0
+    log = (data / "locks" / "overrides.log").read_text(encoding="utf-8").strip().splitlines()
+    assert len(log) == 2
+    for m in ("all_cb", "keywords"):
+        assert (results / "smoke" / m / "holdout-2" / "metrics.json").exists()

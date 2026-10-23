@@ -16,6 +16,9 @@ data/synthetic-sample (блок `data` конфига игнорируется),
 - агрегаты — `<results-dir>/<name>/<method>/{dev,holdout}/` (по умолчанию experiments/results);
   повторная оценка с `--force` пишется в `holdout-2/`, `holdout-3/`, … — первая не перезаписывается.
 
+holdout: замки ставятся только после того, как все методы конфига получили оценки; сбой на этапе записи оставляет
+все методы запертыми со статусом `started` — повтор одним `--force`.
+
 Ошибки (данные, разбиение, метод, утечка, замок) — одна строка в stderr и код 2, без трассировки.
 """
 
@@ -40,9 +43,13 @@ from appeals.eval.harness import (
     STATUS_WRITTEN,
     DevResult,
     HarnessError,
+    HoldoutLockedError,
+    check_holdout_lock,
     config_hash,
+    lock_holdout,
+    prepare_holdout,
     run_dev,
-    run_holdout,
+    score_holdout,
     set_lock_status,
 )
 from appeals.eval.results import RawLeakError, git_commit, write_results
@@ -158,11 +165,8 @@ def _holdout_dir(out_dir: Path, force: bool) -> Path:
     return candidate
 
 
-def _holdout(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, force) -> None:
-    dev, state = _load_dev(run_dir, spec, split, df_hash, beta)
-    n_boot = int(cfg.get("bootstrap", {}).get("n_boot", 2000))
-    lock_dir = settings.data_dir / "locks"
-    res = run_holdout(spec, dev, df, split, settings, lock_dir=lock_dir, beta=beta, force=force, n_boot=n_boot)
+def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir, df_hash, force, n_boot,
+                   lock_dir) -> None:
     res.scores.to_csv(run_dir / "holdout_scores.csv", index=False)
     manifest = _manifest(cfg, spec, res.config_hash, df_hash, split, beta, res.cost, len(res.scores), "holdout",
                          dev.frozen)
@@ -176,6 +180,32 @@ def _holdout(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, fo
     shown = ", ".join(f"{k}={res.metrics[k][0]:.3f} [{res.metrics[k][1]:.3f}; {res.metrics[k][2]:.3f}]"
                       for k in ("precision", "recall", "fbeta", "pr_auc"))
     print(f"holdout {spec['method']}: {shown} -> {path}")
+
+
+def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force) -> None:
+    """Все методы конфига: проверка замков -> оценки -> замки -> интервалы и запись.
+
+    Замки ставятся только после того, как каждый метод получил оценки: сбой метода не запирает остальные.
+    """
+    name = cfg["name"]
+    n_boot = int(cfg.get("bootstrap", {}).get("n_boot", 2000))
+    lock_dir = settings.data_dir / "locks"
+    items = []
+    for spec in cfg["methods"]:
+        run_dir = settings.data_dir / "runs" / name / str(spec.get("method"))
+        out_dir = results_dir / name / str(spec.get("method")) / "holdout"
+        dev, state = _load_dev(run_dir, spec, split, df_hash, beta)
+        items.append((spec, dev, state, run_dir, out_dir))
+    if not force:
+        msgs = [m for spec, dev, *_ in items if (m := check_holdout_lock(spec, dev, df, split, lock_dir))]
+        if msgs:
+            raise HoldoutLockedError("; ".join(msgs))
+    pending = [prepare_holdout(spec, dev, df, split, settings, lock_dir, force) for spec, dev, *_ in items]
+    evals = [lock_holdout(p, lock_dir, force) for p in pending]
+    for (spec, dev, state, run_dir, out_dir), p, n_eval in zip(items, pending, evals):
+        res = score_holdout(p, dev, df, split, beta, n_boot, n_eval)
+        _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir, df_hash, force, n_boot,
+                       lock_dir)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -202,13 +232,13 @@ def _run(args: argparse.Namespace) -> None:
     df = _load_data(cfg, settings, synthetic)
     df_hash = data_hash(df)
     split = _split(cfg, df, settings.data_dir / "splits" / f"{name}.json", df_hash)
-    for spec in cfg["methods"]:
-        run_dir = settings.data_dir / "runs" / name / str(spec.get("method"))
-        out_dir = results_dir / name / str(spec.get("method")) / args.stage
-        if args.stage == "dev":
+    if args.stage == "holdout":
+        _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, args.force)
+    else:
+        for spec in cfg["methods"]:
+            run_dir = settings.data_dir / "runs" / name / str(spec.get("method"))
+            out_dir = results_dir / name / str(spec.get("method")) / "dev"
             _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash)
-        else:
-            _holdout(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, args.force)
     if args.force and args.stage == "holdout":
         print(f"--force: повторная оценка отложенной выборки записана в {settings.data_dir / 'locks' / 'overrides.log'}; "
               "зафиксируйте это и причину в docs/journal")

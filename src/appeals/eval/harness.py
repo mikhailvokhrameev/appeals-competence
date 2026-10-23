@@ -7,6 +7,8 @@ OOF-оценках. На отложенной выборке ничего не �
 после оценки пишется замок `<lock_dir>/<config_hash>.lock` (со статусом `started`; CLI меняет его
 на `results_written` после записи агрегатов). Повтор — с той же или с изменённой конфигурацией
 метода (другой config_hash) — только с `force=True` и записью в `<lock_dir>/overrides.log`.
+Отложенная выборка оценивается в два шага: `prepare_holdout` (обучение и оценки, без записи) и
+`lock_holdout` (журнал и замок); CLI ставит замки только после prepare всех методов конфига.
 Каждая оценка отложенной выборки дописывается в `<lock_dir>/holdout_access.log`
 (время, метод, config_hash, отпечаток разбиения, data_hash, forced=yes|no). Сообщения об ошибках
 не содержат ID и текстов.
@@ -248,27 +250,48 @@ def set_lock_status(lock_dir: Path, digest: str, status: str) -> None:
     path.write_text(_canonical(info) + "\n", encoding="utf-8")
 
 
-def run_holdout(
+@dataclass
+class PendingHoldout:
+    """Метод обучен и оценён на отложенной выборке, но замок ещё не поставлен и ничего не записано."""
+
+    name: str
+    digest: str
+    fingerprint: str
+    dhash: str
+    locks: list[dict]  # блокирующие замки, найденные при подготовке (непусто только с force)
+    y: np.ndarray
+    p: np.ndarray
+    method: object  # обученный метод: из него берутся cost и frozen_state()
+
+
+def _holdout_key(method_spec: dict, dev: DevResult, df: pd.DataFrame, split: Split) -> tuple[str, str, str, str]:
+    name, fingerprint, dhash = str(method_spec.get("method")), split.fingerprint(), data_hash(df)
+    return name, fingerprint, dhash, config_hash(method_spec, dev.frozen, fingerprint, dhash)
+
+
+def check_holdout_lock(method_spec: dict, dev: DevResult, df: pd.DataFrame, split: Split, lock_dir: Path) -> str | None:
+    """Сообщение о блокирующих замках метода или None. Ничего не пишет и не обучает."""
+    name, fingerprint, dhash, digest = _holdout_key(method_spec, dev, df, split)
+    locks = _blocking_locks(Path(lock_dir), digest, name, fingerprint, dhash)
+    return _locked_message(name, locks) if locks else None
+
+
+def prepare_holdout(
     method_spec: dict,
     dev: DevResult,
     df: pd.DataFrame,
     split: Split,
     settings: Settings,
     lock_dir: Path,
-    beta: float = 0.5,
     force: bool = False,
-    n_boot: int = 2000,
-) -> HoldoutResult:
-    """Обучение на всём dev, оценка отложенной выборки при пороге из dev, интервалы.
+) -> PendingHoldout:
+    """Проверить замки, обучить метод на всём dev и получить оценки отложенной выборки.
 
-    Интервалы — групповой бутстреп; группы почти-дублей пересчитываются по всем размеченным
-    текстам с порогом `split.params["near_dup_threshold"]` и берутся для строк отложенной выборки.
+    Ничего не пишет (`lock_dir` не создаётся): сбой здесь не расходует отложенную выборку.
     """
     by_id = _indexed(df, split)
-    lock_dir = Path(lock_dir)
-    name, fingerprint, dhash = str(method_spec.get("method")), split.fingerprint(), data_hash(df)
-    digest = config_hash(method_spec, dev.frozen, fingerprint, dhash)
-    locks = _blocking_locks(lock_dir, digest, name, fingerprint, dhash)
+    name, fingerprint, dhash, digest = _holdout_key(method_spec, dev, df, split)
+    locks = _blocking_locks(Path(lock_dir), digest, name, fingerprint, dhash)
     if locks and not force:
         raise HoldoutLockedError(_locked_message(name, locks))
 
@@ -277,16 +300,42 @@ def run_holdout(
     texts, y, meta = _part(by_id, split.holdout_ids)
     p = _predict(method, texts, meta)
     _require_finite(p, "на отложенной выборке")
+    return PendingHoldout(name, digest, fingerprint, dhash, locks, y, p, method)
 
+
+def lock_holdout(pending: PendingHoldout, lock_dir: Path, force: bool = False) -> int:
+    """Журнал доступа, запись об override (если force и были замки) и замок со статусом `started`.
+
+    Возвращает число оценок (метод, разбиение, данные), включая эту.
+    """
+    lock_dir = Path(lock_dir)
     lock_dir.mkdir(parents=True, exist_ok=True)
-    if force and locks:
-        _append_override(lock_dir, digest, name)
-    evaluations = _append_access(lock_dir, name, digest, fingerprint, dhash, force)
-    (lock_dir / f"{digest}.lock").write_text(
-        _canonical({"config_hash": digest, "method": name, "split_fingerprint": fingerprint, "data_hash": dhash,
-                    "status": STATUS_STARTED, "timestamp": _now()}) + "\n",
+    if force and pending.locks:
+        _append_override(lock_dir, pending.digest, pending.name)
+    evaluations = _append_access(lock_dir, pending.name, pending.digest, pending.fingerprint, pending.dhash, force)
+    (lock_dir / f"{pending.digest}.lock").write_text(
+        _canonical({"config_hash": pending.digest, "method": pending.name, "split_fingerprint": pending.fingerprint,
+                    "data_hash": pending.dhash, "status": STATUS_STARTED, "timestamp": _now()}) + "\n",
         encoding="utf-8")
+    return evaluations
 
+
+def score_holdout(
+    pending: PendingHoldout,
+    dev: DevResult,
+    df: pd.DataFrame,
+    split: Split,
+    beta: float,
+    n_boot: int,
+    evaluations: int,
+) -> HoldoutResult:
+    """Интервалы и подгруппы по готовым оценкам.
+
+    Интервалы — групповой бутстреп; группы почти-дублей пересчитываются по всем размеченным
+    текстам с порогом `split.params["near_dup_threshold"]` и берутся для строк отложенной выборки.
+    """
+    by_id = _indexed(df, split)
+    y, p = pending.y, pending.p
     threshold_dup = split.params.get("near_dup_threshold", DEFAULT_THRESHOLD)
     all_groups = near_duplicate_groups(df["text"].astype(str).tolist(), threshold=threshold_dup)
     group_of = dict(zip(df["id"].astype(str), all_groups))
@@ -300,4 +349,22 @@ def run_holdout(
     metrics = evaluate(everything)
     subgroups = {"banks": evaluate(banks), "other": evaluate(~banks)}
     scores = pd.DataFrame({"id": split.holdout_ids, "score": p})
-    return HoldoutResult(scores, metrics, subgroups, method.cost, digest, method.frozen_state(), evaluations)
+    return HoldoutResult(scores, metrics, subgroups, pending.method.cost, pending.digest,
+                         pending.method.frozen_state(), evaluations)
+
+
+def run_holdout(
+    method_spec: dict,
+    dev: DevResult,
+    df: pd.DataFrame,
+    split: Split,
+    settings: Settings,
+    lock_dir: Path,
+    beta: float = 0.5,
+    force: bool = False,
+    n_boot: int = 2000,
+) -> HoldoutResult:
+    """Обучение на всём dev, оценка отложенной выборки при пороге из dev, интервалы (prepare -> lock -> score)."""
+    pending = prepare_holdout(method_spec, dev, df, split, settings, lock_dir, force)
+    evaluations = lock_holdout(pending, lock_dir, force)
+    return score_holdout(pending, dev, df, split, beta, n_boot, evaluations)
