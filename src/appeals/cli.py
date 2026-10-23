@@ -152,8 +152,10 @@ def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash) -> Non
                "manifest": _manifest(cfg, spec, digest, df_hash, split, beta, dev.cost, len(dev.oof), "dev",
                                      dev.frozen)}
     path = write_results(out_dir, payload, df)
-    shown = ", ".join(f"{k}={v:.3f}" for k, v in dev.dev_metrics.items() if k != "stages")
-    print(f"dev {spec['method']}: порог {dev.threshold:.3f}; {shown}{_stages_text(dev.dev_metrics)} -> {path}")
+    # вложенные ключи (stages, band_candidates) печатаются отдельно
+    shown = ", ".join(f"{k}={v:.3f}" for k, v in dev.dev_metrics.items() if isinstance(v, (int, float)))
+    band = f"; полоса {dev.frozen['band']}" if "band_candidates" in dev.dev_metrics else ""
+    print(f"dev {spec['method']}: порог {dev.threshold:.3f}; {shown}{_stages_text(dev.dev_metrics)}{band} -> {path}")
 
 
 def _stages_text(metrics: dict) -> str:

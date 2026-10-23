@@ -12,6 +12,7 @@ from appeals.eval.harness import (
     prepare_holdout,
     run_dev,
     run_holdout,
+    select_band,
     set_lock_status,
 )
 from appeals.models import registry
@@ -347,3 +348,76 @@ def test_cascade_fake_runs_dev_and_holdout(sample_df, sample_split, settings, tm
     res = run_holdout(spec, dev, sample_df, sample_split, fake, lock_dir=tmp_path, n_boot=20)
     assert res.metrics["stages"]["verified_share"] == 0.0
     assert res.cost.llm_calls == 3 * len(sample_split.holdout_ids)
+
+
+def _dev(fbeta, llm_share):
+    """DevResult только с тем, что смотрит select_band."""
+    import pandas as pd
+
+    from appeals.eval.harness import DevResult
+    from appeals.models.base import CostLog
+
+    return DevResult(pd.DataFrame(), 0.5, [0.5], {"fbeta": fbeta, "stages": {"llm_share": llm_share}}, CostLog(), {})
+
+
+def test_select_band_prefers_cheaper_within_tol():
+    res = {(0.3, 0.7): _dev(fbeta=0.900, llm_share=0.4), (0.4, 0.6): _dev(fbeta=0.895, llm_share=0.2),
+           (0.1, 0.9): _dev(fbeta=0.880, llm_share=0.8)}
+    assert select_band(res, tol=0.01) == (0.4, 0.6)
+
+
+def test_select_band_best_when_others_out_of_tol():
+    res = {(0.3, 0.7): _dev(fbeta=0.900, llm_share=0.4), (0.4, 0.6): _dev(fbeta=0.850, llm_share=0.2)}
+    assert select_band(res, tol=0.01) == (0.3, 0.7)
+
+
+def test_select_band_tie_on_share_takes_higher_fbeta_then_narrower():
+    res = {(0.3, 0.7): _dev(fbeta=0.900, llm_share=0.2), (0.35, 0.65): _dev(fbeta=0.895, llm_share=0.2)}
+    assert select_band(res, tol=0.01) == (0.3, 0.7)
+    res = {(0.3, 0.7): _dev(fbeta=0.9, llm_share=0.2), (0.35, 0.65): _dev(fbeta=0.9, llm_share=0.2)}
+    assert select_band(res, tol=0.01) == (0.35, 0.65)
+
+
+def test_select_band_needs_candidates():
+    with pytest.raises(HarnessError):
+        select_band({})
+
+
+HYBRID_BANDS = {"method": "hybrid", "cheap": {"method": "tfidf_lr"}, "llm": {"method": "llm_zero"},
+                "bands": [[0.3, 0.7], [0.4, 0.6], [0.2, 0.8]]}
+
+
+def test_run_dev_expands_bands_and_freezes_choice(sample_df, sample_split, settings):
+    import dataclasses
+
+    fake = dataclasses.replace(settings, fake_backends=True)
+    dev = run_dev(HYBRID_BANDS, sample_df, sample_split, fake)
+    cands = dev.dev_metrics["band_candidates"]
+    assert [c["band"] for c in cands] == HYBRID_BANDS["bands"]
+    assert all(set(c) == {"band", "fbeta", "llm_share"} for c in cands)
+    by_band = {tuple(c["band"]): _dev(c["fbeta"], c["llm_share"]) for c in cands}
+    assert tuple(dev.frozen["band"]) == select_band(by_band)
+    chosen = next(c for c in cands if c["band"] == dev.frozen["band"])
+    assert dev.dev_metrics["fbeta"] == chosen["fbeta"]
+    assert dev.dev_metrics["stages"]["llm_share"] == chosen["llm_share"]
+
+
+def test_run_dev_bands_need_candidates(sample_df, sample_split, settings):
+    with pytest.raises(HarnessError, match="bands"):
+        run_dev({**HYBRID_BANDS, "bands": []}, sample_df, sample_split, settings)
+
+
+def test_holdout_uses_band_chosen_on_dev(sample_df, sample_split, settings, tmp_path):
+    import dataclasses
+
+    fake = dataclasses.replace(settings, fake_backends=True)
+    dev = run_dev(HYBRID_BANDS, sample_df, sample_split, fake)
+    pending = prepare_holdout(HYBRID_BANDS, dev, sample_df, sample_split, fake, lock_dir=tmp_path)
+    assert pending.frozen["band"] == dev.frozen["band"]
+    assert set(pending.stages) == {"n", "llm", "llm_fallback"}
+
+
+def test_holdout_bands_without_frozen_band_refused(sample_df, sample_split, settings, tmp_path):
+    dev = _dev(0.9, 0.2)
+    with pytest.raises(HarnessError, match="band"):
+        prepare_holdout(HYBRID_BANDS, dev, sample_df, sample_split, settings, lock_dir=tmp_path)

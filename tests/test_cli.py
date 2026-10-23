@@ -419,3 +419,19 @@ def test_fake_cascade_writes_stage_shares(env, tmp_path, capsys):
         metrics = json.loads((out / "smoke" / "cascade" / stage / "metrics.json").read_text(encoding="utf-8"))
         assert metrics["metrics"]["stages"]["unanimous_share"] == 1.0
     assert "unanimous_share=1.000" in capsys.readouterr().out
+
+
+def test_fake_hybrid_bands_dev_then_holdout(env, tmp_path, capsys):
+    out = tmp_path / "out"
+    spec = {"method": "hybrid", "cheap": {"method": "tfidf_lr"}, "llm": {"method": "llm_few", "k_shot": 2},
+            "bands": [[0.3, 0.7], [0.4, 0.6]]}
+    cfg = _config(tmp_path, methods=[spec])
+    for stage in ("dev", "holdout"):
+        assert cli.main(["run", str(cfg), "--stage", stage, "--data", "synthetic", "--fake", "--out", str(out)]) == 0
+    base = out / "smoke" / "hybrid"
+    read = lambda stage, name: json.loads((base / stage / name).read_text(encoding="utf-8"))  # noqa: E731
+    band = read("dev", "manifest.json")["frozen"]["band"]
+    assert band in spec["bands"] and len(read("dev", "metrics.json")["metrics"]["band_candidates"]) == 2
+    assert read("holdout", "manifest.json")["holdout_frozen"]["band"] == band
+    assert "llm_share" in read("holdout", "metrics.json")["metrics"]["stages"]
+    assert "llm_share=" in capsys.readouterr().out

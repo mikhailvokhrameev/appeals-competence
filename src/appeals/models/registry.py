@@ -9,6 +9,7 @@ from appeals.config import Settings
 from appeals.models.base import Method
 from appeals.models.embeddings import Embedder, FakeEmbedder
 from appeals.models.encoder import EncoderLR
+from appeals.models.hybrid import Hybrid
 from appeals.models.keywords import REPO_ROOT, Keywords
 from appeals.models.llm.cascade import Cascade
 from appeals.models.llm.client import FakeLLM, LLMClient
@@ -18,7 +19,6 @@ from appeals.models.trivial import AllCB
 
 # Значение — фабрика `(settings=..., **параметры) -> Method`; класс, конструктор которого
 # принимает `settings=None`, сам является фабрикой.
-# Остальные методы (hybrid) регистрируются по мере реализации.
 
 DEFAULT_PROMPT = "experiments/prompts/classify_v1.md"
 DEFAULT_VERIFY_PROMPT = "experiments/prompts/verify_v1.md"
@@ -81,6 +81,20 @@ def _cascade(
     return Cascade(_llm_client(settings), REPO_ROOT / prompt, REPO_ROOT / verify_prompt, **params)
 
 
+def _hybrid(settings: Settings, cheap: dict, llm: dict, band: list[float] | None = None, **params) -> Method:
+    """`cheap` и `llm` — вложенные спецификации методов реестра; `band` — [lo, hi].
+
+    Кандидаты `bands` разворачивает харнесс на dev (`run_dev`), сюда приходит одна выбранная полоса.
+    """
+    if "bands" in params:
+        raise ValueError("hybrid: `bands` разворачивает харнесс (run_dev), в метод передаётся одна полоса `band`")
+    if params:
+        raise ValueError(f"hybrid: неизвестные параметры {', '.join(sorted(params))}")
+    if band is None:
+        raise ValueError("hybrid: нужна полоса `band` = [lo, hi] (или кандидаты `bands` в конфиге)")
+    return Hybrid(build(cheap, settings), build(llm, settings), band)
+
+
 _METHODS: dict[str, Callable[..., Method]] = {
     "all_cb": AllCB,
     "keywords": Keywords,
@@ -89,6 +103,7 @@ _METHODS: dict[str, Callable[..., Method]] = {
     "llm_zero": _llm_zero,
     "llm_few": _llm_few,
     "cascade": _cascade,
+    "hybrid": _hybrid,
 }
 
 

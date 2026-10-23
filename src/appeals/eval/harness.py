@@ -133,6 +133,52 @@ def _stage_shares(counts: dict[str, int]) -> dict[str, float]:
     return {f"{k}_share": v / n if n else 0.0 for k, v in counts.items() if k != "n"}
 
 
+def select_band(dev_results: dict[tuple, DevResult], tol: float = 0.01) -> tuple[float, float]:
+    """Полоса гибрида по результатам dev кандидатов (только dev; на отложенной выборке не выбирается).
+
+    Берутся кандидаты с OOF-Fβ (`dev_metrics["fbeta"]`) не ниже лучшего минус `tol`; из них —
+    с наименьшей долей вызовов LLM (`dev_metrics["stages"]["llm_share"]`), при равенстве — с большим
+    Fβ, затем более узкая полоса.
+    """
+    if not dev_results:
+        raise HarnessError("нет кандидатов полосы гибрида")
+    fbeta = {band: float(r.dev_metrics["fbeta"]) for band, r in dev_results.items()}
+    share = {band: float(r.dev_metrics["stages"]["llm_share"]) for band, r in dev_results.items()}
+    best = max(fbeta.values())
+    close = [band for band in dev_results if fbeta[band] >= best - tol]
+    chosen = min(close, key=lambda b: (share[b], -fbeta[b], b[1] - b[0]))
+    return (float(chosen[0]), float(chosen[1]))
+
+
+def _run_dev_bands(method_spec: dict, df: pd.DataFrame, split: Split, settings: Settings, beta: float) -> DevResult:
+    """Прогнать dev для каждой полосы из `bands`, выбрать `select_band`; кандидаты — в `dev_metrics`."""
+    bands = method_spec["bands"]
+    if not isinstance(bands, list) or not bands or any(not isinstance(b, (list, tuple)) or len(b) != 2 for b in bands):
+        raise HarnessError("bands гибрида — непустой список полос [lo, hi]")
+    base = {k: v for k, v in method_spec.items() if k != "bands"}
+    results: dict[tuple, DevResult] = {}
+    for band in bands:
+        key = (float(band[0]), float(band[1]))
+        if key in results:
+            raise HarnessError(f"полоса {list(key)} указана в bands дважды")
+        results[key] = run_dev({**base, "band": list(key)}, df, split, settings, beta)
+    chosen = results[select_band(results, tol=0.01)]
+    chosen.dev_metrics["band_candidates"] = [
+        {"band": list(key), "fbeta": r.dev_metrics["fbeta"], "llm_share": r.dev_metrics["stages"]["llm_share"]}
+        for key, r in results.items()
+    ]
+    return chosen
+
+
+def _resolve_band(method_spec: dict, dev: DevResult) -> dict:
+    """Спецификация с `bands` -> с полосой `band`, выбранной на dev (`dev.frozen["band"]`)."""
+    if "bands" not in method_spec:
+        return method_spec
+    if "band" not in dev.frozen:
+        raise HarnessError("в замороженном состоянии dev нет полосы band гибрида: перезапустите --stage dev")
+    return {**{k: v for k, v in method_spec.items() if k != "bands"}, "band": dev.frozen["band"]}
+
+
 def run_dev(method_spec: dict, df: pd.DataFrame, split: Split, settings: Settings, beta: float = 0.5) -> DevResult:
     """OOF-оценки по всем повторам и фолдам, порог и метрики dev.
 
@@ -141,7 +187,13 @@ def run_dev(method_spec: dict, df: pd.DataFrame, split: Split, settings: Setting
     фолда (то, что задаётся конфигурацией и одинаково для всех фолдов). Если у метода есть
     `stage_counts` (счётчики этапов с ключом `n`), они суммируются по фолдам и попадают в
     `dev_metrics["stages"]` долями `{k}_share`.
+
+    Спецификация с `bands` (кандидаты полосы гибрида) прогоняется для каждой полосы; возвращается
+    результат полосы, выбранной `select_band` (она во `frozen["band"]`), а все кандидаты
+    `{band, fbeta, llm_share}` — в `dev_metrics["band_candidates"]`.
     """
+    if "bands" in method_spec:
+        return _run_dev_bands(method_spec, df, split, settings, beta)
     by_id = _indexed(df, split)
     rows, cost, method, stages = [], CostLog(), None, None
     for rep, rep_folds in enumerate(split.folds):
@@ -331,7 +383,8 @@ def prepare_holdout(
 
     Ничего не пишет (`lock_dir` не создаётся): сбой здесь не расходует отложенную выборку.
     До оценок сверяет `frozen_state()` переобученного метода с `dev.frozen`: различие в любом
-    ключе, кроме `FIT_DEPENDENT_KEYS` (на любой глубине), — отказ с именами ключей.
+    ключе, кроме `FIT_DEPENDENT_KEYS` (на любой глубине), — отказ с именами ключей. Кандидаты
+    `bands` гибрида заменяются полосой, выбранной на dev (`dev.frozen["band"]`).
     """
     by_id = _indexed(df, split)
     name, fingerprint, dhash, digest = _holdout_key(method_spec, dev, df, split)
@@ -339,7 +392,7 @@ def prepare_holdout(
     if locks and not force:
         raise HoldoutLockedError(_locked_message(name, locks))
 
-    method = registry.build(method_spec, settings)
+    method = registry.build(_resolve_band(method_spec, dev), settings)
     method.fit(*_part(by_id, split.dev_ids))
     # до оценок: правка промпта или артефакта метода после dev не должна дойти до отложенной выборки
     changed = _frozen_mismatch(dev.frozen, method.frozen_state())
