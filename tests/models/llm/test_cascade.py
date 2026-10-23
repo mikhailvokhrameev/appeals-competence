@@ -76,9 +76,9 @@ def test_stage1_votes_at_vote_temperature_verification_at_zero():
     seen = []
 
     class Spy(FakeLLM):
-        def complete(self, messages, *, temperature, run=0, logprobs=True):
+        def complete(self, messages, *, temperature, run=0, logprobs=True, **kw):
             seen.append((temperature, run, logprobs))
-            return super().complete(messages, temperature=temperature, run=run, logprobs=logprobs)
+            return super().complete(messages, temperature=temperature, run=run, logprobs=logprobs, **kw)
 
     _cascade(Spy(script=[["да", "нет", "да"]]), n_runs=3).predict_proba(["x"], META1)
     assert seen[:3] == [(VOTE_TEMPERATURE, 0, False), (VOTE_TEMPERATURE, 1, False), (VOTE_TEMPERATURE, 2, False)]
@@ -181,3 +181,17 @@ def test_registry_cascade_with_fake_backend(settings):
     assert isinstance(c, Cascade) and c.name == "cascade"
     assert c.classifier.client is c.verifier.client and isinstance(c.classifier.client, FakeLLM)
     assert c.classifier.prompt_path == CLS and c.verifier.prompt_path == VER
+
+
+def test_max_tokens_reaches_both_stages():
+    sent = []
+
+    class Spy(FakeLLM):
+        def complete(self, messages, **kw):
+            sent.append(kw.get("max_tokens"))
+            return super().complete(messages, **kw)
+
+    c = _cascade(Spy(script=[["да", "нет", "да"]]), n_runs=3, max_tokens=8)
+    c.predict_proba(["x"], META1)
+    assert sent == [8, 8, 8, 8]
+    assert c.frozen_state()["classify"]["max_tokens"] == c.frozen_state()["verify"]["max_tokens"] == 8

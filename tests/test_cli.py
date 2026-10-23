@@ -1,11 +1,14 @@
+import dataclasses
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
 
 from appeals import cli
 from appeals.models import registry
+from appeals.models.llm import LLMConfigError, LLMUnavailableError
 from appeals.models.trivial import AllCB
 
 SMOKE = Path(__file__).resolve().parents[1] / "experiments" / "configs" / "smoke.yaml"
@@ -136,8 +139,77 @@ def test_cli_leak_leaves_started_lock_and_clean_error(env, capsys, sample_df, tm
 
 def test_cli_unknown_method_clean_error(env, capsys, tmp_path):
     _, results = env
-    err = _refused(capsys, "dev", results, config=_config(tmp_path, methods=[{"method": "nope"}]))
-    assert "nope" in err
+    err = _dev_failed(capsys, results, _config(tmp_path, methods=[{"method": "nope"}]))
+    assert "nope" in err[0] and err[-1] == "ошибка: dev не завершён для 1 из 1 методов: nope"
+
+
+def _dev_failed(capsys, results, cfg):
+    """dev завершается кодом 2; stderr — строка на каждый упавший метод и итоговая «ошибка: …»."""
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        _run("dev", results, config=cfg)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err.strip().splitlines()
+    assert err[-1].startswith("ошибка: ") and "Traceback" not in "\n".join(err)
+    return err
+
+
+class Refuser(AllCB):
+    """Отказ (NaN) на каждом обращении — харнесс останавливает dev этого метода."""
+
+    def predict_proba(self, texts, meta):
+        return np.full(len(texts), np.nan)
+
+
+def test_dev_continues_after_failed_method(env, capsys, tmp_path):
+    _, results = env
+    cfg = _config(tmp_path, methods=[{"method": "refuser"}, {"method": "all_cb"}])
+    with registry.override("refuser", Refuser):
+        err = _dev_failed(capsys, results, cfg)
+    assert (results / "smoke" / "all_cb" / "dev" / "metrics.json").exists()
+    assert not (results / "smoke" / "refuser").exists()
+    assert err[0].startswith("dev refuser: не завершён — ") and "не конечных оценок" in err[0]
+    assert err[-1] == "ошибка: dev не завершён для 1 из 2 методов: refuser"
+
+
+@pytest.mark.parametrize("error", [LLMConfigError("LLM вернул 401: проверьте LLM_* в .env"),
+                                   LLMUnavailableError("LLM не ответил на пробу logprobs")])
+def test_llm_errors_are_clean(env, capsys, tmp_path, error):
+    class Broken(AllCB):
+        def predict_proba(self, texts, meta):
+            raise error
+
+    _, results = env
+    with registry.override("broken", Broken):
+        err = _dev_failed(capsys, results, _config(tmp_path, methods=[{"method": "broken"}]))
+    assert str(error) in err[0]
+
+
+def test_llm_identity(settings):
+    llm = dataclasses.replace(settings, llm_base_url="https://host-a:8000/v1", llm_model="m1")
+    assert cli._llm_identity({"method": "all_cb"}, llm) is None
+    assert cli._llm_identity({"method": "llm_zero"}, llm) == {"model": "m1", "host": "host-a:8000"}
+    hybrid = {"method": "hybrid", "cheap": {"method": "tfidf_lr"}, "llm": {"method": "llm_few", "k_shot": 2}}
+    assert cli._llm_identity(hybrid, llm) == {"model": "m1", "host": "host-a:8000"}
+    assert cli._llm_identity({"method": "cascade"}, dataclasses.replace(llm, fake_backends=True)) == {"fake": True}
+
+
+def test_holdout_refuses_changed_llm_without_naming_it(env, tmp_path, capsys):
+    out = tmp_path / "out"
+    cfg = _config(tmp_path, methods=[{"method": "llm_zero"}])
+    args = ["run", str(cfg), "--data", "synthetic", "--fake", "--out", str(out)]
+    assert cli.main([*args, "--stage", "dev"]) == 0
+    path = out / "_state" / "runs" / "smoke" / "llm_zero" / "dev.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    assert state["llm"] == {"fake": True}
+    state["llm"] = {"model": "secret-model", "host": "secret-host"}
+    path.write_text(json.dumps(state), encoding="utf-8")
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*args, "--stage", "holdout"])
+    err = capsys.readouterr().err
+    assert exc.value.code == 2 and "LLM" in err and "secret" not in err
+    assert not (out / "_state" / "locks").exists()
 
 
 @pytest.mark.parametrize("split", [{"n_folds": 1}, {"n_repeats": 0}, {"holdout_frac": 0}, {"folds": 3}])

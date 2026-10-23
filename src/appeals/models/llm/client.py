@@ -11,12 +11,16 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from appeals.config import Settings
 
 RETRY_STATUSES = {408, 429}
 CONFIG_STATUSES = {401, 403, 404}
-TOP_LOGPROBS = 10
+TOP_LOGPROBS = 5  # больше 5 многие OpenAI-совместимые серверы отвергают; нужны только «да»/«нет»
+DEFAULT_MAX_TOKENS = 16  # ответ — одно слово; рассуждающим моделям нужно больше (docs/methods/llm-prompt.md)
+MAX_RETRY_AFTER = 120.0  # дольше Retry-After не ждём
+CACHE_LOCK_TIMEOUT = 60  # секунд: кэш может открыть второй процесс
 PROBE_MESSAGES = [{"role": "user", "content": "Ответь одним словом: да или нет. Это проверка связи."}]
 _YES_TOKENS = {"да"}
 _NO_TOKENS = {"нет"}
@@ -30,6 +34,10 @@ class LLMUnavailableError(RuntimeError):
     """LLM не ответил на пробу: поддержку logprobs определить нельзя (временный сбой — повторить прогон)."""
 
 
+class _Rejected(Exception):
+    """Сервер отверг запрос кодом 4xx (кроме ошибок настройки и 408/429): повтор бессмыслен."""
+
+
 @dataclass
 class LLMReply:
     """Ответ LLM. `cached` — взят из кэша; `seconds` — исходное время ответа (из кэша — прежнее)."""
@@ -41,25 +49,33 @@ class LLMReply:
     failed: bool
     cached: bool = False
     seconds: float = 0.0
+    rejected: bool = False  # упал из-за отказа сервера 4xx (а не сбоя связи или 5xx)
 
 
-def _failed() -> LLMReply:
-    return LLMReply(text=None, p_yes=None, tokens_in=0, tokens_out=0, failed=True)
+def _failed(rejected: bool = False) -> LLMReply:
+    return LLMReply(text=None, p_yes=None, tokens_in=0, tokens_out=0, failed=True, rejected=rejected)
 
 
-_NO_RE = re.compile(r"^\W*(?:не\s+цб|нет)(?!\w)")
-_YES_RE = re.compile(r"^\W*(?:да|цб)(?!\w)")
+_ANSWER_RE = re.compile(r"(?<!\w)(не\s+цб|нет|да|цб|не)(?!\w)")
 
 
 def parse_yes_no(text: str | None) -> int | None:
-    """1 для «да/ЦБ», 0 для «нет/не ЦБ», None для пустого и неразборчивого ответа."""
+    """1 для «да/ЦБ», 0 для «нет/не ЦБ», None для пустого и неразборчивого ответа.
+
+    Ответ — первое отдельное слово «да», «нет», «ЦБ» или «не ЦБ» («Ответ: да», «да, относится»).
+    «ЦБ» после отдельного «не» («не относится к ЦБ») — неразборчиво, а не «да».
+    """
     if not text:
         return None
-    low = text.lower()
-    if _NO_RE.match(low):
-        return 0
-    if _YES_RE.match(low):
-        return 1
+    negated = False
+    for match in _ANSWER_RE.finditer(text.lower()):
+        word = match.group(1)
+        if word == "не":
+            negated = True
+        elif word == "цб":
+            return None if negated else 1
+        else:
+            return 1 if word == "да" else 0
     return None
 
 
@@ -92,8 +108,10 @@ class LLMClient:
         backoff: float = 2.0,
         timeout: float = 120,
         transport: Any = None,
+        sleep: Any = time.sleep,
     ) -> None:
         base_url, api_key, self.model = settings.require_llm()
+        self._host = urlsplit(base_url).netloc  # в ключе кэша: та же модель у другого провайдера — другие ответы
         if transport is None:
             import openai
 
@@ -103,23 +121,35 @@ class LLMClient:
         self.transport = transport
         self.max_retries = max_retries
         self.backoff = backoff
+        self._sleep = sleep
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(cache_path)
+        self._db = sqlite3.connect(cache_path, timeout=CACHE_LOCK_TIMEOUT)
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS replies (key TEXT PRIMARY KEY, text TEXT, p_yes REAL, "
             "tokens_in INTEGER, tokens_out INTEGER, seconds REAL)"
         )
         self._db.commit()
 
-    def _key(self, messages: list[dict], temperature: float, run: int, logprobs: bool) -> str:
+    def _key(self, messages: list[dict], temperature: float, run: int, logprobs: bool, max_tokens: int) -> str:
         # float(): 0 и 0.0 — один ключ; sort_keys: порядок ключей в сообщениях не влияет
         payload = json.dumps(
-            [self.model, messages, float(temperature), run, logprobs], ensure_ascii=False, sort_keys=True
+            [self._host, self.model, messages, float(temperature), run, logprobs, max_tokens],
+            ensure_ascii=False,
+            sort_keys=True,
         )
         return hashlib.sha256(payload.encode()).hexdigest()
 
+    def _delay(self, exc: Exception, attempt: int) -> float:
+        """Пауза перед повтором: Retry-After сервера (не дольше MAX_RETRY_AFTER), иначе backoff·2^attempt."""
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", None) or {}
+        try:
+            return min(float(headers.get("retry-after")), MAX_RETRY_AFTER)
+        except (TypeError, ValueError):
+            return self.backoff * 2**attempt
+
     def _request(self, kwargs: dict) -> Any | None:
-        """Ответ транспорта или None после исчерпания повторов / при отказе без повторов."""
+        """Ответ транспорта; None после исчерпания повторов; `_Rejected` — отказ 4xx без повторов."""
         for attempt in range(self.max_retries + 1):
             try:
                 return self.transport.create(**kwargs)
@@ -128,27 +158,37 @@ class LLMClient:
                 if status in CONFIG_STATUSES:
                     raise LLMConfigError(f"LLM вернул {status}: проверьте LLM_* в .env") from exc
                 if status is not None and status not in RETRY_STATUSES and status < 500:
-                    return None
+                    raise _Rejected(status) from exc
                 if status is None and not _is_network_error(exc):
                     raise
-                if attempt < self.max_retries and self.backoff > 0:
-                    time.sleep(self.backoff * 2**attempt)
+                if attempt < self.max_retries and (delay := self._delay(exc, attempt)) > 0:
+                    self._sleep(delay)
         return None
 
     def complete(
-        self, messages: list[dict], *, temperature: float, run: int = 0, logprobs: bool = True
+        self,
+        messages: list[dict],
+        *,
+        temperature: float,
+        run: int = 0,
+        logprobs: bool = True,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
     ) -> LLMReply:
-        key = self._key(messages, temperature, run, logprobs)
+        key = self._key(messages, temperature, run, logprobs, max_tokens)
         row = self._db.execute(
             "SELECT text, p_yes, tokens_in, tokens_out, seconds FROM replies WHERE key = ?", (key,)
         ).fetchone()
         if row is not None:
             return LLMReply(row[0], row[1], row[2], row[3], failed=False, cached=True, seconds=row[4])
-        kwargs: dict = {"model": self.model, "messages": messages, "temperature": temperature}
+        kwargs: dict = {"model": self.model, "messages": messages, "temperature": temperature,
+                        "max_tokens": max_tokens}
         if logprobs:
             kwargs.update(logprobs=True, top_logprobs=TOP_LOGPROBS)
         start = time.monotonic()
-        response = self._request(kwargs)
+        try:
+            response = self._request(kwargs)
+        except _Rejected:
+            return _failed(rejected=True)
         seconds = time.monotonic() - start
         if response is None:
             return _failed()
@@ -172,10 +212,14 @@ class LLMClient:
     def supports_logprobs(self) -> bool:
         """Проба на фиксированном сообщении; кэш делает её одним сетевым вызовом.
 
-        Упавшая проба — `LLMUnavailableError`, а не False: иначе временный сбой молча
-        переключил бы оценку с logprobs на голоса.
+        Отказ 4xx (сервер не принимает logprobs/top_logprobs) — False: это свойство сервера, повтор
+        не поможет; способ оценки попадает во frozen, и смена его между dev и отложенной выборкой
+        отвергается. Прочая упавшая проба — `LLMUnavailableError`, а не False: иначе временный сбой
+        молча переключил бы оценку с logprobs на голоса.
         """
         reply = self.complete(PROBE_MESSAGES, temperature=0.0)
+        if reply.rejected:
+            return False
         if reply.failed:
             raise LLMUnavailableError("LLM не ответил на пробу logprobs: повторите прогон позже")
         return reply.p_yes is not None
@@ -215,7 +259,13 @@ class FakeLLM:
         self.seen: list[list[dict]] = []
 
     def complete(
-        self, messages: list[dict], *, temperature: float, run: int = 0, logprobs: bool = True
+        self,
+        messages: list[dict],
+        *,
+        temperature: float,
+        run: int = 0,
+        logprobs: bool = True,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
     ) -> LLMReply:
         self.calls += 1
         self.seen.append(messages)

@@ -11,13 +11,16 @@ import numpy as np
 import pandas as pd
 
 from appeals.models.base import CostLog
-from appeals.models.llm.client import LLMReply, parse_yes_no
+from appeals.models.llm.client import DEFAULT_MAX_TOKENS, LLMReply, parse_yes_no
 
 USER_MARKER = "<!-- user -->"
 MAX_RUNS = 3
 VOTE_TEMPERATURE = 0.7
 _ANSWER = {1: "да", 0: "нет"}
 _BLANK_RUN = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)+")
+# Версия сборки сообщений в коде (блок примеров, сжатие пустых строк шаблона); не входит в prompt_sha,
+# поэтому — во frozen: изменили сборку — увеличить, и отложенная выборка откажет до нового dev.
+RENDER_VERSION = 2
 
 
 def _cut(text: str, max_chars: int | None) -> str:
@@ -34,6 +37,9 @@ class LLMPrompt:
     Оценка: при поддержке logprobs и одном прогоне — P(да) первого токена; иначе `n_runs` прогонов
     (при нескольких — с температурой > 0) и доля ответов «да» среди разобранных. Нет ни одного
     разобранного ответа — `NaN` (отказ). `votes_only=True` — всегда голоса, без пробы logprobs.
+    `max_tokens` — предел длины ответа (в запросе, ключе кэша и frozen). `stage_counts`: `n` — оценённых
+    обращений, `logprob_missing` — в режиме logprobs среди вероятных токенов не было ни «да», ни «нет»
+    (оценка — разобранный ответ, 0 или 1).
     Стоимость списывается за каждый ответ, включая попадания в кэш (токены и исходное время из
     кэша), `failures` — за каждый упавший вызов.
     """
@@ -50,6 +56,7 @@ class LLMPrompt:
         max_chars: int | None = None,
         seed: int = 20261022,
         votes_only: bool = False,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
     ) -> None:
         if not 1 <= n_runs <= MAX_RUNS:
             raise ValueError(f"n_runs должно быть от 1 до {MAX_RUNS}, получено {n_runs}")
@@ -74,6 +81,8 @@ class LLMPrompt:
         self.temperature = float(temperature)
         self.max_chars = max_chars
         self.seed = seed
+        self.max_tokens = max_tokens
+        self.stage_counts = {"n": 0, "logprob_missing": 0}
         self.examples: list[tuple[str, int]] = []
         self._scoring: str | None = "votes" if votes_only else None
 
@@ -101,8 +110,10 @@ class LLMPrompt:
         if self.examples:
             shots = [f"Обращение:\n{_cut(t, self.max_chars)}\nОтвет: {_ANSWER[y]}" for t, y in self.examples]
             block = "Примеры с правильными ответами:\n\n" + "\n\n".join(shots)
-        # без примеров на месте {examples} не остаётся лишних пустых строк
-        system = _BLANK_RUN.sub("\n\n", self._system.replace("{examples}", block))
+        # без примеров на месте {examples} не остаётся лишних пустых строк; сжимается только шаблон,
+        # пустые строки внутри текстов примеров не трогаются
+        template = self._system if block else self._system.replace("{examples}", "")
+        system = _BLANK_RUN.sub("\n\n", template).replace("{examples}", block)
         user = self._user.replace("{text}", _cut(text, self.max_chars))
         return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
@@ -120,14 +131,18 @@ class LLMPrompt:
         self.cost.failures += int(reply.failed)
 
     def _score(self, text: str, scoring: str) -> float:
+        self.stage_counts["n"] += 1
         if scoring == "logprobs":
             messages = self._messages(text)
-            reply = self.client.complete(messages, temperature=self.temperature, logprobs=True)
+            reply = self.client.complete(
+                messages, temperature=self.temperature, logprobs=True, max_tokens=self.max_tokens
+            )
             self._charge(reply)
             if reply.failed:
                 return float("nan")
             if reply.p_yes is not None:
                 return float(reply.p_yes)
+            self.stage_counts["logprob_missing"] += 1
             answer = parse_yes_no(reply.text)  # «да/нет» нет среди top_logprobs — берём сам ответ
             return float("nan") if answer is None else float(answer)
         votes = self.votes(text)
@@ -138,7 +153,9 @@ class LLMPrompt:
         messages = self._messages(text)
         votes = []
         for run in range(self.n_runs):
-            reply = self.client.complete(messages, temperature=self.temperature, run=run, logprobs=False)
+            reply = self.client.complete(
+                messages, temperature=self.temperature, run=run, logprobs=False, max_tokens=self.max_tokens
+            )
             self._charge(reply)
             answer = None if reply.failed else parse_yes_no(reply.text)
             if answer is not None:
@@ -163,4 +180,6 @@ class LLMPrompt:
             "examples_sha": examples_sha,
             "n_runs": self.n_runs,
             "scoring": self._scoring_mode(),
+            "max_tokens": self.max_tokens,
+            "render_version": RENDER_VERSION,
         }

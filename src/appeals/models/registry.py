@@ -107,6 +107,16 @@ _METHODS: dict[str, Callable[..., Method]] = {
 }
 
 
+LLM_METHODS = frozenset({"llm_zero", "llm_few", "cascade"})
+
+
+def uses_llm(spec: dict) -> bool:
+    """Вызывает ли метод LLM (сам или во вложенной спецификации, как `hybrid.llm`)."""
+    if spec.get("method") in LLM_METHODS:
+        return True
+    return any(isinstance(v, dict) and uses_llm(v) for v in spec.values())
+
+
 class UnknownMethodError(KeyError):
     """Имени метода нет в реестре."""
 

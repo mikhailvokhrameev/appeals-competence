@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from appeals.models.base import CostLog
+from appeals.models.llm.client import DEFAULT_MAX_TOKENS
 from appeals.models.llm.prompting import LLMPrompt
 
 STAGE_COLUMNS = ["id", "v", "unanimous", "verified", "score"]
@@ -40,10 +41,13 @@ class Cascade:
         max_chars: int | None = None,
         temperature: float | None = None,
         seed: int = 20261022,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
     ) -> None:
         self.classifier = LLMPrompt(client, classify_prompt, k_shot=k_shot, n_runs=n_runs,
-                                    temperature=temperature, max_chars=max_chars, seed=seed, votes_only=True)
-        self.verifier = LLMPrompt(client, verify_prompt, n_runs=1, temperature=0.0, max_chars=max_chars)
+                                    temperature=temperature, max_chars=max_chars, seed=seed, votes_only=True,
+                                    max_tokens=max_tokens)
+        self.verifier = LLMPrompt(client, verify_prompt, n_runs=1, temperature=0.0, max_chars=max_chars,
+                                  max_tokens=max_tokens)
         self.stage_counts = {"n": 0, "unanimous": 0, "verified": 0, "failed": 0, "verify_failed": 0}
         self._log: list[dict] = []
 

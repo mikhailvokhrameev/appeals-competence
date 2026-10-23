@@ -22,7 +22,12 @@ holdout: замки ставятся только после того, как в
 Проверка выгрузок перед dev: `python -m appeals.cli check-data CONFIG [--data synthetic]` — только агрегаты
 (строки, доли меток, почти-дубли, состояние разбиения), на диск ничего не пишет.
 
-Ошибки (данные, разбиение, метод, утечка, замок) — одна строка в stderr и код 2, без трассировки.
+Ошибки (данные, разбиение, метод, утечка, замок, LLM) — одна строка в stderr и код 2, без трассировки.
+На dev упавший метод не останавливает остальные: его ошибка печатается сразу, прогон идёт дальше, в конце —
+«ошибка: dev не завершён для K из N методов: …» (только имена) и код 2.
+
+Для методов с LLM `dev.json` хранит имя модели и хост адреса (`llm`; вне git, в консоль не печатается);
+holdout отказывает, если они изменились с dev, не называя значений.
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ import dataclasses
 import json
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pandas as pd
 import yaml
@@ -57,7 +63,8 @@ from appeals.eval.harness import (
 )
 from appeals.eval.results import RawLeakError, git_commit, write_results
 from appeals.models.base import CostLog
-from appeals.models.registry import UnknownMethodError
+from appeals.models.llm.client import LLMConfigError, LLMUnavailableError
+from appeals.models.registry import UnknownMethodError, uses_llm
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESULTS_DIR = REPO_ROOT / "experiments" / "results"
@@ -66,7 +73,9 @@ SYNTHETIC_DATA = {"dir": "data/synthetic-sample", "labeled": ["banks.jsonl", "ot
                   "rule": "label_rule.yaml"}
 SPLIT_KEYS = ("holdout_frac", "n_folds", "n_repeats", "near_dup_threshold")
 # Ошибки, о которых достаточно одной строки: сообщения не содержат ID и текстов.
-CLEAN_ERRORS = (ConfigError, DataValidationError, SplitError, HarnessError, RawLeakError, UnknownMethodError)
+# LLM-ошибки — только код статуса, без тела ответа провайдера (вывод прогона попадает в журнал в git).
+CLEAN_ERRORS = (ConfigError, DataValidationError, SplitError, HarnessError, RawLeakError, UnknownMethodError,
+                LLMConfigError, LLMUnavailableError)
 
 
 def _fail(message: str) -> None:
@@ -136,6 +145,15 @@ def _manifest(cfg: dict, spec: dict, digest: str, df_hash: str, split: Split, be
             "cost_per_item": cost.per_item(n), "frozen": frozen}
 
 
+def _llm_identity(spec: dict, settings: Settings) -> dict | None:
+    """Модель и хост LLM для `dev.json` (вне git); None — метод без LLM; подделка — `{"fake": True}`."""
+    if not uses_llm(spec):
+        return None
+    if settings.fake_backends:
+        return {"fake": True}
+    return {"model": settings.llm_model, "host": urlsplit(settings.llm_base_url or "").netloc}
+
+
 def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash) -> None:
     dev = run_dev(spec, df, split, settings, beta)
     digest = config_hash(spec, dev.frozen, split.fingerprint(), df_hash)
@@ -144,7 +162,7 @@ def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash) -> Non
     state = {"method_spec": spec, "split_fingerprint": split.fingerprint(), "data_hash": df_hash, "beta": beta,
              "threshold": dev.threshold, "thresholds_by_repeat": dev.thresholds_by_repeat,
              "dev_metrics": dev.dev_metrics, "frozen": dev.frozen, "cost": vars(dev.cost),
-             "git_commit": git_commit()}
+             "git_commit": git_commit(), "llm": _llm_identity(spec, settings)}
     (run_dir / "dev.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     payload = {"stage": "dev", "method": spec["method"], "hypotheses": cfg.get("hypotheses", []),
                "threshold": dev.threshold, "thresholds_by_repeat": dev.thresholds_by_repeat,
@@ -166,7 +184,8 @@ def _stages_text(metrics: dict) -> str:
     return "; этапы: " + ", ".join(f"{k}={v:.3f}" for k, v in stages.items())
 
 
-def _load_dev(run_dir: Path, spec: dict, split: Split, df_hash: str, beta: float) -> tuple[DevResult, dict]:
+def _load_dev(run_dir: Path, spec: dict, split: Split, df_hash: str, beta: float,
+              settings: Settings) -> tuple[DevResult, dict]:
     path = run_dir / "dev.json"
     if not path.exists():
         _fail(f"нет состояния dev для {spec['method']}: сначала запустите --stage dev")
@@ -175,6 +194,9 @@ def _load_dev(run_dir: Path, spec: dict, split: Split, df_hash: str, beta: float
     if any(state.get(k) != v for k, v in current.items()):
         _fail(f"состояние dev для {spec['method']} устарело (метод, разбиение, данные или beta изменились): "
               "перезапустите --stage dev")
+    if state.get("llm") != _llm_identity(spec, settings):  # значения не печатаются: имя модели — не для логов
+        _fail(f"модель или адрес LLM изменились после dev для {spec['method']} (LLM_MODEL, LLM_BASE_URL в .env): "
+              "верните прежние или перезапустите --stage dev")
     oof = pd.read_csv(run_dir / "dev_oof.csv", dtype={"id": str})
     dev = DevResult(oof, state["threshold"], state["thresholds_by_repeat"], state["dev_metrics"],
                     CostLog(**state["cost"]), state["frozen"])
@@ -220,7 +242,7 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force) ->
     for spec in cfg["methods"]:
         run_dir = settings.data_dir / "runs" / name / str(spec.get("method"))
         out_dir = results_dir / name / str(spec.get("method")) / "holdout"
-        dev, state = _load_dev(run_dir, spec, split, df_hash, beta)
+        dev, state = _load_dev(run_dir, spec, split, df_hash, beta, settings)
         items.append((spec, dev, state, run_dir, out_dir))
     if not force:
         msgs = [m for spec, dev, *_ in items if (m := check_holdout_lock(spec, dev, df, split, lock_dir))]
@@ -265,10 +287,18 @@ def _run(args: argparse.Namespace) -> None:
     if args.stage == "holdout":
         _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, args.force)
     else:
+        failed = []
         for spec in cfg["methods"]:
-            run_dir = settings.data_dir / "runs" / name / str(spec.get("method"))
-            out_dir = results_dir / name / str(spec.get("method")) / "dev"
-            _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash)
+            method = str(spec.get("method"))
+            run_dir = settings.data_dir / "runs" / name / method
+            out_dir = results_dir / name / method / "dev"
+            try:
+                _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash)
+            except CLEAN_ERRORS as err:  # остальные методы прогоняются; сообщения без ID и текстов
+                print(f"dev {method}: не завершён — {err}", file=sys.stderr)
+                failed.append(method)
+        if failed:
+            _fail(f"dev не завершён для {len(failed)} из {len(names)} методов: {', '.join(failed)}")
     if args.force and args.stage == "holdout":
         print(f"--force: повторная оценка отложенной выборки записана в {settings.data_dir / 'locks' / 'overrides.log'}; "
               "зафиксируйте это и причину в docs/journal")

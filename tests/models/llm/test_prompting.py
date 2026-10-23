@@ -86,9 +86,9 @@ def test_single_run_without_logprobs_votes_at_zero_temperature():
     seen = []
 
     class Spy(FakeLLM):
-        def complete(self, messages, *, temperature, run=0, logprobs=True):
+        def complete(self, messages, *, temperature, run=0, logprobs=True, **kw):
             seen.append((temperature, run, logprobs))
-            return super().complete(messages, temperature=temperature, run=run, logprobs=logprobs)
+            return super().complete(messages, temperature=temperature, run=run, logprobs=logprobs, **kw)
 
     m = LLMPrompt(Spy(logprobs=False), PROMPT).fit([], np.array([]), None)
     assert m.predict_proba(["a"], None).tolist() == [1.0]
@@ -99,9 +99,9 @@ def test_vote_runs_use_vote_temperature_and_distinct_runs():
     seen = []
 
     class Spy(FakeLLM):
-        def complete(self, messages, *, temperature, run=0, logprobs=True):
+        def complete(self, messages, *, temperature, run=0, logprobs=True, **kw):
             seen.append((temperature, run))
-            return super().complete(messages, temperature=temperature, run=run, logprobs=logprobs)
+            return super().complete(messages, temperature=temperature, run=run, logprobs=logprobs, **kw)
 
     LLMPrompt(Spy(), PROMPT, n_runs=2).fit([], np.array([]), None).predict_proba(["a"], None)
     assert seen == [(VOTE_TEMPERATURE, 0), (VOTE_TEMPERATURE, 1)]
@@ -159,7 +159,8 @@ def test_frozen_state_keys_and_prompt_sha(tmp_path):
 
     m = LLMPrompt(FakeLLM(), PROMPT, k_shot=2).fit(["a", "b"], np.array([1, 0]), None)
     state = m.frozen_state()
-    assert set(state) == {"prompt_sha", "k_shot", "examples_sha", "n_runs", "scoring"}
+    assert set(state) == {"prompt_sha", "k_shot", "examples_sha", "n_runs", "scoring", "max_tokens",
+                          "render_version"}
     assert state["prompt_sha"] == hashlib.sha256(PROMPT.read_bytes()).hexdigest()
     assert state["k_shot"] == 2 and state["n_runs"] == 1
     assert len(state["examples_sha"]) == 64  # во frozen — только хэш примеров, не тексты
@@ -216,3 +217,56 @@ def test_votes_only_skips_logprobs_probe():
     m = LLMPrompt(fake, PROMPT, votes_only=True).fit([], np.array([]), None)
     assert m.predict_proba(["a"], None).tolist() == [0.0]
     assert m.frozen_state()["scoring"] == "votes"
+
+
+class MaxTokensSpy(FakeLLM):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.max_tokens = []
+
+    def complete(self, messages, **kw):
+        self.max_tokens.append(kw.get("max_tokens"))
+        return super().complete(messages, **kw)
+
+
+def test_max_tokens_sent_and_frozen():
+    spy = MaxTokensSpy()
+    m = LLMPrompt(spy, PROMPT, max_tokens=4).fit([], np.array([]), None)
+    m.predict_proba(["a"], None)
+    assert spy.max_tokens == [4] and m.frozen_state()["max_tokens"] == 4
+    votes = MaxTokensSpy(logprobs=False)
+    LLMPrompt(votes, PROMPT, n_runs=2).fit([], np.array([]), None).predict_proba(["a"], None)
+    assert votes.max_tokens == [16, 16]
+
+
+def test_render_version_frozen():
+    from appeals.models.llm.prompting import RENDER_VERSION
+
+    assert LLMPrompt(FakeLLM(), PROMPT).frozen_state()["render_version"] == RENDER_VERSION
+
+
+def test_stage_counts_logprob_missing():
+    class NoTop(FakeLLM):
+        def complete(self, messages, **kw):
+            reply = super().complete(messages, **kw)
+            return dataclasses.replace(reply, p_yes=None) if "x" in messages[-1]["content"] else reply
+
+    m = LLMPrompt(NoTop(), PROMPT).fit([], np.array([]), None)
+    m.predict_proba(["x", "y", "x"], None)
+    assert m.stage_counts == {"n": 3, "logprob_missing": 2}
+    votes = LLMPrompt(FakeLLM(logprobs=False), PROMPT).fit([], np.array([]), None)
+    votes.predict_proba(["x"], None)
+    assert votes.stage_counts == {"n": 1, "logprob_missing": 0}
+
+
+def test_blank_lines_inside_examples_kept():
+    fake = FakeLLM()
+    example = "абзац один\n\n\n\nабзац два"
+    m = LLMPrompt(fake, PROMPT, k_shot=1).fit([example], np.array([1]), None)
+    m.predict_proba(["x"], None)
+    assert example in fake.seen[0][0]["content"]
+
+
+def test_registry_passes_max_tokens(settings):
+    fake = dataclasses.replace(settings, fake_backends=True)
+    assert registry.build({"method": "llm_zero", "max_tokens": 8}, fake).frozen_state()["max_tokens"] == 8

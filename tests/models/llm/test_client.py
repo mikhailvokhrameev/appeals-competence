@@ -205,3 +205,95 @@ def test_supports_logprobs_raises_when_probe_fails(llm_settings, tmp_path):
     c = make(llm_settings, tmp_path, Transport(StatusError(500)), max_retries=1)
     with pytest.raises(LLMUnavailableError):
         c.supports_logprobs()
+
+
+@pytest.mark.parametrize(
+    "text,exp",
+    [
+        ("Ответ: да", 1),
+        ("да, относится", 1),
+        ("**Да**", 1),
+        ("Ответ: нет.", 0),
+        ("Ответ — не ЦБ", 0),
+        ("не относится к ЦБ", None),  # «ЦБ» после отрицания не считается ответом «да»
+        ("данных мало", None),
+    ],
+)
+def test_parse_yes_no_finds_answer_in_short_reply(text, exp):
+    assert parse_yes_no(text) == exp
+
+
+def test_top_logprobs_and_max_tokens_sent(llm_settings, tmp_path):
+    t = Transport()
+    make(llm_settings, tmp_path, t).complete(MSGS, temperature=0)
+    assert t.kwargs[0]["top_logprobs"] == 5 and t.kwargs[0]["max_tokens"] == 16
+    make(llm_settings, tmp_path / "b", t).complete(MSGS, temperature=0, max_tokens=4)
+    assert t.kwargs[1]["max_tokens"] == 4
+
+
+def test_max_tokens_in_cache_key(llm_settings, tmp_path):
+    t = Transport()
+    c = make(llm_settings, tmp_path, t)
+    c.complete(MSGS, temperature=0, max_tokens=8)
+    c.complete(MSGS, temperature=0, max_tokens=16)
+    assert t.calls == 2
+
+
+def test_endpoint_host_in_cache_key(llm_settings, tmp_path):
+    make(llm_settings, tmp_path, Transport()).complete(MSGS, temperature=0)
+    other = dataclasses.replace(llm_settings, llm_base_url="http://y/v1")
+    t = Transport()
+    assert not make(other, tmp_path, t).complete(MSGS, temperature=0).cached
+    assert t.calls == 1
+
+
+def test_probe_rejected_with_4xx_means_no_logprobs(llm_settings, tmp_path):
+    t = Transport(StatusError(400))
+    assert make(llm_settings, tmp_path, t, max_retries=3).supports_logprobs() is False
+    assert t.calls == 1
+
+
+class Sleeps(list):
+    def __call__(self, seconds):
+        self.append(seconds)
+
+
+def test_backoff_schedule(llm_settings, tmp_path):
+    sleeps = Sleeps()
+    t = Transport(StatusError(500))
+    r = make(llm_settings, tmp_path, t, backoff=2.0, sleep=sleeps).complete(MSGS, temperature=0)
+    assert r.failed and t.calls == 5 and sleeps == [2.0, 4.0, 8.0, 16.0]
+
+
+def _throttled(retry_after):
+    exc = StatusError(429)
+    exc.response = SimpleNamespace(headers={"retry-after": retry_after})
+    return exc
+
+
+def test_retry_after_honoured_and_capped(llm_settings, tmp_path):
+    sleeps = Sleeps()
+    t = Transport(_throttled("7"), _throttled("100000"), _throttled("не число"), response("да"))
+    r = make(llm_settings, tmp_path, t, backoff=2.0, sleep=sleeps).complete(MSGS, temperature=0)
+    assert not r.failed and sleeps == [7.0, 120.0, 8.0]
+
+
+def test_cache_opened_with_long_lock_timeout(llm_settings, tmp_path, monkeypatch):
+    import sqlite3
+
+    from appeals.models.llm import client as client_module
+
+    seen = {}
+    real = sqlite3.connect
+
+    def connect(path, **kw):
+        seen.update(kw)
+        return real(path, **kw)
+
+    monkeypatch.setattr(client_module.sqlite3, "connect", connect)
+    make(llm_settings, tmp_path, Transport())
+    assert seen.get("timeout") == 60
+
+
+def test_fake_accepts_max_tokens():
+    assert FakeLLM().complete(MSGS, temperature=0, max_tokens=4).text == "да"
