@@ -317,3 +317,73 @@ def test_cli_force_two_methods(env, tmp_path):
     assert len(log) == 2
     for m in ("all_cb", "keywords"):
         assert (results / "smoke" / m / "holdout-2" / "metrics.json").exists()
+
+
+def _check(capsys, *args):
+    capsys.readouterr()
+    code = cli.main(["check-data", *map(str, args)])
+    return code, capsys.readouterr().out
+
+
+def test_check_data_synthetic_prints_aggregates(env, tmp_path, capsys, monkeypatch, sample_df):
+    monkeypatch.setattr(cli, "SMOKE_RESULTS_DIR", tmp_path / "smoke")
+    code, out = _check(capsys, SMOKE, "--data", "synthetic")
+    assert code == 0
+    for part in ("banks.jsonl: строк ", "other.jsonl: строк ", "«не ЦБ»", "разбиение"):
+        assert part in out
+    assert not any(str(i) in out for i in sample_df["id"])
+    assert not (tmp_path / "smoke").exists()
+
+
+def test_check_data_reports_split_mismatch(env, capsys):
+    data, results = env
+    _run("dev", results)
+    path = data / "splits" / "smoke.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    saved["params"]["data_hash"] = "0" * 64
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    code, out = _check(capsys, SMOKE)
+    assert code == 0 and "data_hash не совпадает" in out
+
+
+def _data_cfg(tmp_path, rule_text, labeled=("banks.xlsx",)):
+    d = tmp_path / "d"
+    d.mkdir(exist_ok=True)
+    (d / "label_rule.yaml").write_text(rule_text, encoding="utf-8")
+    return _config(tmp_path, data={"dir": str(d), "labeled": list(labeled), "rule": "label_rule.yaml"})
+
+
+def _clean_exit(capsys, call):
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        call()
+    assert exc.value.code == 2
+    err = capsys.readouterr().err.strip()
+    assert err.startswith("ошибка: ") and len(err.splitlines()) == 1 and "Traceback" not in err
+    return err
+
+
+def test_missing_labeled_file_clean_error(env, tmp_path, capsys):
+    cfg = _data_cfg(tmp_path, "other_body_codes: [SYN-X]\nknown_codes: [SYN-X, SYN-CB]\n")
+    err = _clean_exit(capsys, lambda: cli.main(["check-data", str(cfg)]))
+    assert "banks.xlsx" in err
+    err = _clean_exit(capsys, lambda: _run("dev", env[1], config=cfg))
+    assert "banks.xlsx" in err
+
+
+def test_bad_label_rule_clean_error(env, tmp_path, capsys):
+    cfg = _data_cfg(tmp_path, "other_body_codes: [SYN-X]\nknown_codes: [SYN-CB]\n", labeled=("banks.jsonl",))
+    (tmp_path / "d" / "banks.jsonl").write_text("", encoding="utf-8")
+    err = _clean_exit(capsys, lambda: cli.main(["check-data", str(cfg)]))
+    assert "label_rule.yaml" in err
+    err = _clean_exit(capsys, lambda: _run("dev", env[1], config=cfg))
+    assert "label_rule.yaml" in err
+
+
+def test_xlsx_example_rule_is_valid():
+    from appeals.data.labels import LabelRule
+    from appeals.data.schema import REQUIRED_FIELDS
+
+    rule = LabelRule.from_yaml(cli.REPO_ROOT / "data" / "synthetic-sample" / "label_rule.xlsx-example.yaml")
+    assert set(rule.columns.values()) == set(REQUIRED_FIELDS)
+    assert all(c.startswith("SYN-") for c in rule.known_codes | rule.other_body_codes)

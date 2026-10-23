@@ -7,7 +7,8 @@
 - `banks.jsonl` — размеченные обращения с `banks_and_credit` = `true` (выгрузка «банковская»), обе метки;
 - `other.jsonl` — размеченные обращения с `banks_and_credit` = `false` (выгрузка «небанковская»), обе метки;
 - `unlabeled.jsonl` — неразмеченные (`outcome_code` = `null`);
-- `label_rule.yaml` — правило разметки (`other_body_codes`, `known_codes`).
+- `label_rule.yaml` — правило разметки (`other_body_codes`, `known_codes`);
+- `label_rule.xlsx-example.yaml` — пример правила для выгрузок .xlsx (с `columns`, имена колонок — заглушки).
 
 ## Поля записи JSONL
 

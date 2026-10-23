@@ -19,6 +19,9 @@ data/synthetic-sample (блок `data` конфига игнорируется),
 holdout: замки ставятся только после того, как все методы конфига получили оценки; сбой на этапе записи оставляет
 все методы запертыми со статусом `started` — повтор одним `--force`.
 
+Проверка выгрузок перед dev: `python -m appeals.cli check-data CONFIG [--data synthetic]` — только агрегаты
+(строки, доли меток, почти-дубли, состояние разбиения), на диск ничего не пишет.
+
 Ошибки (данные, разбиение, метод, утечка, замок) — одна строка в stderr и код 2, без трассировки.
 """
 
@@ -74,8 +77,21 @@ def _fail(message: str) -> None:
 def _load_data(cfg: dict, settings: Settings, synthetic: bool = False) -> pd.DataFrame:
     data = SYNTHETIC_DATA if synthetic else cfg["data"]
     base = REPO_ROOT / data["dir"] if data.get("dir") else settings.data_dir
-    rule = LabelRule.from_yaml(base / data["rule"])
+    for name in (data["rule"], *data["labeled"]):
+        if not (base / name).is_file():
+            raise DataValidationError(f"нет файла {name} в каталоге данных (data.dir конфига или APPEALS_DATA_DIR)")
+    try:
+        rule = LabelRule.from_yaml(base / data["rule"])
+    except (KeyError, ValueError) as err:
+        raise DataValidationError(f"{data['rule']}: некорректное правило метки: {err}") from err
     return load_labeled([base / p for p in data["labeled"]], rule)
+
+
+def _counts(df: pd.DataFrame) -> str:
+    n = len(df)
+    cb = int((df["label"] == 1).sum())
+    pct = lambda k: f"{100 * k / n:.1f} %" if n else "-"  # noqa: E731
+    return f"строк {n}, «ЦБ» {cb} ({pct(cb)}), «не ЦБ» {n - cb} ({pct(n - cb)})"
 
 
 def _split(cfg: dict, df: pd.DataFrame, path: Path, df_hash: str) -> Split:
@@ -244,6 +260,44 @@ def _run(args: argparse.Namespace) -> None:
               "зафиксируйте это и причину в docs/journal")
 
 
+def check_data(args: argparse.Namespace) -> int:
+    try:
+        _check_data(args)
+    except CLEAN_ERRORS as err:
+        _fail(str(err))
+    return 0
+
+
+def _check_data(args: argparse.Namespace) -> None:
+    """Только чтение и агрегаты: ни ID, ни текстов в выводе; на диск ничего не пишется."""
+    synthetic = args.data == "synthetic"
+    settings = load_settings(Path(".env"), state_dir=SMOKE_RESULTS_DIR / "_state" if synthetic else None)
+    cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    data = SYNTHETIC_DATA if synthetic else cfg["data"]
+    base = REPO_ROOT / data["dir"] if data.get("dir") else settings.data_dir
+    df = _load_data(cfg, settings, synthetic)  # проверки файлов, правила и повторов id между файлами
+    rule = LabelRule.from_yaml(base / data["rule"])
+    for name in data["labeled"]:
+        print(f"{name}: строк {len(load_labeled([base / name], rule))}")
+    print(f"всего: {_counts(df)}")
+    for flag, title in ((True, "да"), (False, "нет")):
+        print(f"banks={title}: {_counts(df[df['banks'] == flag])}")
+    given = cfg.get("split") or {}
+    threshold = given.get("near_dup_threshold", DEFAULT_THRESHOLD)
+    groups = _groups(df, {"near_dup_threshold": threshold})
+    counts = pd.Series(list(groups)).value_counts()
+    multi = counts[counts >= 2]
+    print(f"почти-дубли (порог {threshold}): групп из 2+ текстов {len(multi)}, текстов в них {int(multi.sum())}")
+    path = settings.data_dir / "splits" / f"{cfg['name']}.json"
+    if not path.exists():
+        state = "нет"
+    elif Split.load(path).params.get("data_hash") == data_hash(df):
+        state = "совпадает с данными"
+    else:
+        state = "data_hash не совпадает — перестроить осознанно"
+    print(f"разбиение {path.name}: {state}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="appeals.cli", description="Прогон эксперимента")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -258,8 +312,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--data", choices=["synthetic"],
                        help="synthetic: данные из data/synthetic-sample, состояние в <out>/_state (дымовой прогон)")
     p_run.add_argument("--fake", action="store_true", help="подделки вместо эмбеддера (и LLM) — для дымового прогона")
+    p_check = sub.add_parser("check-data", help="проверить выгрузки и вывести агрегаты (ничего не пишет)")
+    p_check.add_argument("config", help="YAML-конфиг эксперимента")
+    p_check.add_argument("--data", choices=["synthetic"], help="synthetic: данные из data/synthetic-sample")
     args = parser.parse_args(argv)
-    return run(args)
+    return check_data(args) if args.command == "check-data" else run(args)
 
 
 if __name__ == "__main__":
