@@ -409,3 +409,13 @@ def test_duplicate_method_in_config_clean_error(env, tmp_path, capsys):
         err = _clean_exit(capsys, lambda: _run(stage, results, config=cfg))
         assert "all_cb" in err
     assert not (data / "locks").exists()
+
+
+def test_fake_cascade_writes_stage_shares(env, tmp_path, capsys):
+    out = tmp_path / "out"
+    cfg = _config(tmp_path, methods=[{"method": "cascade", "n_runs": 3}])
+    for stage in ("dev", "holdout"):
+        assert cli.main(["run", str(cfg), "--stage", stage, "--data", "synthetic", "--fake", "--out", str(out)]) == 0
+        metrics = json.loads((out / "smoke" / "cascade" / stage / "metrics.json").read_text(encoding="utf-8"))
+        assert metrics["metrics"]["stages"]["unanimous_share"] == 1.0
+    assert "unanimous_share=1.000" in capsys.readouterr().out

@@ -116,15 +116,34 @@ def _safe_pr_auc(y: np.ndarray, p: np.ndarray) -> float:
     return pr_auc(y, p) if y.sum() > 0 else float("nan")
 
 
+def _add_stages(total: dict[str, int] | None, method) -> dict[str, int] | None:
+    """Прибавить `method.stage_counts` (если есть) к сумме; None — у метода нет счётчиков этапов."""
+    counts = getattr(method, "stage_counts", None)
+    if counts is None:
+        return total
+    total = dict(total or {})
+    for k, v in counts.items():
+        total[k] = total.get(k, 0) + v
+    return total
+
+
+def _stage_shares(counts: dict[str, int]) -> dict[str, float]:
+    """`{k}_share` для каждого счётчика, кроме `n` (доля от `n`; 0.0 при n = 0)."""
+    n = counts.get("n", 0)
+    return {f"{k}_share": v / n if n else 0.0 for k, v in counts.items() if k != "n"}
+
+
 def run_dev(method_spec: dict, df: pd.DataFrame, split: Split, settings: Settings, beta: float = 0.5) -> DevResult:
     """OOF-оценки по всем повторам и фолдам, порог и метрики dev.
 
     `dev_metrics` — для каждого повтора `binary_metrics` при итоговом (медианном) пороге и PR-AUC
     по OOF-оценкам повтора, усреднённые по повторам. `frozen` — `frozen_state()` метода последнего
-    фолда (то, что задаётся конфигурацией и одинаково для всех фолдов).
+    фолда (то, что задаётся конфигурацией и одинаково для всех фолдов). Если у метода есть
+    `stage_counts` (счётчики этапов с ключом `n`), они суммируются по фолдам и попадают в
+    `dev_metrics["stages"]` долями `{k}_share`.
     """
     by_id = _indexed(df, split)
-    rows, cost, method = [], CostLog(), None
+    rows, cost, method, stages = [], CostLog(), None, None
     for rep, rep_folds in enumerate(split.folds):
         for train_ids, val_ids in rep_folds:
             method = registry.build(method_spec, settings)
@@ -132,6 +151,7 @@ def run_dev(method_spec: dict, df: pd.DataFrame, split: Split, settings: Setting
             texts, _, meta = _part(by_id, val_ids)
             scores = _predict(method, texts, meta)
             cost.add(method.cost)
+            stages = _add_stages(stages, method)
             rows.append(pd.DataFrame({"id": val_ids, "repeat": rep, "score": scores}))
     if method is None:
         raise HarnessError("в разбиении нет фолдов")
@@ -149,7 +169,9 @@ def run_dev(method_spec: dict, df: pd.DataFrame, split: Split, settings: Setting
         summary = binary_metrics(y, p >= threshold, beta)
         summary["pr_auc"] = _safe_pr_auc(y, p)
         summaries.append(summary)
-    dev_metrics = {k: float(np.mean([s[k] for s in summaries])) for k in summaries[0]}
+    dev_metrics: dict = {k: float(np.mean([s[k] for s in summaries])) for k in summaries[0]}
+    if stages is not None:
+        dev_metrics["stages"] = _stage_shares(stages)
     return DevResult(oof, threshold, thresholds, dev_metrics, cost, method.frozen_state())
 
 
@@ -265,6 +287,7 @@ class PendingHoldout:
     p: np.ndarray
     cost: CostLog  # затраты метода (сам обученный метод не хранится: он может держать большую модель)
     frozen: dict  # frozen_state() метода, обученного на всём dev
+    stages: dict[str, int] | None = None  # сумма stage_counts метода, если они есть
 
 
 def _holdout_key(method_spec: dict, dev: DevResult, df: pd.DataFrame, split: Split) -> tuple[str, str, str, str]:
@@ -326,7 +349,8 @@ def prepare_holdout(
     texts, y, meta = _part(by_id, split.holdout_ids)
     p = _predict(method, texts, meta)
     _require_finite(p, "на отложенной выборке")
-    return PendingHoldout(name, digest, fingerprint, dhash, locks, y, p, method.cost, method.frozen_state())
+    return PendingHoldout(name, digest, fingerprint, dhash, locks, y, p, method.cost, method.frozen_state(),
+                          _add_stages(None, method))
 
 
 def lock_holdout(pending: PendingHoldout, lock_dir: Path, force: bool = False) -> int:
@@ -373,6 +397,8 @@ def score_holdout(
 
     everything = np.ones(len(y), dtype=bool)
     metrics = evaluate(everything)
+    if pending.stages is not None:
+        metrics["stages"] = _stage_shares(pending.stages)
     subgroups = {"banks": evaluate(banks), "other": evaluate(~banks)}
     scores = pd.DataFrame({"id": split.holdout_ids, "score": p})
     return HoldoutResult(scores, metrics, subgroups, pending.cost, pending.digest,

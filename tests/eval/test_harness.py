@@ -297,3 +297,53 @@ def test_llm_few_fake_runs_dev_and_holdout(sample_df, sample_split, settings, tm
     res = run_holdout(spec, dev, sample_df, sample_split, fake, lock_dir=tmp_path, n_boot=20)
     assert res.frozen["k_shot"] == 2 and res.frozen["prompt_sha"] == dev.frozen["prompt_sha"]
     assert res.cost.llm_calls == len(sample_split.holdout_ids)
+
+
+class _Staged(AllCB):
+    """AllCB со счётчиками этапов: каждое обращение — «a», каждое второе — ещё и «b»."""
+
+    def __init__(self, settings=None):
+        super().__init__(settings)
+        self.stage_counts = {"n": 0, "a": 0, "b": 0}
+
+    def predict_proba(self, texts, meta):
+        n = len(texts)
+        self.stage_counts["n"] += n
+        self.stage_counts["a"] += n
+        self.stage_counts["b"] += n // 2
+        return super().predict_proba(texts, meta)
+
+
+def test_stage_counts_summed_over_folds_in_dev(sample_df, sample_split, settings):
+    with registry.override("staged", _Staged):
+        dev = run_dev({"method": "staged"}, sample_df, sample_split, settings)
+    val_sizes = [len(val) for rep in sample_split.folds for _, val in rep]
+    expected_b = sum(n // 2 for n in val_sizes) / sum(val_sizes)
+    assert dev.dev_metrics["stages"] == pytest.approx({"a_share": 1.0, "b_share": expected_b})
+
+
+def test_stage_counts_in_holdout_metrics(sample_df, sample_split, settings, tmp_path):
+    with registry.override("staged", _Staged):
+        dev = run_dev({"method": "staged"}, sample_df, sample_split, settings)
+        res = run_holdout({"method": "staged"}, dev, sample_df, sample_split, settings, lock_dir=tmp_path,
+                          n_boot=20)
+    n = len(sample_split.holdout_ids)
+    assert res.metrics["stages"] == pytest.approx({"a_share": 1.0, "b_share": (n // 2) / n})
+
+
+def test_no_stages_without_stage_counts(sample_df, sample_split, settings, tmp_path):
+    dev = run_dev({"method": "all_cb"}, sample_df, sample_split, settings)
+    res = run_holdout({"method": "all_cb"}, dev, sample_df, sample_split, settings, lock_dir=tmp_path, n_boot=20)
+    assert "stages" not in dev.dev_metrics and "stages" not in res.metrics
+
+
+def test_cascade_fake_runs_dev_and_holdout(sample_df, sample_split, settings, tmp_path):
+    import dataclasses
+
+    fake = dataclasses.replace(settings, fake_backends=True)
+    spec = {"method": "cascade", "n_runs": 3}
+    dev = run_dev(spec, sample_df, sample_split, fake)
+    assert dev.dev_metrics["stages"]["unanimous_share"] == 1.0  # заглушка всегда «да»
+    res = run_holdout(spec, dev, sample_df, sample_split, fake, lock_dir=tmp_path, n_boot=20)
+    assert res.metrics["stages"]["verified_share"] == 0.0
+    assert res.cost.llm_calls == 3 * len(sample_split.holdout_ids)

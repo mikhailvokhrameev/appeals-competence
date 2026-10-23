@@ -152,8 +152,16 @@ def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash) -> Non
                "manifest": _manifest(cfg, spec, digest, df_hash, split, beta, dev.cost, len(dev.oof), "dev",
                                      dev.frozen)}
     path = write_results(out_dir, payload, df)
-    shown = ", ".join(f"{k}={v:.3f}" for k, v in dev.dev_metrics.items())
-    print(f"dev {spec['method']}: порог {dev.threshold:.3f}; {shown} -> {path}")
+    shown = ", ".join(f"{k}={v:.3f}" for k, v in dev.dev_metrics.items() if k != "stages")
+    print(f"dev {spec['method']}: порог {dev.threshold:.3f}; {shown}{_stages_text(dev.dev_metrics)} -> {path}")
+
+
+def _stages_text(metrics: dict) -> str:
+    """Доли этапов метода (`metrics["stages"]`) для вывода; пусто, если их нет."""
+    stages = metrics.get("stages")
+    if not stages:
+        return ""
+    return "; этапы: " + ", ".join(f"{k}={v:.3f}" for k, v in stages.items())
 
 
 def _load_dev(run_dir: Path, spec: dict, split: Split, df_hash: str, beta: float) -> tuple[DevResult, dict]:
@@ -195,7 +203,7 @@ def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir
     set_lock_status(lock_dir, res.config_hash, STATUS_WRITTEN)
     shown = ", ".join(f"{k}={res.metrics[k][0]:.3f} [{res.metrics[k][1]:.3f}; {res.metrics[k][2]:.3f}]"
                       for k in ("precision", "recall", "fbeta", "pr_auc"))
-    print(f"holdout {spec['method']}: {shown} -> {path}")
+    print(f"holdout {spec['method']}: {shown}{_stages_text(res.metrics)} -> {path}")
 
 
 def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force) -> None:

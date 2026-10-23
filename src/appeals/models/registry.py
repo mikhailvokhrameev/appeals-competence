@@ -10,6 +10,7 @@ from appeals.models.base import Method
 from appeals.models.embeddings import Embedder, FakeEmbedder
 from appeals.models.encoder import EncoderLR
 from appeals.models.keywords import REPO_ROOT, Keywords
+from appeals.models.llm.cascade import Cascade
 from appeals.models.llm.client import FakeLLM, LLMClient
 from appeals.models.llm.prompting import LLMPrompt
 from appeals.models.tfidf import TfidfLR
@@ -17,9 +18,10 @@ from appeals.models.trivial import AllCB
 
 # Значение — фабрика `(settings=..., **параметры) -> Method`; класс, конструктор которого
 # принимает `settings=None`, сам является фабрикой.
-# Остальные методы (cascade, hybrid) регистрируются по мере реализации.
+# Остальные методы (hybrid) регистрируются по мере реализации.
 
 DEFAULT_PROMPT = "experiments/prompts/classify_v1.md"
+DEFAULT_VERIFY_PROMPT = "experiments/prompts/verify_v1.md"
 
 
 def _encoder_lr(
@@ -72,6 +74,13 @@ def _llm_few(settings: Settings, prompt: str = DEFAULT_PROMPT, k_shot: int | Non
     return _llm_prompt("llm_few", settings, prompt, k_shot, **params)
 
 
+def _cascade(
+    settings: Settings, prompt: str = DEFAULT_PROMPT, verify_prompt: str = DEFAULT_VERIFY_PROMPT, **params
+) -> Method:
+    """`prompt` и `verify_prompt` — пути от корня репозитория; один клиент на оба этапа."""
+    return Cascade(_llm_client(settings), REPO_ROOT / prompt, REPO_ROOT / verify_prompt, **params)
+
+
 _METHODS: dict[str, Callable[..., Method]] = {
     "all_cb": AllCB,
     "keywords": Keywords,
@@ -79,6 +88,7 @@ _METHODS: dict[str, Callable[..., Method]] = {
     "encoder_lr": _encoder_lr,
     "llm_zero": _llm_zero,
     "llm_few": _llm_few,
+    "cascade": _cascade,
 }
 
 

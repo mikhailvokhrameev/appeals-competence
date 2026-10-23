@@ -205,3 +205,14 @@ def test_registry_prompt_path_from_repo_root(settings):
     fake = dataclasses.replace(settings, fake_backends=True)
     m = registry.build({"method": "llm_zero", "prompt": "experiments/prompts/classify_v1.md"}, fake)
     assert m.prompt_path == PROMPT
+
+
+def test_votes_only_skips_logprobs_probe():
+    class NoProbe(FakeLLM):
+        def supports_logprobs(self):
+            raise AssertionError("проба не нужна")
+
+    fake = NoProbe(script=[["нет"]])
+    m = LLMPrompt(fake, PROMPT, votes_only=True).fit([], np.array([]), None)
+    assert m.predict_proba(["a"], None).tolist() == [0.0]
+    assert m.frozen_state()["scoring"] == "votes"

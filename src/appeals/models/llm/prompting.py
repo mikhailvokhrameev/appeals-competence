@@ -33,8 +33,9 @@ class LLMPrompt:
 
     Оценка: при поддержке logprobs и одном прогоне — P(да) первого токена; иначе `n_runs` прогонов
     (при нескольких — с температурой > 0) и доля ответов «да» среди разобранных. Нет ни одного
-    разобранного ответа — `NaN` (отказ). Стоимость списывается за каждый ответ, включая попадания
-    в кэш (токены и исходное время из кэша), `failures` — за каждый упавший вызов.
+    разобранного ответа — `NaN` (отказ). `votes_only=True` — всегда голоса, без пробы logprobs.
+    Стоимость списывается за каждый ответ, включая попадания в кэш (токены и исходное время из
+    кэша), `failures` — за каждый упавший вызов.
     """
 
     name = "llm_prompt"
@@ -48,6 +49,7 @@ class LLMPrompt:
         temperature: float | None = None,
         max_chars: int | None = None,
         seed: int = 20261022,
+        votes_only: bool = False,
     ) -> None:
         if not 1 <= n_runs <= MAX_RUNS:
             raise ValueError(f"n_runs должно быть от 1 до {MAX_RUNS}, получено {n_runs}")
@@ -73,7 +75,7 @@ class LLMPrompt:
         self.max_chars = max_chars
         self.seed = seed
         self.examples: list[tuple[str, int]] = []
-        self._scoring: str | None = None
+        self._scoring: str | None = "votes" if votes_only else None
 
     @property
     def examples_texts(self) -> list[str]:
@@ -118,8 +120,8 @@ class LLMPrompt:
         self.cost.failures += int(reply.failed)
 
     def _score(self, text: str, scoring: str) -> float:
-        messages = self._messages(text)
         if scoring == "logprobs":
+            messages = self._messages(text)
             reply = self.client.complete(messages, temperature=self.temperature, logprobs=True)
             self._charge(reply)
             if reply.failed:
@@ -128,6 +130,12 @@ class LLMPrompt:
                 return float(reply.p_yes)
             answer = parse_yes_no(reply.text)  # «да/нет» нет среди top_logprobs — берём сам ответ
             return float("nan") if answer is None else float(answer)
+        votes = self.votes(text)
+        return float(np.mean(votes)) if votes else float("nan")
+
+    def votes(self, text: str) -> list[int]:
+        """Разобранные ответы `n_runs` прогонов (1 — «да», 0 — «нет»); упавшие и неразборчивые пропущены."""
+        messages = self._messages(text)
         votes = []
         for run in range(self.n_runs):
             reply = self.client.complete(messages, temperature=self.temperature, run=run, logprobs=False)
@@ -135,11 +143,14 @@ class LLMPrompt:
             answer = None if reply.failed else parse_yes_no(reply.text)
             if answer is not None:
                 votes.append(answer)
-        return float(np.mean(votes)) if votes else float("nan")
+        return votes
+
+    def score(self, text: str) -> float:
+        """Оценка одного обращения способом из `frozen_state()["scoring"]`; `NaN` — отказ."""
+        return self._score(text, self._scoring_mode())
 
     def predict_proba(self, texts: list[str], meta: pd.DataFrame) -> np.ndarray:
-        scoring = self._scoring_mode()
-        return np.array([self._score(t, scoring) for t in texts], dtype=float)
+        return np.array([self.score(t) for t in texts], dtype=float)
 
     def frozen_state(self) -> dict:
         examples_sha = None
