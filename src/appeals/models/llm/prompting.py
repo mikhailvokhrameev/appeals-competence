@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ USER_MARKER = "<!-- user -->"
 MAX_RUNS = 3
 VOTE_TEMPERATURE = 0.7
 _ANSWER = {1: "да", 0: "нет"}
+_BLANK_RUN = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)+")
 
 
 def _cut(text: str, max_chars: int | None) -> str:
@@ -97,7 +99,8 @@ class LLMPrompt:
         if self.examples:
             shots = [f"Обращение:\n{_cut(t, self.max_chars)}\nОтвет: {_ANSWER[y]}" for t, y in self.examples]
             block = "Примеры с правильными ответами:\n\n" + "\n\n".join(shots)
-        system = self._system.replace("{examples}", block)
+        # без примеров на месте {examples} не остаётся лишних пустых строк
+        system = _BLANK_RUN.sub("\n\n", self._system.replace("{examples}", block))
         user = self._user.replace("{text}", _cut(text, self.max_chars))
         return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 

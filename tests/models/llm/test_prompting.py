@@ -50,7 +50,8 @@ def test_examples_go_to_system_message_text_to_user():
 def test_zero_shot_has_no_examples():
     fake = FakeLLM()
     LLMPrompt(fake, PROMPT).fit(["a"], np.array([1]), None).predict_proba(["x"], None)
-    assert "{examples}" not in fake.seen[0][0]["content"]
+    system = fake.seen[0][0]["content"]
+    assert "{examples}" not in system and "\n\n\n" not in system
 
 
 def test_max_chars_truncates_text():
@@ -180,6 +181,7 @@ def test_prompt_states_label_rule():
     assert "другим органом" in t and "442" in t
     system, user = t.split("<!-- user -->")
     assert "{examples}" in system and "{text}" in user
+    assert "сомнева" not in t and "пенси" not in t  # только правило §3, без тем и смещения решения
 
 
 def test_registry_llm_zero_and_few_with_fake_backend(settings):
