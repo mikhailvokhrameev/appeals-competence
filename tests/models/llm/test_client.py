@@ -1,0 +1,193 @@
+import dataclasses
+import math
+from types import SimpleNamespace
+
+import pytest
+
+from appeals.config import ConfigError
+from appeals.models.llm import FakeLLM, LLMClient, LLMConfigError, LLMReply, parse_yes_no
+
+MSGS = [{"role": "user", "content": "q"}]
+
+
+class StatusError(Exception):
+    def __init__(self, status):
+        super().__init__(f"HTTP {status}")
+        self.status_code = status
+
+
+def response(text="да", top=None, tin=7, tout=1):
+    logprobs = None
+    if top is not None:
+        content = [SimpleNamespace(top_logprobs=[SimpleNamespace(token=t, logprob=lp) for t, lp in top])]
+        logprobs = SimpleNamespace(content=content)
+    message = SimpleNamespace(content=text)
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=message, logprobs=logprobs)],
+        usage=SimpleNamespace(prompt_tokens=tin, completion_tokens=tout),
+    )
+
+
+class Transport:
+    """Заглушка `client.chat.completions`: очередь ответов/исключений, потом — последний."""
+
+    def __init__(self, *items):
+        self.items = list(items) or [response()]
+        self.calls = 0
+        self.kwargs = []
+
+    def create(self, **kwargs):
+        self.calls += 1
+        self.kwargs.append(kwargs)
+        item = self.items.pop(0) if len(self.items) > 1 else self.items[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+@pytest.fixture
+def llm_settings(settings):
+    return dataclasses.replace(settings, llm_base_url="http://x", llm_api_key="k", llm_model="m")
+
+
+def make(llm_settings, tmp_path, transport, **kw):
+    kw.setdefault("backoff", 0)
+    return LLMClient(llm_settings, cache_path=tmp_path / "c.sqlite", transport=transport, **kw)
+
+
+def test_cache_hit_skips_second_call(llm_settings, tmp_path):
+    t = Transport()
+    c = make(llm_settings, tmp_path, t)
+    first = c.complete(MSGS, temperature=0)
+    second = c.complete(MSGS, temperature=0)
+    assert t.calls == 1
+    assert (first.cached, second.cached) == (False, True)
+    assert second.text == first.text and second.tokens_in == 7 and second.tokens_out == 1
+    assert second.seconds == first.seconds
+
+
+def test_cache_persists_between_clients(llm_settings, tmp_path):
+    make(llm_settings, tmp_path, Transport()).complete(MSGS, temperature=0)
+    t = Transport()
+    assert make(llm_settings, tmp_path, t).complete(MSGS, temperature=0).cached
+    assert t.calls == 0
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        ({"run": 0}, {"run": 1}),
+        ({"temperature": 0}, {"temperature": 0.7}),
+        ({"logprobs": True}, {"logprobs": False}),
+    ],
+)
+def test_key_parts_make_new_call(llm_settings, tmp_path, a, b):
+    t = Transport()
+    c = make(llm_settings, tmp_path, t)
+    c.complete(MSGS, **{"temperature": 0, **a})
+    c.complete(MSGS, **{"temperature": 0, **b})
+    assert t.calls == 2
+
+
+def test_retries_then_fails(llm_settings, tmp_path):
+    t = Transport(StatusError(500))
+    r = make(llm_settings, tmp_path, t, max_retries=2).complete(MSGS, temperature=0)
+    assert r.failed and r.text is None and r.p_yes is None and t.calls == 3
+
+
+def test_retries_on_timeout_and_429_then_succeeds(llm_settings, tmp_path):
+    t = Transport(TimeoutError(), StatusError(429), response("нет"))
+    r = make(llm_settings, tmp_path, t).complete(MSGS, temperature=0)
+    assert not r.failed and r.text == "нет" and t.calls == 3
+
+
+def test_failed_reply_not_cached(llm_settings, tmp_path):
+    t = Transport(StatusError(500), response("да"))
+    c = make(llm_settings, tmp_path, t, max_retries=0)
+    assert c.complete(MSGS, temperature=0).failed
+    r = c.complete(MSGS, temperature=0)
+    assert not r.failed and not r.cached and r.text == "да"
+
+
+def test_other_4xx_fails_without_retry(llm_settings, tmp_path):
+    t = Transport(StatusError(400))
+    r = make(llm_settings, tmp_path, t, max_retries=3).complete(MSGS, temperature=0)
+    assert r.failed and t.calls == 1
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_config_errors_raise(llm_settings, tmp_path, status):
+    t = Transport(StatusError(status))
+    with pytest.raises(LLMConfigError):
+        make(llm_settings, tmp_path, t).complete(MSGS, temperature=0)
+    assert t.calls == 1
+
+
+def test_missing_settings_raise_config_error(settings, tmp_path):
+    with pytest.raises(ConfigError):
+        LLMClient(settings, cache_path=tmp_path / "c.sqlite", transport=Transport())
+
+
+def test_p_yes_from_top_logprobs(llm_settings, tmp_path):
+    top = [("Да", math.log(0.6)), ("да", math.log(0.1)), ("Нет", math.log(0.2)), ("прочее", math.log(0.1))]
+    t = Transport(response("Да", top=top))
+    r = make(llm_settings, tmp_path, t).complete(MSGS, temperature=0)
+    assert r.p_yes == pytest.approx(0.7 / 0.9)
+    assert t.kwargs[0]["logprobs"] is True and t.kwargs[0]["model"] == "m"
+
+
+def test_p_yes_none_without_logprobs(llm_settings, tmp_path):
+    t = Transport(response("да"))
+    assert make(llm_settings, tmp_path, t).complete(MSGS, temperature=0).p_yes is None
+    t2 = Transport(response("да", top=[("x", -1.0)]))
+    assert make(llm_settings, tmp_path, t2).complete(MSGS, temperature=0).p_yes is None
+
+
+def test_logprobs_false_not_requested(llm_settings, tmp_path):
+    t = Transport()
+    r = make(llm_settings, tmp_path, t).complete(MSGS, temperature=0, logprobs=False)
+    assert "logprobs" not in t.kwargs[0] and r.p_yes is None
+
+
+def test_supports_logprobs_probe_single_call(llm_settings, tmp_path):
+    t = Transport(response("да", top=[("да", -0.1), ("нет", -2.0)]))
+    c = make(llm_settings, tmp_path, t)
+    assert c.supports_logprobs() and c.supports_logprobs()
+    assert t.calls == 1
+    assert not make(llm_settings, tmp_path / "other", Transport()).supports_logprobs()
+
+
+@pytest.mark.parametrize(
+    "text,exp",
+    [("Да", 1), ("нет.", 0), ("НЕ ЦБ", 0), ("ЦБ", 1), ("", None), ("возможно", None), (None, None)],
+)
+def test_parse_yes_no(text, exp):
+    assert parse_yes_no(text) == exp
+
+
+def test_fake_rule_and_counters():
+    f = FakeLLM(not_cb_words=["погода"])
+    yes = f.complete([{"role": "system", "content": "погода"}, {"role": "user", "content": "кредит"}], temperature=0)
+    no = f.complete([{"role": "user", "content": "хорошая погода"}], temperature=0)
+    assert (yes.text, yes.p_yes, no.text, no.p_yes) == ("да", 0.9, "нет", 0.1)
+    assert f.calls == 2 and len(f.seen) == 2 and f.seen[1][0]["content"] == "хорошая погода"
+    assert not yes.failed and not yes.cached
+
+
+def test_fake_logprobs_off_and_probe():
+    f = FakeLLM(logprobs=False)
+    assert f.complete(MSGS, temperature=0).p_yes is None and not f.supports_logprobs()
+    assert FakeLLM().supports_logprobs()
+    assert FakeLLM().complete(MSGS, temperature=0, logprobs=False).p_yes is None
+
+
+def test_fake_fail_every_and_script():
+    f = FakeLLM(fail_every=2)
+    assert [f.complete(MSGS, temperature=0).failed for _ in range(4)] == [False, True, False, True]
+    s = FakeLLM(script=[["нет", "да"], "нет"])
+    assert [s.complete(MSGS, temperature=0).text for _ in range(4)] == ["нет", "да", "нет", "да"]
+
+
+def test_reply_defaults():
+    r = LLMReply(text="да", p_yes=None, tokens_in=1, tokens_out=1, failed=False)
+    assert r.cached is False and r.seconds == 0.0
