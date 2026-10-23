@@ -261,7 +261,8 @@ class PendingHoldout:
     locks: list[dict]  # блокирующие замки, найденные при подготовке (непусто только с force)
     y: np.ndarray
     p: np.ndarray
-    method: object  # обученный метод: из него берутся cost и frozen_state()
+    cost: CostLog  # затраты метода (сам обученный метод не хранится: он может держать большую модель)
+    frozen: dict  # frozen_state() метода, обученного на всём dev
 
 
 def _holdout_key(method_spec: dict, dev: DevResult, df: pd.DataFrame, split: Split) -> tuple[str, str, str, str]:
@@ -300,7 +301,7 @@ def prepare_holdout(
     texts, y, meta = _part(by_id, split.holdout_ids)
     p = _predict(method, texts, meta)
     _require_finite(p, "на отложенной выборке")
-    return PendingHoldout(name, digest, fingerprint, dhash, locks, y, p, method)
+    return PendingHoldout(name, digest, fingerprint, dhash, locks, y, p, method.cost, method.frozen_state())
 
 
 def lock_holdout(pending: PendingHoldout, lock_dir: Path, force: bool = False) -> int:
@@ -349,8 +350,8 @@ def score_holdout(
     metrics = evaluate(everything)
     subgroups = {"banks": evaluate(banks), "other": evaluate(~banks)}
     scores = pd.DataFrame({"id": split.holdout_ids, "score": p})
-    return HoldoutResult(scores, metrics, subgroups, pending.method.cost, pending.digest,
-                         pending.method.frozen_state(), evaluations)
+    return HoldoutResult(scores, metrics, subgroups, pending.cost, pending.digest,
+                         pending.frozen, evaluations)
 
 
 def run_holdout(

@@ -38,11 +38,23 @@ class LabelRule:
     @classmethod
     def from_yaml(cls, path: Path) -> "LabelRule":
         with Path(path).open(encoding="utf-8") as stream:
-            data = yaml.safe_load(stream)
+            try:
+                data = yaml.safe_load(stream)
+            except yaml.YAMLError:
+                # текст ошибки YAML цитирует строки файла — наружу не отдаём
+                raise ValueError("файл не разбирается как YAML") from None
+        if not isinstance(data, dict):
+            raise ValueError("ожидается словарь с ключами other_body_codes и known_codes")
+        for key in ("other_body_codes", "known_codes"):
+            if not isinstance(data.get(key), (list, tuple, set, frozenset)):
+                raise ValueError(f"{key} должен быть списком кодов")
+        columns = data.get("columns") or {}
+        if not isinstance(columns, dict):
+            raise ValueError("columns должен быть словарём")
         return cls(
             other_body_codes=data["other_body_codes"],
             known_codes=data["known_codes"],
-            columns=data.get("columns") or {},
+            columns=columns,
         )
 
     def apply(self, codes: pd.Series) -> pd.Series:

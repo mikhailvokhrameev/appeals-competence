@@ -82,7 +82,7 @@ def _load_data(cfg: dict, settings: Settings, synthetic: bool = False) -> pd.Dat
             raise DataValidationError(f"нет файла {name} в каталоге данных (data.dir конфига или APPEALS_DATA_DIR)")
     try:
         rule = LabelRule.from_yaml(base / data["rule"])
-    except (KeyError, ValueError) as err:
+    except (KeyError, TypeError, ValueError) as err:
         raise DataValidationError(f"{data['rule']}: некорректное правило метки: {err}") from err
     return load_labeled([base / p for p in data["labeled"]], rule)
 
@@ -244,6 +244,10 @@ def _run(args: argparse.Namespace) -> None:
               "они израсходовали бы отложенную выборку")
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
     cfg["data_source"] = "synthetic" if synthetic else "real"
+    names = [str(spec.get("method")) for spec in cfg["methods"]]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        raise ConfigError(f"метод указан в конфиге больше одного раза: {', '.join(dup)}")
     name, beta = cfg["name"], float(cfg.get("beta", 0.5))
     df = _load_data(cfg, settings, synthetic)
     df_hash = data_hash(df)

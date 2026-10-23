@@ -387,3 +387,25 @@ def test_xlsx_example_rule_is_valid():
     rule = LabelRule.from_yaml(cli.REPO_ROOT / "data" / "synthetic-sample" / "label_rule.xlsx-example.yaml")
     assert set(rule.columns.values()) == set(REQUIRED_FIELDS)
     assert all(c.startswith("SYN-") for c in rule.known_codes | rule.other_body_codes)
+
+
+@pytest.mark.parametrize("rule_text", [
+    "",
+    "known_codes: [SYN-CB\nother_body_codes: [SYN-X]\n",
+    "other_body_codes: 5\nknown_codes: [SYN-CB]\n",
+    "- SYN-CB\n",
+])
+def test_broken_label_rule_file_clean_error(env, tmp_path, capsys, rule_text):
+    cfg = _data_cfg(tmp_path, rule_text, labeled=("banks.jsonl",))
+    (tmp_path / "d" / "banks.jsonl").write_text("", encoding="utf-8")
+    err = _clean_exit(capsys, lambda: cli.main(["check-data", str(cfg)]))
+    assert "label_rule.yaml" in err and "SYN-" not in err
+
+
+def test_duplicate_method_in_config_clean_error(env, tmp_path, capsys):
+    data, results = env
+    cfg = _config(tmp_path, methods=[{"method": "all_cb"}, {"method": "all_cb"}])
+    for stage in ("dev", "holdout"):
+        err = _clean_exit(capsys, lambda: _run(stage, results, config=cfg))
+        assert "all_cb" in err
+    assert not (data / "locks").exists()
