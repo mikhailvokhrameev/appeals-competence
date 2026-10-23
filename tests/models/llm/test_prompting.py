@@ -1,0 +1,205 @@
+import dataclasses
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from appeals.models import registry
+from appeals.models.llm import FakeLLM, LLMReply
+from appeals.models.llm.prompting import VOTE_TEMPERATURE, LLMPrompt
+
+PROMPT = Path(__file__).resolve().parents[3] / "experiments" / "prompts" / "classify_v1.md"
+
+
+def test_few_shot_examples_come_from_fit_texts_only(sample_df):
+    m = LLMPrompt(FakeLLM(), PROMPT, k_shot=4)
+    train = sample_df.iloc[:60]
+    m.fit(train.text.tolist(), train.label.to_numpy(), train)
+    assert set(m.examples_texts) <= set(train.text)
+    assert {lbl for _, lbl in m.examples} == {0, 1}
+    assert len(m.examples) == 4
+
+
+def test_few_shot_odd_k_extra_to_class_1_and_seeded(sample_df):
+    train = sample_df.iloc[:60]
+    a = LLMPrompt(FakeLLM(), PROMPT, k_shot=3).fit(train.text.tolist(), train.label.to_numpy(), train)
+    b = LLMPrompt(FakeLLM(), PROMPT, k_shot=3).fit(train.text.tolist(), train.label.to_numpy(), train)
+    assert sorted(lbl for _, lbl in a.examples) == [0, 1, 1]
+    assert a.examples == b.examples
+    assert a.frozen_state()["examples_sha"] == b.frozen_state()["examples_sha"]
+
+
+def test_few_shot_takes_what_exists_when_class_is_short():
+    m = LLMPrompt(FakeLLM(), PROMPT, k_shot=4).fit(["а", "б", "в"], np.array([1, 1, 0]), None)
+    assert sorted(lbl for _, lbl in m.examples) == [0, 1, 1]
+
+
+def test_examples_go_to_system_message_text_to_user():
+    fake = FakeLLM()
+    m = LLMPrompt(fake, PROMPT, k_shot=2).fit(["пример ЦБ", "пример не ЦБ"], np.array([1, 0]), None)
+    m.predict_proba(["Текст {с фигурными} скобками"], None)
+    system, user = fake.seen[0]
+    assert system["role"] == "system" and user["role"] == "user"
+    assert "пример ЦБ" in system["content"] and "пример не ЦБ" in system["content"]
+    assert "{examples}" not in system["content"] and "{text}" not in user["content"]
+    assert "Текст {с фигурными} скобками" in user["content"]
+    assert "пример" not in user["content"]
+
+
+def test_zero_shot_has_no_examples():
+    fake = FakeLLM()
+    LLMPrompt(fake, PROMPT).fit(["a"], np.array([1]), None).predict_proba(["x"], None)
+    assert "{examples}" not in fake.seen[0][0]["content"]
+
+
+def test_max_chars_truncates_text():
+    fake = FakeLLM()
+    LLMPrompt(fake, PROMPT, max_chars=5).fit([], np.array([]), None).predict_proba(["абвгдежзик"], None)
+    assert "абвгд" in fake.seen[0][-1]["content"] and "абвгде" not in fake.seen[0][-1]["content"]
+
+
+def test_logprob_scoring(sample_df):
+    m = LLMPrompt(FakeLLM(not_cb_words={"мусор"}), PROMPT).fit([], np.array([]), sample_df.head(0))
+    p = m.predict_proba(["Не вывозят мусор", "Банк списал деньги"], sample_df.head(2))
+    assert p[0] < 0.5 < p[1]
+    assert m.frozen_state()["scoring"] == "logprobs"
+
+
+def test_votes_when_no_logprobs():
+    fake = FakeLLM(logprobs=False, script=[["да", "нет", "да"], ["нет", "нет", "нет"], ["да", "да", "да"]])
+    m = LLMPrompt(fake, PROMPT, n_runs=3).fit([], np.array([]), None)
+    p = m.predict_proba(["a", "b", "c"], None)
+    assert p.tolist() == pytest.approx([2 / 3, 0.0, 1.0])
+    assert m.frozen_state()["scoring"] == "votes"
+    assert fake.calls == 9
+
+
+def test_votes_ignore_unparsed_runs():
+    fake = FakeLLM(logprobs=False, script=[["да", "не знаю", "нет"], ["?", "", "абв"]])
+    p = LLMPrompt(fake, PROMPT, n_runs=3).fit([], np.array([]), None).predict_proba(["a", "b"], None)
+    assert p[0] == pytest.approx(0.5) and math.isnan(p[1])
+
+
+def test_single_run_without_logprobs_votes_at_zero_temperature():
+    seen = []
+
+    class Spy(FakeLLM):
+        def complete(self, messages, *, temperature, run=0, logprobs=True):
+            seen.append((temperature, run, logprobs))
+            return super().complete(messages, temperature=temperature, run=run, logprobs=logprobs)
+
+    m = LLMPrompt(Spy(logprobs=False), PROMPT).fit([], np.array([]), None)
+    assert m.predict_proba(["a"], None).tolist() == [1.0]
+    assert seen == [(0.0, 0, False)]
+
+
+def test_vote_runs_use_vote_temperature_and_distinct_runs():
+    seen = []
+
+    class Spy(FakeLLM):
+        def complete(self, messages, *, temperature, run=0, logprobs=True):
+            seen.append((temperature, run))
+            return super().complete(messages, temperature=temperature, run=run, logprobs=logprobs)
+
+    LLMPrompt(Spy(), PROMPT, n_runs=2).fit([], np.array([]), None).predict_proba(["a"], None)
+    assert seen == [(VOTE_TEMPERATURE, 0), (VOTE_TEMPERATURE, 1)]
+
+
+def test_logprobs_reply_without_p_yes_falls_back_to_answer():
+    class NoTop(FakeLLM):
+        def complete(self, messages, **kw):
+            reply = super().complete(messages, **kw)
+            return dataclasses.replace(reply, p_yes=None)
+
+    p = LLMPrompt(NoTop(not_cb_words=["x"]), PROMPT).fit([], np.array([]), None).predict_proba(["x", "y"], None)
+    assert p.tolist() == [0.0, 1.0]
+
+
+def test_all_runs_failed_gives_nan():
+    m = LLMPrompt(FakeLLM(logprobs=False, fail_every=1), PROMPT, n_runs=3).fit([], np.array([]), None)
+    p = m.predict_proba(["a"], None)
+    assert math.isnan(p[0])
+    assert m.cost.failures == 3 and m.cost.llm_calls == 3
+
+
+def test_failed_logprob_call_gives_nan():
+    m = LLMPrompt(FakeLLM(fail_every=2), PROMPT).fit([], np.array([]), None)
+    p = m.predict_proba(["a", "b"], None)
+    assert p[0] == pytest.approx(0.9) and math.isnan(p[1])
+    assert m.cost.failures == 1
+
+
+def test_cost_charged_for_every_reply_including_cache_hits():
+    class Cached(FakeLLM):
+        def complete(self, messages, **kw):
+            reply = super().complete(messages, **kw)
+            return LLMReply(reply.text, reply.p_yes, 10, 2, failed=False, cached=True, seconds=1.5)
+
+    m = LLMPrompt(Cached(), PROMPT).fit([], np.array([]), None)
+    m.predict_proba(["a", "b"], None)
+    assert (m.cost.llm_calls, m.cost.tokens_in, m.cost.tokens_out) == (2, 20, 4)
+    assert m.cost.seconds == pytest.approx(3.0)
+
+
+def test_n_runs_capped():
+    with pytest.raises(ValueError):
+        LLMPrompt(FakeLLM(), PROMPT, n_runs=4)
+
+
+@pytest.mark.parametrize("kw", [{"n_runs": 0}, {"k_shot": -1}, {"n_runs": 3, "temperature": 0}])
+def test_bad_params_rejected(kw):
+    with pytest.raises(ValueError):
+        LLMPrompt(FakeLLM(), PROMPT, **kw)
+
+
+def test_frozen_state_keys_and_prompt_sha(tmp_path):
+    import hashlib
+
+    m = LLMPrompt(FakeLLM(), PROMPT, k_shot=2).fit(["a", "b"], np.array([1, 0]), None)
+    state = m.frozen_state()
+    assert set(state) == {"prompt_sha", "k_shot", "examples_sha", "n_runs", "scoring"}
+    assert state["prompt_sha"] == hashlib.sha256(PROMPT.read_bytes()).hexdigest()
+    assert state["k_shot"] == 2 and state["n_runs"] == 1
+    assert len(state["examples_sha"]) == 64  # во frozen — только хэш примеров, не тексты
+    assert LLMPrompt(FakeLLM(), PROMPT).frozen_state()["examples_sha"] is None
+    other = tmp_path / "p.md"
+    other.write_bytes(PROMPT.read_bytes() + b"\n")
+    assert LLMPrompt(FakeLLM(), other).frozen_state()["prompt_sha"] != state["prompt_sha"]
+
+
+def test_prompt_without_user_marker_rejected(tmp_path):
+    bad = tmp_path / "p.md"
+    bad.write_text("Только system {text}", encoding="utf-8")
+    with pytest.raises(ValueError, match="user"):
+        LLMPrompt(FakeLLM(), bad)
+
+
+def test_prompt_states_label_rule():
+    t = PROMPT.read_text(encoding="utf-8")
+    assert "другим органом" in t and "442" in t
+    system, user = t.split("<!-- user -->")
+    assert "{examples}" in system and "{text}" in user
+
+
+def test_registry_llm_zero_and_few_with_fake_backend(settings):
+    fake = dataclasses.replace(settings, fake_backends=True)
+    zero = registry.build({"method": "llm_zero"}, fake)
+    few = registry.build({"method": "llm_few", "k_shot": 2}, fake)
+    assert isinstance(zero.client, FakeLLM) and zero.k_shot == 0
+    assert few.k_shot == 2 and few.prompt_path == PROMPT
+    assert zero.name == "llm_zero" and few.name == "llm_few"
+
+
+@pytest.mark.parametrize("spec", [{"method": "llm_zero", "k_shot": 2}, {"method": "llm_few"},
+                                  {"method": "llm_few", "k_shot": 0}])
+def test_registry_rejects_wrong_k_shot(settings, spec):
+    fake = dataclasses.replace(settings, fake_backends=True)
+    with pytest.raises(ValueError, match="k_shot"):
+        registry.build(spec, fake)
+
+
+def test_registry_prompt_path_from_repo_root(settings):
+    fake = dataclasses.replace(settings, fake_backends=True)
+    m = registry.build({"method": "llm_zero", "prompt": "experiments/prompts/classify_v1.md"}, fake)
+    assert m.prompt_path == PROMPT

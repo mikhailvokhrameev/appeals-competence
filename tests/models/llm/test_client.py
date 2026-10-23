@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from appeals.config import ConfigError
-from appeals.models.llm import FakeLLM, LLMClient, LLMConfigError, LLMReply, parse_yes_no
+from appeals.models.llm import FakeLLM, LLMClient, LLMConfigError, LLMReply, LLMUnavailableError, parse_yes_no
 
 MSGS = [{"role": "user", "content": "q"}]
 
@@ -191,3 +191,17 @@ def test_fake_fail_every_and_script():
 def test_reply_defaults():
     r = LLMReply(text="да", p_yes=None, tokens_in=1, tokens_out=1, failed=False)
     assert r.cached is False and r.seconds == 0.0
+
+
+def test_cache_key_ignores_int_float_and_dict_order(llm_settings, tmp_path):
+    t = Transport()
+    c = make(llm_settings, tmp_path, t)
+    c.complete([{"role": "user", "content": "q"}], temperature=0)
+    reply = c.complete([{"content": "q", "role": "user"}], temperature=0.0)
+    assert t.calls == 1 and reply.cached
+
+
+def test_supports_logprobs_raises_when_probe_fails(llm_settings, tmp_path):
+    c = make(llm_settings, tmp_path, Transport(StatusError(500)), max_retries=1)
+    with pytest.raises(LLMUnavailableError):
+        c.supports_logprobs()

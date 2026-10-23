@@ -26,6 +26,10 @@ class LLMConfigError(RuntimeError):
     """Ошибка настройки LLM (ключ, права, адрес, модель), а не отказ на обращении."""
 
 
+class LLMUnavailableError(RuntimeError):
+    """LLM не ответил на пробу: поддержку logprobs определить нельзя (временный сбой — повторить прогон)."""
+
+
 @dataclass
 class LLMReply:
     """Ответ LLM. `cached` — взят из кэша; `seconds` — исходное время ответа (из кэша — прежнее)."""
@@ -108,7 +112,10 @@ class LLMClient:
         self._db.commit()
 
     def _key(self, messages: list[dict], temperature: float, run: int, logprobs: bool) -> str:
-        payload = json.dumps([self.model, messages, temperature, run, logprobs], ensure_ascii=False)
+        # float(): 0 и 0.0 — один ключ; sort_keys: порядок ключей в сообщениях не влияет
+        payload = json.dumps(
+            [self.model, messages, float(temperature), run, logprobs], ensure_ascii=False, sort_keys=True
+        )
         return hashlib.sha256(payload.encode()).hexdigest()
 
     def _request(self, kwargs: dict) -> Any | None:
@@ -163,8 +170,14 @@ class LLMClient:
         return reply
 
     def supports_logprobs(self) -> bool:
-        """Проба на фиксированном сообщении; кэш делает её одним сетевым вызовом."""
+        """Проба на фиксированном сообщении; кэш делает её одним сетевым вызовом.
+
+        Упавшая проба — `LLMUnavailableError`, а не False: иначе временный сбой молча
+        переключил бы оценку с logprobs на голоса.
+        """
         reply = self.complete(PROBE_MESSAGES, temperature=0.0)
+        if reply.failed:
+            raise LLMUnavailableError("LLM не ответил на пробу logprobs: повторите прогон позже")
         return reply.p_yes is not None
 
 

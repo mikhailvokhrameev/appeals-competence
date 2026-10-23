@@ -9,13 +9,17 @@ from appeals.config import Settings
 from appeals.models.base import Method
 from appeals.models.embeddings import Embedder, FakeEmbedder
 from appeals.models.encoder import EncoderLR
-from appeals.models.keywords import Keywords
+from appeals.models.keywords import REPO_ROOT, Keywords
+from appeals.models.llm.client import FakeLLM, LLMClient
+from appeals.models.llm.prompting import LLMPrompt
 from appeals.models.tfidf import TfidfLR
 from appeals.models.trivial import AllCB
 
 # Значение — фабрика `(settings=..., **параметры) -> Method`; класс, конструктор которого
 # принимает `settings=None`, сам является фабрикой.
-# Остальные методы (llm_zero, llm_few, cascade, hybrid) регистрируются по мере реализации.
+# Остальные методы (cascade, hybrid) регистрируются по мере реализации.
+
+DEFAULT_PROMPT = "experiments/prompts/classify_v1.md"
 
 
 def _encoder_lr(
@@ -41,11 +45,40 @@ def _encoder_lr(
     return EncoderLR(embedder, **params)
 
 
+def _llm_client(settings: Settings):
+    """Заглушка при `fake_backends`, иначе клиент с кэшем ответов в `<cache_dir>/llm/cache.sqlite`."""
+    if settings.fake_backends:
+        return FakeLLM()
+    return LLMClient(settings, settings.cache_dir / "llm" / "cache.sqlite")
+
+
+def _llm_prompt(name: str, settings: Settings, prompt: str, k_shot: int, **params) -> Method:
+    method = LLMPrompt(_llm_client(settings), REPO_ROOT / prompt, k_shot=k_shot, **params)
+    method.name = name
+    return method
+
+
+def _llm_zero(settings: Settings, prompt: str = DEFAULT_PROMPT, k_shot: int = 0, **params) -> Method:
+    """`prompt` — путь от корня репозитория; примеров нет."""
+    if k_shot != 0:
+        raise ValueError(f"llm_zero: k_shot должно быть 0, получено {k_shot} (для примеров — llm_few)")
+    return _llm_prompt("llm_zero", settings, prompt, 0, **params)
+
+
+def _llm_few(settings: Settings, prompt: str = DEFAULT_PROMPT, k_shot: int | None = None, **params) -> Method:
+    """`prompt` — путь от корня репозитория; `k_shot` ≥ 1 обязателен."""
+    if k_shot is None or k_shot < 1:
+        raise ValueError(f"llm_few: нужен k_shot ≥ 1, получено {k_shot}")
+    return _llm_prompt("llm_few", settings, prompt, k_shot, **params)
+
+
 _METHODS: dict[str, Callable[..., Method]] = {
     "all_cb": AllCB,
     "keywords": Keywords,
     "tfidf_lr": TfidfLR,
     "encoder_lr": _encoder_lr,
+    "llm_zero": _llm_zero,
+    "llm_few": _llm_few,
 }
 
 

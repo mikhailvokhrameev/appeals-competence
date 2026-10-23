@@ -248,3 +248,52 @@ def test_check_holdout_lock_after_run(sample_df, sample_split, settings, tmp_pat
     run_holdout(spec, dev, sample_df, sample_split, settings, lock_dir=tmp_path, n_boot=50)
     msg = check_holdout_lock(spec, dev, sample_df, sample_split, tmp_path)
     assert "all_cb" in msg and "--force" in msg
+
+
+class _Drifting(AllCB):
+    """frozen_state берётся из изменяемого словаря: имитация правки промпта между dev и holdout."""
+
+    state: dict = {}
+
+    def frozen_state(self):
+        return json.loads(json.dumps(_Drifting.state))
+
+
+def test_holdout_refuses_frozen_mismatch(sample_df, sample_split, settings, tmp_path):
+    _Drifting.state = {"prompt_sha": "a", "inner": {"k_shot": 2}}
+    with registry.override("drift", _Drifting):
+        dev = run_dev({"method": "drift"}, sample_df, sample_split, settings)
+        _Drifting.state = {"prompt_sha": "b", "inner": {"k_shot": 3}}
+        with pytest.raises(HarnessError, match="prompt_sha") as err:
+            prepare_holdout({"method": "drift"}, dev, sample_df, sample_split, settings, lock_dir=tmp_path)
+    assert "inner.k_shot" in str(err.value) and "'a'" not in str(err.value)
+    assert not tmp_path.joinpath("holdout_access.log").exists()
+
+
+def test_holdout_refuses_added_frozen_key(sample_df, sample_split, settings, tmp_path):
+    _Drifting.state = {"prompt_sha": "a"}
+    with registry.override("drift", _Drifting):
+        dev = run_dev({"method": "drift"}, sample_df, sample_split, settings)
+        _Drifting.state = {"prompt_sha": "a", "extra": 1}
+        with pytest.raises(HarnessError, match="extra"):
+            prepare_holdout({"method": "drift"}, dev, sample_df, sample_split, settings, lock_dir=tmp_path)
+
+
+def test_holdout_ignores_fit_dependent_keys_at_any_depth(sample_df, sample_split, settings, tmp_path):
+    _Drifting.state = {"examples_sha": "x", "llm": {"examples_sha": "y", "prompt_sha": "p"}}
+    with registry.override("drift", _Drifting):
+        dev = run_dev({"method": "drift"}, sample_df, sample_split, settings)
+        _Drifting.state = {"examples_sha": "z", "llm": {"examples_sha": "w", "prompt_sha": "p"}}
+        pending = prepare_holdout({"method": "drift"}, dev, sample_df, sample_split, settings, lock_dir=tmp_path)
+    assert pending.frozen["examples_sha"] == "z"
+
+
+def test_llm_few_fake_runs_dev_and_holdout(sample_df, sample_split, settings, tmp_path):
+    import dataclasses
+
+    fake = dataclasses.replace(settings, fake_backends=True)
+    spec = {"method": "llm_few", "k_shot": 2}
+    dev = run_dev(spec, sample_df, sample_split, fake)
+    res = run_holdout(spec, dev, sample_df, sample_split, fake, lock_dir=tmp_path, n_boot=20)
+    assert res.frozen["k_shot"] == 2 and res.frozen["prompt_sha"] == dev.frozen["prompt_sha"]
+    assert res.cost.llm_calls == len(sample_split.holdout_ids)

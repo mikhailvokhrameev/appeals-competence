@@ -39,6 +39,8 @@ OVERRIDES_LOG = "overrides.log"
 ACCESS_LOG = "holdout_access.log"
 STATUS_STARTED = "started"
 STATUS_WRITTEN = "results_written"
+# Ключи frozen_state, зависящие от обучающих данных (на всём dev — другие примеры, чем в фолде)
+FIT_DEPENDENT_KEYS = frozenset({"examples_sha"})
 
 
 class HarnessError(RuntimeError):
@@ -270,6 +272,22 @@ def _holdout_key(method_spec: dict, dev: DevResult, df: pd.DataFrame, split: Spl
     return name, fingerprint, dhash, config_hash(method_spec, dev.frozen, fingerprint, dhash)
 
 
+def _frozen_mismatch(dev: object, refit: object, path: str = "") -> list[str]:
+    """Пути ключей, где frozen dev и переобученного метода различаются (кроме FIT_DEPENDENT_KEYS)."""
+    if isinstance(dev, dict) and isinstance(refit, dict):
+        out = []
+        for key in sorted(set(dev) | set(refit), key=str):
+            if key in FIT_DEPENDENT_KEYS:
+                continue
+            where = f"{path}.{key}" if path else str(key)
+            if key not in dev or key not in refit:
+                out.append(where)
+            else:
+                out.extend(_frozen_mismatch(dev[key], refit[key], where))
+        return out
+    return [] if _canonical(dev) == _canonical(refit) else [path or "<frozen>"]
+
+
 def check_holdout_lock(method_spec: dict, dev: DevResult, df: pd.DataFrame, split: Split, lock_dir: Path) -> str | None:
     """Сообщение о блокирующих замках метода или None. Ничего не пишет и не обучает."""
     name, fingerprint, dhash, digest = _holdout_key(method_spec, dev, df, split)
@@ -289,6 +307,8 @@ def prepare_holdout(
     """Проверить замки, обучить метод на всём dev и получить оценки отложенной выборки.
 
     Ничего не пишет (`lock_dir` не создаётся): сбой здесь не расходует отложенную выборку.
+    До оценок сверяет `frozen_state()` переобученного метода с `dev.frozen`: различие в любом
+    ключе, кроме `FIT_DEPENDENT_KEYS` (на любой глубине), — отказ с именами ключей.
     """
     by_id = _indexed(df, split)
     name, fingerprint, dhash, digest = _holdout_key(method_spec, dev, df, split)
@@ -298,6 +318,11 @@ def prepare_holdout(
 
     method = registry.build(method_spec, settings)
     method.fit(*_part(by_id, split.dev_ids))
+    # до оценок: правка промпта или артефакта метода после dev не должна дойти до отложенной выборки
+    changed = _frozen_mismatch(dev.frozen, method.frozen_state())
+    if changed:
+        raise HarnessError(f"замороженное состояние метода {name} изменилось после dev (ключи: {', '.join(changed)}); "
+                           "изменённый промпт — новый файл и новый прогон dev")
     texts, y, meta = _part(by_id, split.holdout_ids)
     p = _predict(method, texts, meta)
     _require_finite(p, "на отложенной выборке")
