@@ -1,0 +1,28 @@
+# Эксп. 1: LLM-методы и гибрид. Данные и разбиение — как в exp1_base (выгрузки в APPEALS_DATA_DIR, вне git).
+# Дымовой прогон этого же конфига: --data synthetic --fake --out <каталог> (числа — не результаты).
+# LLM — адрес и имя модели из .env; промпты по умолчанию — experiments/prompts/classify_v1.md (и verify_v1.md).
+name: exp1_llm
+data:
+  labeled: [banks.xlsx, other.xlsx]   # без dir: каталог — APPEALS_DATA_DIR
+  rule: label_rule.yaml
+split:                                # docs/decisions/0002-split.md
+  holdout_frac: 0.5
+  n_folds: 5
+  n_repeats: 3
+  seed: 20261022
+beta: 0.5                             # docs/decisions/0003-beta-and-thresholds.md
+methods:
+  - method: llm_zero
+  - method: llm_few
+    k_shot: 4
+  - method: cascade
+    n_runs: 3
+  - method: hybrid                    # docs/methods/hybrid.md
+    cheap: {method: encoder_lr}
+    llm: {method: llm_few, k_shot: 4}
+    bands: [[0.3, 0.7], [0.4, 0.6], [0.2, 0.8]]  # полоса выбирается на dev (select_band), во frozen — выбранная
+# проверка — на отложенной выборке: 95 % бутстреп-интервалы и тест МакНемара
+hypotheses:
+  - "cascade даёт высокую точность ценой полноты и стоимости (вызовов LLM и токенов на обращение)."
+  - "encoder_lr из exp1_base с высоким порогом достигает той же точности, что и cascade, дешевле."
+  - "hybrid близок к cascade по точности, а доля обращений, на которые вызывается LLM, у него заметно меньше, чем у LLM-методов, вызывающих модель на каждое обращение."
