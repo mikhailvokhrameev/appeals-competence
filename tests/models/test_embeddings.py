@@ -114,3 +114,42 @@ def test_fake_embedder_charged_equals_measured():
     f = FakeEmbedder()
     f.encode(["банк", "кредит"])
     assert f.charged_seconds == f.seconds > 0.0
+
+
+def test_backend_construction_time_not_charged(tmp_path, monkeypatch):
+    now = iter(float(i) for i in range(10_000))  # каждый замер — +1 с
+    monkeypatch.setattr("appeals.models.embeddings.time", SimpleNamespace(perf_counter=lambda: next(now)))
+    ticks = []
+
+    class SlowBuild(Embedder):
+        def _backend(self):
+            if self.backend is None:
+                for _ in range(100):  # «загрузка модели» съедает 100 замеров часов
+                    ticks.append(next(now))
+                self.backend = CountingBackend()
+            return self.backend
+
+    e = SlowBuild("fake", tmp_path)
+    e.encode(["a", "b"])
+    assert e.seconds < 5 and e.charged_seconds < 5
+
+
+def test_max_length_changes_cache_key(tmp_path):
+    a = Embedder("m", tmp_path, max_length=128, backend=CountingBackend())
+    b = Embedder("m", tmp_path, max_length=256, backend=CountingBackend())
+    assert a._key("t") != b._key("t")
+    a.encode(["t"])
+    b.encode(["t"])
+    assert b.backend.encoded == ["t"]  # кэш a не использован
+
+
+def test_missing_sentence_transformers_gives_clear_error(tmp_path, monkeypatch):
+    import sys
+
+    import pytest
+
+    from appeals.config import ConfigError
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)  # import -> ImportError
+    with pytest.raises(ConfigError, match="uv sync --extra embed"):
+        Embedder("m", tmp_path).encode(["a"])

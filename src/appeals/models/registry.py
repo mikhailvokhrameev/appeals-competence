@@ -18,12 +18,26 @@ from appeals.models.trivial import AllCB
 # Остальные методы (llm_zero, llm_few, cascade, hybrid) регистрируются по мере реализации.
 
 
-def _encoder_lr(settings: Settings, **params) -> Method:
-    """Эмбеддер — подделка при `fake_backends`, иначе настоящий с кэшем в `<cache_dir>/embeddings`."""
+def _encoder_lr(
+    settings: Settings,
+    max_length: int | None = None,
+    batch_size: int | None = None,
+    device: str | None = None,
+    **params,
+) -> Method:
+    """Эмбеддер — подделка при `fake_backends`, иначе настоящий с кэшем в `<cache_dir>/embeddings`.
+
+    `max_length`, `batch_size`, `device` — параметры эмбеддера; остальное уходит в `EncoderLR`.
+    """
     if settings.fake_backends:
         embedder = FakeEmbedder()
     else:
-        embedder = Embedder(settings.embedder_path, settings.cache_dir / "embeddings")
+        given = {"max_length": max_length, "batch_size": batch_size, "device": device}
+        embedder = Embedder(
+            settings.embedder_path,
+            settings.cache_dir / "embeddings",
+            **{k: v for k, v in given.items() if v is not None},
+        )
     return EncoderLR(embedder, **params)
 
 

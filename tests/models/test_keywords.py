@@ -72,3 +72,9 @@ def test_registry_builds_keywords(settings):
     m = registry.build({"method": "keywords"}, settings)
     assert isinstance(m, Keywords) and m.name == "keywords"
     assert m.predict_proba(["банк не одобрил кредит"], META2.head(1))[0] > 0.5
+
+
+def test_multiword_stem_matches_across_newline_and_double_space(lex):
+    m = Keywords(lex).fit([], np.array([]), EMPTY)
+    p = m.predict_proba(["бюро\nкредитных   историй", "бюро кредитных историй"], META2)
+    assert p[0] == p[1] > 0.5

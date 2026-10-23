@@ -10,6 +10,8 @@ from typing import Protocol
 
 import numpy as np
 
+from appeals.config import ConfigError
+
 
 class Backend(Protocol):
     """Всё, что умеет превращать список текстов в матрицу (n, d)."""
@@ -27,7 +29,10 @@ class _SentenceTransformersBackend:
     """Настоящая модель; sentence-transformers импортируется только здесь (extra `embed`)."""
 
     def __init__(self, model_path: str, batch_size: int, max_length: int, device: str | None) -> None:
-        from sentence_transformers import SentenceTransformer
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ImportError as err:
+            raise ConfigError("не найден sentence-transformers: установите extra (uv sync --extra embed)") from err
 
         self.model = SentenceTransformer(model_path, device=device)
         self.model.max_seq_length = max_length
@@ -42,13 +47,13 @@ class _SentenceTransformersBackend:
 class Embedder:
     """Нормированные эмбеддинги с кэшем на диске: на модель уходят только промахи.
 
-    Ключ кэша — sha256 от пути к модели и текста, один небольшой `.npz` на ключ в `cache_dir`:
+    Ключ кэша — sha256 от пути к модели, `max_length` и текста, один небольшой `.npz` на ключ в `cache_dir`:
     вектор и время его вычисления (время вызова бэкенда на пачку промахов, поделённое на её размер).
     Кэш лежит вне git (под `APPEALS_CACHE_DIR`) и содержит производные от текстов обращений.
 
     Два счётчика (с): `seconds` — фактическое время бэкенда в этом процессе (кэш-попадания его не
     увеличивают); `charged_seconds` — сумма сохранённых времён вычисления по всем запрошенным текстам
-    (повторы в запросе считаются по разу), попадания и промахи вместе. Для учёта стоимости методов
+    (каждое вхождение текста в запросе, включая повторы, тарифицируется отдельно), попадания и промахи вместе. Для учёта стоимости методов
     нужен второй: он не зависит от того, лежит ли вектор уже в кэше.
     """
 
@@ -72,7 +77,7 @@ class Embedder:
         self.charged_seconds = 0.0
 
     def _key(self, text: str) -> str:
-        return hashlib.sha256(f"{self.model_path}\x00{text}".encode()).hexdigest()
+        return hashlib.sha256(f"{self.model_path}\x00{self.max_length}\x00{text}".encode()).hexdigest()
 
     def _path(self, text: str) -> Path:
         return self.cache_dir / f"{self._key(text)}.npz"
@@ -96,8 +101,9 @@ class Embedder:
             else:
                 misses.append(t)
         if misses:
+            backend = self._backend()  # загрузка модели — до таймера: в кэш попадает только время вычисления
             start = time.perf_counter()
-            fresh = _normalise(self._backend().encode(misses))
+            fresh = _normalise(backend.encode(misses))
             spent = time.perf_counter() - start
             self.seconds += spent
             self.cache_dir.mkdir(parents=True, exist_ok=True)

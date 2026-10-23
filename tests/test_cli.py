@@ -205,11 +205,13 @@ def test_data_synthetic_holdout_uses_same_state(env, tmp_path):
     assert (out / "smoke" / "all_cb" / "holdout" / "metrics.json").exists()
 
 
-def test_fake_flag_selects_fake_embedder(env, tmp_path, capsys):
+def test_fake_flag_selects_fake_embedder(env, tmp_path):
     out = tmp_path / "out"
     cfg = _config(tmp_path, methods=[{"method": "encoder_lr"}])
     assert cli.main(["run", str(cfg), "--stage", "dev", "--data", "synthetic", "--fake", "--out", str(out)]) == 0
     assert (out / "smoke" / "encoder_lr" / "dev" / "metrics.json").exists()
+    manifest = json.loads((out / "smoke" / "encoder_lr" / "dev" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["frozen"]["embedder"] == "fake"
 
 
 def test_fake_refused_on_real_data_flag(env, tmp_path, capsys):

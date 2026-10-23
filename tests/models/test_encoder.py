@@ -62,3 +62,17 @@ def test_encoder_lr_cost_same_on_cold_and_warm_cache(sample_df, tmp_path, monkey
     warm, warm_cost = run()  # всё из кэша
     assert warm.embedder.seconds == 0.0 and cold.embedder.seconds > 0.0
     assert cold_cost > 9.0 and warm_cost == pytest.approx(cold_cost, abs=0.5)  # разница — лишь время регрессии
+
+
+def test_frozen_state_includes_max_length(tmp_path):
+    e = Embedder("/srv/USER-bge-m3", tmp_path, max_length=512, backend=FakeEmbedder())
+    assert EncoderLR(e).frozen_state() == {"embedder": "USER-bge-m3", "max_length": 512}
+
+
+def test_registry_passes_embedder_params(settings, tmp_path):
+    real = dataclasses.replace(settings, fake_backends=False, embedder_path="/m/x", cache_dir=tmp_path)
+    m = registry.build(
+        {"method": "encoder_lr", "max_length": 256, "batch_size": 4, "device": "cpu", "C": 0.5}, real
+    )
+    assert (m.embedder.max_length, m.embedder.batch_size, m.embedder.device) == (256, 4, "cpu")
+    assert m.C == 0.5

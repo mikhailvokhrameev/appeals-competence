@@ -50,6 +50,7 @@ class Keywords:
     @staticmethod
     def _hits(stems: list[str], text: str, tokens: list[str]) -> int:
         n = 0
+        text = " ".join(text.split())  # единый пробел: многословные основы не промахиваются через перенос строки
         for stem in stems:
             if " " in stem:
                 n += stem in text

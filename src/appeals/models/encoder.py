@@ -55,5 +55,9 @@ class EncoderLR:
         return p
 
     def frozen_state(self) -> dict:
-        # только имя модели: манифест попадает в git, путь на сервере там не нужен
-        return {"embedder": Path(self.embedder.model_path).name}
+        # только имя каталога модели: манифест попадает в git, путь на сервере там не нужен
+        state = {"embedder": Path(self.embedder.model_path).name}
+        max_length = getattr(self.embedder, "max_length", None)
+        if max_length is not None:  # у подделки длины нет
+            state["max_length"] = max_length
+        return state
