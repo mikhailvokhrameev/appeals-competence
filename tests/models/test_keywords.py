@@ -78,3 +78,18 @@ def test_multiword_stem_matches_across_newline_and_double_space(lex):
     m = Keywords(lex).fit([], np.array([]), EMPTY)
     p = m.predict_proba(["бюро\nкредитных   историй", "бюро кредитных историй"], META2)
     assert p[0] == p[1] > 0.5
+
+
+@pytest.mark.parametrize(
+    ("text", "above"),
+    [
+        ("Банк выдал дорогой кредит", True),
+        ("Не начислили страховую пенсию", False),
+        ("Финансовое положение семьи тяжёлое, не платят пособие", False),
+        ("Во дворе не убирают снег", False),
+        ("Страховая компания отказала по ОСАГО", True),
+    ],
+)
+def test_default_lexicon_avoids_noisy_stems(text, above):
+    p = Keywords().predict_proba([text], META2.head(1))[0]
+    assert (p > 0.5) if above else (p < 0.5)
