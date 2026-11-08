@@ -33,6 +33,23 @@ def test_run_dev_uses_only_train_ids(sample_df, sample_split, settings):
     assert all(not s & set(sample_split.holdout_ids) for s in seen)
 
 
+def test_dev_refuses_mixed_frozen_scoring(sample_df, sample_split, settings):
+    count = 0
+
+    class Mixed(AllCB):
+        def __init__(self, **kwargs):
+            nonlocal count
+            count += 1
+            self.mode = 'votes' if count == 1 else 'logprobs'
+            super().__init__()
+
+        def frozen_state(self):
+            return {'scoring': self.mode}
+
+    with registry.override('mixed', Mixed), pytest.raises(HarnessError, match='фолда'):
+        run_dev({'method': 'mixed'}, sample_df, sample_split, settings)
+
+
 def test_nan_scores_rejected(sample_df, sample_split, settings):
     class Broken(AllCB):
         def predict_proba(self, texts, meta):

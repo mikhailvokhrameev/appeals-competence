@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from appeals.models.base import CostLog
+from appeals.models.llm import client as llm_client
 from appeals.models.llm.client import DEFAULT_MAX_TOKENS, LLMReply, parse_yes_no
 
 USER_MARKER = "<!-- user -->"
@@ -85,6 +86,7 @@ class LLMPrompt:
         self.stage_counts = {"n": 0, "logprob_missing": 0}
         self.examples: list[tuple[str, int]] = []
         self._scoring: str | None = "votes" if votes_only else None
+        self._probe_status: int | None = None
 
     @property
     def examples_texts(self) -> list[str]:
@@ -120,6 +122,8 @@ class LLMPrompt:
     def _scoring_mode(self) -> str:
         if self._scoring is None:
             use_logprobs = self.n_runs == 1 and self.client.supports_logprobs()
+            if self.n_runs == 1:
+                self._probe_status = getattr(self.client, 'logprobs_probe_status', None)
             self._scoring = "logprobs" if use_logprobs else "votes"
         return self._scoring
 
@@ -182,4 +186,6 @@ class LLMPrompt:
             "scoring": self._scoring_mode(),
             "max_tokens": self.max_tokens,
             "render_version": RENDER_VERSION,
+            "parse_version": llm_client.PARSE_VERSION,
+            "logprobs_probe_status": self._probe_status,
         }

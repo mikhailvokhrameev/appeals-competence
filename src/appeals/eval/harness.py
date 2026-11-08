@@ -196,12 +196,17 @@ def run_dev(method_spec: dict, df: pd.DataFrame, split: Split, settings: Setting
         return _run_dev_bands(method_spec, df, split, settings, beta)
     by_id = _indexed(df, split)
     rows, cost, method, stages = [], CostLog(), None, None
+    reference_frozen = None
     for rep, rep_folds in enumerate(split.folds):
         for train_ids, val_ids in rep_folds:
             method = registry.build(method_spec, settings)
             method.fit(*_part(by_id, train_ids))
             texts, _, meta = _part(by_id, val_ids)
             scores = _predict(method, texts, meta)
+            frozen = method.frozen_state()
+            if reference_frozen is not None and _frozen_mismatch(reference_frozen, frozen):
+                raise HarnessError('замороженные параметры изменились между фолдами dev; повторите прогон')
+            reference_frozen = frozen
             cost.add(method.cost)
             stages = _add_stages(stages, method)
             rows.append(pd.DataFrame({"id": val_ids, "repeat": rep, "score": scores}))

@@ -54,6 +54,31 @@ def test_zero_shot_has_no_examples():
     assert "{examples}" not in system and "\n\n\n" not in system
 
 
+def test_frozen_probe_status_belongs_to_each_prompt():
+    class NoLogprobs(FakeLLM):
+        logprobs_probe_status = None
+
+        def supports_logprobs(self):
+            self.logprobs_probe_status = 400
+            return False
+
+    client = NoLogprobs()
+    classifier = LLMPrompt(client, PROMPT, votes_only=True)
+    before = classifier.frozen_state()
+    verifier = LLMPrompt(client, PROMPT)
+    assert verifier.frozen_state()['logprobs_probe_status'] == 400
+    assert classifier.frozen_state() == before
+
+
+def test_parser_version_is_frozen(monkeypatch):
+    from appeals.models.llm import client
+
+    first = LLMPrompt(FakeLLM(), PROMPT).frozen_state()
+    monkeypatch.setattr(client, 'PARSE_VERSION', client.PARSE_VERSION + 1)
+    second = LLMPrompt(FakeLLM(), PROMPT).frozen_state()
+    assert second['parse_version'] == first['parse_version'] + 1
+
+
 def test_max_chars_truncates_text():
     fake = FakeLLM()
     LLMPrompt(fake, PROMPT, max_chars=5).fit([], np.array([]), None).predict_proba(["абвгдежзик"], None)
@@ -160,7 +185,7 @@ def test_frozen_state_keys_and_prompt_sha(tmp_path):
     m = LLMPrompt(FakeLLM(), PROMPT, k_shot=2).fit(["a", "b"], np.array([1, 0]), None)
     state = m.frozen_state()
     assert set(state) == {"prompt_sha", "k_shot", "examples_sha", "n_runs", "scoring", "max_tokens",
-                          "render_version"}
+                          "render_version", "parse_version", "logprobs_probe_status"}
     assert state["prompt_sha"] == hashlib.sha256(PROMPT.read_bytes()).hexdigest()
     assert state["k_shot"] == 2 and state["n_runs"] == 1
     assert len(state["examples_sha"]) == 64  # во frozen — только хэш примеров, не тексты

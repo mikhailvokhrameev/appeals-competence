@@ -507,3 +507,80 @@ def test_fake_hybrid_bands_dev_then_holdout(env, tmp_path, capsys):
     assert read("holdout", "manifest.json")["holdout_frozen"]["band"] == band
     assert "llm_share" in read("holdout", "metrics.json")["metrics"]["stages"]
     assert "llm_share=" in capsys.readouterr().out
+
+
+def test_holdout_methods_filter_resumes_unlocked_methods(env, tmp_path):
+    data, results = env
+    cfg = _config(tmp_path, methods=[{'method': 'all_cb'}, {'method': 'keywords'}])
+    _run('dev', results, config=cfg)
+    assert _run('holdout', results, '--methods', 'all_cb', config=cfg) == 0
+    before = (results / 'smoke/all_cb/holdout/metrics.json').read_bytes()
+    assert _run('holdout', results, '--methods', 'keywords', config=cfg) == 0
+    assert (results / 'smoke/all_cb/holdout/metrics.json').read_bytes() == before
+    assert len((data / 'locks/holdout_access.log').read_text().splitlines()) == 2
+    assert not (data / 'locks/overrides.log').exists()
+
+
+def test_state_is_gitignored_in_arbitrary_output(tmp_path):
+    import subprocess
+
+    probe = cli.REPO_ROOT / 'experiments/results/task17-check/_state/dev.json'
+    result = subprocess.run(['git', 'check-ignore', str(probe)], cwd=cli.REPO_ROOT, capture_output=True)
+    assert result.returncode == 0
+
+
+def test_compare_and_figures_cli(env, tmp_path):
+    cfg = _config(tmp_path, name='exp1', methods=[{'method': 'all_cb'}, {'method': 'keywords'}])
+    _, results = env
+    for stage in ['dev', 'holdout']:
+        _run(stage, results, '--data', 'synthetic', '--fake', config=cfg)
+    assert cli.main(['compare', str(cfg), '--data', 'synthetic', '--out', str(results)]) == 0
+    assert (results / 'exp1/comparison.json').exists()
+    assert cli.main(['figures', 'exp1', '--results-dir', str(results),
+                     '--out', str(tmp_path / 'figures'), '--tables-out', str(tmp_path / 'tables')]) == 0
+    assert len(list((tmp_path / 'figures').glob('*.png'))) == 2
+
+
+def test_holdout_can_reuse_separate_dev_runs(env, tmp_path):
+    _, results = env
+    base = _config(tmp_path, name='base', methods=[{'method': 'all_cb'}])
+    _run('dev', results, config=base)
+    llm = _config(tmp_path, name='llm', methods=[{'method': 'keywords'}])
+    _run('dev', results, config=llm)
+    complete = _config(tmp_path, name='exp1', methods=[{'method': 'all_cb'}, {'method': 'keywords'}])
+    assert _run('holdout', results, '--dev-sources', 'base', 'llm', config=complete) == 0
+    assert (results / 'exp1/all_cb/holdout/metrics.json').is_file()
+    assert (results / 'exp1/keywords/holdout/metrics.json').is_file()
+
+
+def test_compare_separate_runs_checks_shared_split(env, tmp_path):
+    _, results = env
+    for name, method in [('base', 'all_cb'), ('llm', 'keywords')]:
+        cfg = _config(tmp_path, name=name, methods=[{'method': method}])
+        for stage in ['dev', 'holdout']:
+            _run(stage, results, '--data', 'synthetic', '--fake', config=cfg)
+    complete = _config(tmp_path, name='exp1', methods=[{'method': 'all_cb'}, {'method': 'keywords'}])
+    assert cli.main(['compare', str(complete), '--data', 'synthetic', '--out', str(results),
+                     '--sources', 'base', 'llm']) == 0
+
+
+def test_late_write_failure_does_not_lock_remaining_methods(env, tmp_path, monkeypatch):
+    data, results = env
+    cfg = _config(tmp_path, methods=[{'method': 'all_cb'}, {'method': 'keywords'}, {'method': 'tfidf_lr'}])
+    _run('dev', results, config=cfg)
+    original = cli._write_holdout
+
+    def broken(cfg, spec, *args):
+        if spec['method'] == 'keywords':
+            raise cli.HarnessError('проверка отказа записи')
+        return original(cfg, spec, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, '_write_holdout', broken)
+        with pytest.raises(SystemExit):
+            _run('holdout', results, config=cfg)
+    assert len(list((data / 'locks').glob('*.lock'))) == 2
+    assert _run('holdout', results, '--methods', 'tfidf_lr', config=cfg) == 0
+    assert not (data / 'locks/overrides.log').exists()
+    assert _run('holdout', results, '--methods', 'keywords', '--force', config=cfg) == 0
+    assert len((data / 'locks/overrides.log').read_text().splitlines()) == 1

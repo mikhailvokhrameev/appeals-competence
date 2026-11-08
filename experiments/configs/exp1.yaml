@@ -1,0 +1,37 @@
+# Полный эксп. 1. Синтетический smoke — только с --data synthetic --fake.
+name: exp1
+data:
+  labeled: [banks.xlsx, other.xlsx]
+  rule: label_rule.yaml
+split:
+  holdout_frac: 0.5
+  n_folds: 5
+  n_repeats: 3
+  seed: 20261022
+beta: 0.5
+beta_robustness: [0.25, 1.0]
+methods:
+  - method: all_cb
+  - method: keywords
+  - method: tfidf_lr
+  - method: encoder_lr
+  - method: llm_zero
+  - method: llm_few
+    k_shot: 4
+  - method: cascade
+    n_runs: 3
+  - method: hybrid
+    cheap: {method: encoder_lr}
+    llm: {method: llm_few, k_shot: 4}
+    bands: [[0.3, 0.7], [0.4, 0.6], [0.2, 0.8]]
+hypotheses:
+  - "Обученные методы превосходят all_cb и keywords по F-бета (β = 0,5)."
+  - "Few-shot повышает F-бета относительно zero-shot; каскад повышает точность ценой полноты и стоимости."
+  - "Гибрид уменьшает число вызовов LLM относительно llm_few при близком F-бета."
+  - "Ранжирование по F-бета устойчиво при β = 0,25 и β = 1 при неизменных порогах dev."
+report:
+  figures:
+    quality_cost: '1.1'
+    precision_keep: '1.2'
+  tables:
+    metrics: '1.1'

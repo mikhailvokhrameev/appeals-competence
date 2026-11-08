@@ -297,3 +297,20 @@ def test_cache_opened_with_long_lock_timeout(llm_settings, tmp_path, monkeypatch
 
 def test_fake_accepts_max_tokens():
     assert FakeLLM().complete(MSGS, temperature=0, max_tokens=4).text == "да"
+
+
+def test_rejected_probe_cached_across_clients(llm_settings, tmp_path):
+    first = Transport(StatusError(400))
+    assert make(llm_settings, tmp_path, first).supports_logprobs() is False
+    recovered = Transport(response('да', top=[('да', -.1)]))
+    assert make(llm_settings, tmp_path, recovered).supports_logprobs() is False
+    assert recovered.calls == 0
+
+
+def test_parser_version_invalidates_reply_cache(llm_settings, tmp_path, monkeypatch):
+    from appeals.models.llm import client
+
+    make(llm_settings, tmp_path, Transport()).complete(MSGS, temperature=0)
+    monkeypatch.setattr(client, 'PARSE_VERSION', client.PARSE_VERSION + 1)
+    t = Transport()
+    assert not make(llm_settings, tmp_path, t).complete(MSGS, temperature=0).cached

@@ -17,7 +17,8 @@ data/synthetic-sample (блок `data` конфига игнорируется),
   повторная оценка с `--force` пишется в `holdout-2/`, `holdout-3/`, … — первая не перезаписывается.
 
 holdout: замки ставятся только после того, как все методы конфига получили оценки; сбой на этапе записи оставляет
-все методы запертыми со статусом `started` — повтор одним `--force`.
+метод записи запертым со статусом `started`. Продолжение — `--methods` для остальных; повтор
+упавшего метода — `--methods METHOD --force`, с причиной в журнале.
 
 Проверка выгрузок перед dev: `python -m appeals.cli check-data CONFIG [--data synthetic]` — только агрегаты
 (строки, доли меток, почти-дубли, состояние разбиения), на диск ничего не пишет.
@@ -34,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -219,7 +221,8 @@ def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir
     manifest = _manifest(cfg, spec, res.config_hash, df_hash, split, beta, res.cost, len(res.scores), "holdout",
                          dev.frozen)
     manifest.update(holdout_frozen=res.frozen, holdout_evaluations=res.evaluations,
-                    dev_git_commit=state.get("git_commit", "unknown"))
+                    dev_git_commit=state.get("git_commit", "unknown"),
+                    scores_sha256=hashlib.sha256((run_dir / 'holdout_scores.csv').read_bytes()).hexdigest())
     payload = {"stage": "holdout", "method": spec["method"], "hypotheses": cfg.get("hypotheses", []),
                "threshold": dev.threshold, "n_boot": n_boot, "metrics": res.metrics, "subgroups": res.subgroups,
                "manifest": manifest}
@@ -230,7 +233,7 @@ def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir
     print(f"holdout {spec['method']}: {shown}{_stages_text(res.metrics)} -> {path}")
 
 
-def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force) -> None:
+def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, dev_sources=None) -> None:
     """Все методы конфига: проверка замков -> оценки -> замки -> интервалы и запись.
 
     Замки ставятся только после того, как каждый метод получил оценки: сбой метода не запирает остальные.
@@ -242,15 +245,23 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force) ->
     for spec in cfg["methods"]:
         run_dir = settings.data_dir / "runs" / name / str(spec.get("method"))
         out_dir = results_dir / name / str(spec.get("method")) / "holdout"
-        dev, state = _load_dev(run_dir, spec, split, df_hash, beta, settings)
+        source = run_dir
+        if dev_sources:
+            candidates = [settings.data_dir / 'runs' / n / str(spec['method']) for n in dev_sources]
+            candidates = [p for p in candidates if (p / 'dev.json').is_file()]
+            if len(candidates) != 1:
+                raise ConfigError(f"нужен ровно один источник dev для {spec['method']}")
+            source = candidates[0]
+        dev, state = _load_dev(source, spec, split, df_hash, beta, settings)
         items.append((spec, dev, state, run_dir, out_dir))
     if not force:
         msgs = [m for spec, dev, *_ in items if (m := check_holdout_lock(spec, dev, df, split, lock_dir))]
         if msgs:
             raise HoldoutLockedError("; ".join(msgs))
     pending = [prepare_holdout(spec, dev, df, split, settings, lock_dir, force) for spec, dev, *_ in items]
-    evals = [lock_holdout(p, lock_dir, force) for p in pending]
-    for (spec, dev, state, run_dir, out_dir), p, n_eval in zip(items, pending, evals):
+    for (spec, dev, state, run_dir, out_dir), p in zip(items, pending):
+        n_eval = lock_holdout(p, lock_dir, force)
+        run_dir.mkdir(parents=True, exist_ok=True)
         res = score_holdout(p, dev, df, split, beta, n_boot, n_eval)
         _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir, df_hash, force, n_boot,
                        lock_dir)
@@ -280,12 +291,18 @@ def _run(args: argparse.Namespace) -> None:
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup:
         raise ConfigError(f"метод указан в конфиге больше одного раза: {', '.join(dup)}")
+    if args.methods:
+        unknown = set(args.methods) - set(names)
+        if unknown:
+            raise ConfigError('неизвестные методы в --methods')
+        cfg['methods'] = [s for s in cfg['methods'] if s['method'] in args.methods]
+        names = [s['method'] for s in cfg['methods']]
     name, beta = cfg["name"], float(cfg.get("beta", 0.5))
     df = _load_data(cfg, settings, synthetic)
     df_hash = data_hash(df)
     split = _split(cfg, df, settings.data_dir / "splits" / f"{name}.json", df_hash)
     if args.stage == "holdout":
-        _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, args.force)
+        _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, args.force, args.dev_sources)
     else:
         failed = []
         for spec in cfg["methods"]:
@@ -342,6 +359,67 @@ def _check_data(args: argparse.Namespace) -> None:
     print(f"разбиение {path.name}: {state}")
 
 
+def compare_results(args: argparse.Namespace) -> int:
+    from appeals.experiments.exp1 import compare
+
+    try:
+        path = Path(args.experiment)
+        if path.suffix != '.yaml':
+            path = REPO_ROOT / 'experiments/configs' / f'{args.experiment}.yaml'
+        cfg = yaml.safe_load(path.read_text(encoding='utf-8'))
+        synthetic = args.data == 'synthetic'
+        root = Path(args.results_dir or (SMOKE_RESULTS_DIR if synthetic else RESULTS_DIR))
+        settings = load_settings(Path('.env'), state_dir=root / '_state' if synthetic else None)
+        df = _load_data(cfg, settings, synthetic)
+        sources = args.sources or [cfg['name']]
+        # Сравнение только читает существующее разбиение, новое не строит.
+        split_path = settings.data_dir / 'splits' / f"{cfg['name']}.json"
+        if not split_path.exists():
+            split_path = settings.data_dir / 'splits' / f'{sources[0]}.json'
+        split = Split.load(split_path)
+        frames = {}
+        for spec in cfg['methods']:
+            name = spec['method']
+            choices = [s for s in sources if (root / s / name / 'holdout/manifest.json').is_file()]
+            if len(choices) != 1:
+                raise HarnessError(f'нужен ровно один источник holdout для {name}')
+            source = choices[0]
+            directory = root / source / name / 'holdout'
+            manifest = json.loads((directory / 'manifest.json').read_text(encoding='utf-8'))
+            if manifest.get('data_source') != ('synthetic' if synthetic else 'real'):
+                raise HarnessError('источник данных не совпадает с режимом сравнения')
+            if manifest.get('method_spec') != spec:
+                raise HarnessError('спецификация метода не совпадает с агрегатами holdout')
+            scores_path = settings.data_dir / 'runs' / source / name / 'holdout_scores.csv'
+            digest = hashlib.sha256(scores_path.read_bytes()).hexdigest()
+            if manifest.get('scores_sha256') != digest:
+                raise HarnessError('оценки не соответствуют агрегатам holdout (возможно, выполнен --force)')
+            frame = pd.read_csv(scores_path, dtype={'id': str})
+            frame.attrs.update(result_dir=directory, scores_sha256=digest)
+            frames[name] = frame
+        compare(root / cfg['name'], frames, df, split, beta=float(cfg.get('beta', .5)),
+                beta_robustness=cfg.get('beta_robustness', [.25, 1.]),
+                n_boot=int(cfg.get('bootstrap', {}).get('n_boot', 2000)))
+        print(f"сравнение {cfg['name']}: агрегаты записаны")
+    except (*CLEAN_ERRORS, OSError, ValueError, KeyError) as err:
+        # Путь, содержимое повреждённого CSV/JSON и значения полей могут быть закрытыми.
+        _fail(str(err) if isinstance(err, CLEAN_ERRORS) else 'не удалось прочитать входы сравнения')
+    return 0
+
+
+def figures(args: argparse.Namespace) -> int:
+    from appeals.report.figures import build_figures
+    from appeals.report.tables import build_tables
+
+    try:
+        paths = build_figures(args.experiment, results_root=Path(args.results_dir), out=Path(args.out))
+        paths += build_tables(args.experiment, results_root=Path(args.results_dir), out=Path(args.tables_out))
+        print(f'создано рисунков и таблиц: {len(paths)}')
+    except (OSError, ValueError, KeyError):
+        _fail('не удалось построить материалы: проверьте агрегаты, конфиг и согласование результатов')
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="appeals.cli", description="Прогон эксперимента")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -356,10 +434,26 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--data", choices=["synthetic"],
                        help="synthetic: данные из data/synthetic-sample, состояние в <out>/_state (дымовой прогон)")
     p_run.add_argument("--fake", action="store_true", help="подделки вместо эмбеддера (и LLM) — для дымового прогона")
+    p_run.add_argument('--methods', nargs='+', help='выбрать методы из конфига (продолжить частичный holdout)')
+    p_run.add_argument('--dev-sources', nargs='+', help='имена прежних dev-прогонов; состав и fingerprints проверяются')
+    p_compare = sub.add_parser('compare', help='парные сравнения по сохранённым оценкам holdout')
+    p_compare.add_argument('experiment', help='имя эксперимента или путь к YAML')
+    p_compare.add_argument('--data', choices=['synthetic'])
+    p_compare.add_argument('--results-dir', '--out', dest='results_dir')
+    p_compare.add_argument('--sources', nargs='+', help='имена прогонов с агрегатами и оценками; по умолчанию имя эксперимента')
+    p_figures = sub.add_parser('figures', help='PNG 300 dpi и таблицы из агрегатов сравнения')
+    p_figures.add_argument('experiment')
+    p_figures.add_argument('--results-dir', default=str(RESULTS_DIR))
+    p_figures.add_argument('--out', default=str(REPO_ROOT / 'docs/figures'))
+    p_figures.add_argument('--tables-out', default=str(REPO_ROOT / 'docs/chapter1/generated'))
     p_check = sub.add_parser("check-data", help="проверить выгрузки и вывести агрегаты (ничего не пишет)")
     p_check.add_argument("config", help="YAML-конфиг эксперимента")
     p_check.add_argument("--data", choices=["synthetic"], help="synthetic: данные из data/synthetic-sample")
     args = parser.parse_args(argv)
+    if args.command == 'compare':
+        return compare_results(args)
+    if args.command == 'figures':
+        return figures(args)
     return check_data(args) if args.command == "check-data" else run(args)
 
 

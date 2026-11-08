@@ -22,6 +22,7 @@ DEFAULT_MAX_TOKENS = 16  # ответ — одно слово; рассужда�
 MAX_RETRY_AFTER = 120.0  # дольше Retry-After не ждём
 CACHE_LOCK_TIMEOUT = 60  # секунд: кэш может открыть второй процесс
 PROBE_MESSAGES = [{"role": "user", "content": "Ответь одним словом: да или нет. Это проверка связи."}]
+PARSE_VERSION = 1  # увеличить при изменении parse_yes_no / _p_yes; влияет на кэш и frozen
 _YES_TOKENS = {"да"}
 _NO_TOKENS = {"нет"}
 
@@ -50,6 +51,7 @@ class LLMReply:
     cached: bool = False
     seconds: float = 0.0
     rejected: bool = False  # упал из-за отказа сервера 4xx (а не сбоя связи или 5xx)
+    rejected_status: int | None = None
 
 
 def _failed(rejected: bool = False) -> LLMReply:
@@ -128,12 +130,14 @@ class LLMClient:
             "CREATE TABLE IF NOT EXISTS replies (key TEXT PRIMARY KEY, text TEXT, p_yes REAL, "
             "tokens_in INTEGER, tokens_out INTEGER, seconds REAL)"
         )
+        self._db.execute("CREATE TABLE IF NOT EXISTS capabilities (key TEXT PRIMARY KEY, supported INTEGER, status INTEGER)")
+        self.logprobs_probe_status = None
         self._db.commit()
 
     def _key(self, messages: list[dict], temperature: float, run: int, logprobs: bool, max_tokens: int) -> str:
         # float(): 0 и 0.0 — один ключ; sort_keys: порядок ключей в сообщениях не влияет
         payload = json.dumps(
-            [self._host, self.model, messages, float(temperature), run, logprobs, max_tokens],
+            [PARSE_VERSION, self._host, self.model, messages, float(temperature), run, logprobs, max_tokens],
             ensure_ascii=False,
             sort_keys=True,
         )
@@ -187,8 +191,11 @@ class LLMClient:
         start = time.monotonic()
         try:
             response = self._request(kwargs)
-        except _Rejected:
-            return _failed(rejected=True)
+        except _Rejected as exc:
+            reply = _failed(rejected=True)
+            reply.rejected_status = int(exc.args[0])
+            reply.seconds = time.monotonic() - start
+            return reply
         seconds = time.monotonic() - start
         if response is None:
             return _failed()
@@ -217,12 +224,20 @@ class LLMClient:
         отвергается. Прочая упавшая проба — `LLMUnavailableError`, а не False: иначе временный сбой
         молча переключил бы оценку с logprobs на голоса.
         """
+        key = self._key(PROBE_MESSAGES, 0., 0, True, DEFAULT_MAX_TOKENS)
+        row = self._db.execute('SELECT supported, status FROM capabilities WHERE key = ?', (key,)).fetchone()
+        if row is not None:
+            self.logprobs_probe_status = row[1]
+            return bool(row[0])
         reply = self.complete(PROBE_MESSAGES, temperature=0.0)
-        if reply.rejected:
-            return False
-        if reply.failed:
+        if reply.failed and not reply.rejected:
             raise LLMUnavailableError("LLM не ответил на пробу logprobs: повторите прогон позже")
-        return reply.p_yes is not None
+        supported = not reply.rejected and reply.p_yes is not None
+        self.logprobs_probe_status = reply.rejected_status
+        self._db.execute('INSERT OR REPLACE INTO capabilities VALUES (?, ?, ?)',
+                         (key, int(supported), reply.rejected_status))
+        self._db.commit()
+        return supported
 
 
 def _is_network_error(exc: Exception) -> bool:
