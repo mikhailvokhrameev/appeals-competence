@@ -3,7 +3,7 @@
 # LLM — адрес и имя модели из .env; промпты по умолчанию — experiments/prompts/classify_v1.md (и verify_v1.md).
 name: exp1_llm
 data:
-  labeled: [banks.xlsx, other.xlsx]   # без dir: каталог — APPEALS_DATA_DIR
+  labeled: [labeled.xlsx]   # без dir: каталог — APPEALS_DATA_DIR
   rule: label_rule.yaml
 split:                                # docs/decisions/0002-split.md
   holdout_frac: 0.5

@@ -1,7 +1,7 @@
 # Полный эксп. 1. Синтетический smoke — только с --data synthetic --fake.
 name: exp1
 data:
-  labeled: [banks.xlsx, other.xlsx]
+  labeled: [labeled.xlsx]
   rule: label_rule.yaml
 split:
   holdout_frac: 0.5

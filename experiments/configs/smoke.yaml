@@ -2,7 +2,7 @@
 name: smoke
 data:
   dir: data/synthetic-sample   # от корня репозитория; без dir — APPEALS_DATA_DIR
-  labeled: [banks.jsonl, other.jsonl]
+  labeled: [labeled.jsonl]
   rule: label_rule.yaml
   unlabeled: unlabeled.jsonl
 split:

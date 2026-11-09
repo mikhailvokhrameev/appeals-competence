@@ -2,7 +2,7 @@
 # Дымовой прогон этого же конфига: --data synthetic --fake --out <каталог> (числа — не результаты).
 name: exp1_base
 data:
-  labeled: [banks.xlsx, other.xlsx]   # без dir: каталог — APPEALS_DATA_DIR
+  labeled: [labeled.xlsx]   # без dir: каталог — APPEALS_DATA_DIR
   rule: label_rule.yaml
 split:                                # docs/decisions/0002-split.md
   holdout_frac: 0.5

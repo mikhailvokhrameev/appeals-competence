@@ -71,7 +71,7 @@ from appeals.models.registry import UnknownMethodError, uses_llm
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESULTS_DIR = REPO_ROOT / "experiments" / "results"
 SMOKE_RESULTS_DIR = RESULTS_DIR / "smoke"  # в .gitignore: числа на синтетике — не результаты
-SYNTHETIC_DATA = {"dir": "data/synthetic-sample", "labeled": ["banks.jsonl", "other.jsonl"],
+SYNTHETIC_DATA = {"dir": "data/synthetic-sample", "labeled": ["labeled.jsonl"],
                   "rule": "label_rule.yaml"}
 SPLIT_KEYS = ("holdout_frac", "n_folds", "n_repeats", "near_dup_threshold")
 # Ошибки, о которых достаточно одной строки: сообщения не содержат ID и текстов.

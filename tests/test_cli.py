@@ -401,7 +401,7 @@ def test_check_data_synthetic_prints_aggregates(env, tmp_path, capsys, monkeypat
     monkeypatch.setattr(cli, "SMOKE_RESULTS_DIR", tmp_path / "smoke")
     code, out = _check(capsys, SMOKE, "--data", "synthetic")
     assert code == 0
-    for part in ("banks.jsonl: строк ", "other.jsonl: строк ", "«не ЦБ»", "разбиение"):
+    for part in ("labeled.jsonl: строк ", "«не ЦБ»", "разбиение"):
         assert part in out
     assert not any(str(i) in out for i in sample_df["id"])
     assert not (tmp_path / "smoke").exists()
@@ -584,3 +584,24 @@ def test_late_write_failure_does_not_lock_remaining_methods(env, tmp_path, monke
     assert not (data / 'locks/overrides.log').exists()
     assert _run('holdout', results, '--methods', 'keywords', '--force', config=cfg) == 0
     assert len((data / 'locks/overrides.log').read_text().splitlines()) == 1
+
+
+def test_standard_configs_use_one_labeled_file():
+    for name in ("smoke", "exp1", "exp1_base", "exp1_llm"):
+        path = SMOKE.parent / f"{name}.yaml"
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+        expected = "labeled.jsonl" if path == SMOKE else "labeled.xlsx"
+        assert cfg["data"]["labeled"] == [expected], path.name
+        assert cfg["data"]["rule"] == "label_rule.yaml"
+
+
+def test_synthetic_data_loads_single_fixed_file():
+    from appeals.data.labels import LabelRule
+    from appeals.data.load import load_labeled
+
+    assert cli.SYNTHETIC_DATA["labeled"] == ["labeled.jsonl"]
+    root = SMOKE.parents[2] / cli.SYNTHETIC_DATA["dir"]
+    df = load_labeled([root / name for name in cli.SYNTHETIC_DATA["labeled"]],
+                      LabelRule.from_yaml(root / cli.SYNTHETIC_DATA["rule"]))
+    assert len(df) == 120
+    assert set(zip(df.label, df.banks)) == {(0, False), (0, True), (1, False), (1, True)}

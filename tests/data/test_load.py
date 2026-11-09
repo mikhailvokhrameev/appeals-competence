@@ -22,15 +22,16 @@ def _write(path, rows):
     return path
 
 
-def test_load_merges_both_exports(sample_dir):
-    df = load_labeled([sample_dir / "banks.jsonl", sample_dir / "other.jsonl"],
-                      LabelRule.from_yaml(sample_dir / "label_rule.yaml"))
-    assert df["id"].is_unique and set(df["label"].unique()) == {0, 1}
-    assert df["banks"].any() and (~df["banks"]).any()
+def test_load_merges_multiple_files(tmp_path):
+    a = _write(tmp_path / "a.jsonl", [_row(1)])
+    b = _write(tmp_path / "b.jsonl", [_row(2, outcome_code="SYN-OTHER", banks_and_credit=False)])
+    df = load_labeled([a, b], RULE)
+    assert df.id.tolist() == ["Q1", "Q2"]
+    assert df.label.tolist() == [1, 0]
+    assert df.banks.tolist() == [True, False]
     assert list(df.columns) == COLUMNS
-    assert str(df["label"].dtype) == "Int8"
-    assert df["banks"].dtype == bool
-    assert len(df) == 72 + 48
+    assert str(df.label.dtype) == "Int8"
+    assert df.banks.dtype == bool
 
 
 def test_load_unlabeled(sample_dir):
@@ -178,3 +179,41 @@ def test_data_hash_ignores_other_columns(sample_df):
 def test_data_hash_is_sha256_hex(sample_df):
     h = data_hash(sample_df)
     assert len(h) == 64 and int(h, 16) >= 0
+
+
+@pytest.fixture
+def single_xlsx(tmp_path):
+    # Все заголовки и значения искусственные; четыре страты в одном файле.
+    rows = [_row(i, id=f"000{i}", outcome_code=code, banks_and_credit=banks)
+            for i, (code, banks) in enumerate([
+                ("SYN-CB", True), ("SYN-OTHER", True),
+                ("SYN-CB", False), ("SYN-OTHER", False)], 1)]
+    columns = {"syn_id": "id", "syn_text": "text", "syn_code": "outcome_code",
+               "syn_category": "category", "syn_banks": "banks"}
+    frame = pd.DataFrame(rows).rename(columns={
+        "id": "syn_id", "text": "syn_text", "outcome_code": "syn_code",
+        "category": "syn_category", "banks_and_credit": "syn_banks"})
+    path = tmp_path / "labeled.xlsx"
+    rule = LabelRule(other_body_codes={"SYN-OTHER"}, known_codes={"SYN-OTHER", "SYN-CB"},
+                     columns=columns)
+    return path, frame, rule
+
+
+def test_single_xlsx_preserves_all_strata_ids_and_texts(single_xlsx):
+    path, frame, rule = single_xlsx
+    frame.to_excel(path, index=False)
+    df = load_labeled([path], rule)
+    assert df.id.tolist() == frame.syn_id.tolist()
+    assert df.text.tolist() == frame.syn_text.tolist()
+    assert set(zip(df.label, df.banks)) == {(0, False), (0, True), (1, False), (1, True)}
+
+
+@pytest.mark.parametrize("field,value", [("syn_id", "0001"), ("syn_text", "  "),
+                                         ("syn_banks", "invalid")])
+def test_single_xlsx_rejects_invalid_records(single_xlsx, field, value):
+    path, frame, rule = single_xlsx
+    frame[field] = frame[field].astype(object)
+    frame.loc[1, field] = value
+    frame.to_excel(path, index=False)
+    with pytest.raises(DataValidationError):
+        load_labeled([path], rule)

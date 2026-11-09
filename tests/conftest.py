@@ -19,7 +19,7 @@ def sample_dir() -> Path:
 @pytest.fixture
 def sample_df(sample_dir):
     rule = LabelRule.from_yaml(sample_dir / "label_rule.yaml")
-    return load_labeled([sample_dir / "banks.jsonl", sample_dir / "other.jsonl"], rule)
+    return load_labeled([sample_dir / "labeled.jsonl"], rule)
 
 
 @pytest.fixture
