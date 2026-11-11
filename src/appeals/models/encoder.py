@@ -28,18 +28,20 @@ class EncoderLR:
         C: float = 1.0,
         class_weight: str | None = "balanced",
         seed: int = 20261022,
+        max_iter: int = 2000,
     ) -> None:
         self.embedder = embedder
         self.cost = CostLog()
         self.C = C
         self.class_weight = class_weight
         self.seed = seed
+        self.max_iter = max_iter
         self._clf: LogisticRegression | None = None
 
     def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame) -> EncoderLR:
         x = self.embedder.encode(list(texts))
         self._clf = LogisticRegression(
-            C=self.C, class_weight=self.class_weight, max_iter=2000, random_state=self.seed
+            C=self.C, class_weight=self.class_weight, max_iter=self.max_iter, random_state=self.seed
         ).fit(x, np.asarray(labels))
         return self
 
@@ -56,7 +58,11 @@ class EncoderLR:
 
     def frozen_state(self) -> dict:
         # только имя каталога модели: манифест попадает в git, путь на сервере там не нужен
-        state = {"embedder": Path(self.embedder.model_path).name}
+        from appeals.experiments.protocol import digest, artifact_identity
+        fingerprint = (self.embedder.artifact_fingerprint() if hasattr(self.embedder, 'artifact_fingerprint')
+                       else digest({'fake_embedder_dim': self.embedder.dim}) if hasattr(self.embedder, 'dim')
+                       else artifact_identity(Path(self.embedder.model_path))['fingerprint'])
+        state = {"embedder_fingerprint": fingerprint}
         max_length = getattr(self.embedder, "max_length", None)
         if max_length is not None:  # у подделки длины нет
             state["max_length"] = max_length

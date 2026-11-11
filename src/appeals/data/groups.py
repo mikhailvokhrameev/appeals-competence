@@ -67,3 +67,14 @@ def near_duplicate_groups(texts: list[str], threshold: float = DEFAULT_THRESHOLD
 
     labels: dict[int, int] = {}
     return np.array([labels.setdefault(uf.find(i), len(labels)) for i in range(n)], dtype=int)
+
+
+def group_report(groups, labels) -> dict[str, int]:
+    """Безопасные агрегаты; конфликтующие группы требуют проверки до разбиения."""
+    import pandas as pd
+
+    frame = pd.DataFrame({"group": groups, "label": labels})
+    sizes = frame.groupby("group").size()
+    return {"n_groups": len(sizes), "max_group_size": int(sizes.max()) if len(sizes) else 0,
+            "multi_groups": int((sizes > 1).sum()),
+            "conflicting_groups": int((frame.groupby("group").label.nunique() > 1).sum())}

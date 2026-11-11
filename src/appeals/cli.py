@@ -45,7 +45,7 @@ import pandas as pd
 import yaml
 
 from appeals.config import ConfigError, Settings, load_settings
-from appeals.data.groups import DEFAULT_THRESHOLD, near_duplicate_groups
+from appeals.data.groups import DEFAULT_THRESHOLD, group_report, near_duplicate_groups
 from appeals.data.labels import LabelRule
 from appeals.data.load import data_hash, load_labeled
 from appeals.data.schema import DataValidationError
@@ -73,10 +73,12 @@ RESULTS_DIR = REPO_ROOT / "experiments" / "results"
 SMOKE_RESULTS_DIR = RESULTS_DIR / "smoke"  # в .gitignore: числа на синтетике — не результаты
 SYNTHETIC_DATA = {"dir": "data/synthetic-sample", "labeled": ["labeled.jsonl"],
                   "rule": "label_rule.yaml"}
-SPLIT_KEYS = ("holdout_frac", "n_folds", "n_repeats", "near_dup_threshold")
+SPLIT_KEYS = ("holdout_frac", "holdout_n_splits", "n_folds", "n_repeats", "near_dup_threshold")
 # Ошибки, о которых достаточно одной строки: сообщения не содержат ID и текстов.
 # LLM-ошибки — только код статуса, без тела ответа провайдера (вывод прогона попадает в журнал в git).
-CLEAN_ERRORS = (ConfigError, DataValidationError, SplitError, HarnessError, RawLeakError, UnknownMethodError,
+from appeals.experiments.protocol import ProtocolError
+
+CLEAN_ERRORS = (ProtocolError, ConfigError, DataValidationError, SplitError, HarnessError, RawLeakError, UnknownMethodError,
                 LLMConfigError, LLMUnavailableError)
 
 
@@ -111,18 +113,30 @@ def _split(cfg: dict, df: pd.DataFrame, path: Path, df_hash: str) -> Split:
     if unknown:
         raise SplitError(f"неизвестные ключи split: {', '.join(map(str, unknown))}; "
                          f"допустимые: {', '.join((*SPLIT_KEYS, 'seed'))}")
-    params = {"holdout_frac": 0.5, "n_folds": 5, "n_repeats": 3, "near_dup_threshold": DEFAULT_THRESHOLD,
+    params = {"holdout_n_splits": 2, "n_folds": 5, "n_repeats": 3, "near_dup_threshold": DEFAULT_THRESHOLD,
               "seed": DEFAULT_SEED, **given}
+    if "holdout_frac" in given:
+        frac = given["holdout_frac"]
+        import math
+        if not isinstance(frac, (int, float)) or not 0 < frac <= .5 or not math.isclose(1 / frac, round(1 / frac), rel_tol=0, abs_tol=1e-12):
+            raise SplitError("holdout_frac допускается только как 1/k, k >= 2")
+        n = round(1 / frac)
+        if "holdout_n_splits" in given and given["holdout_n_splits"] != n:
+            raise SplitError("holdout_frac и holdout_n_splits противоречат друг другу")
+        params["holdout_n_splits"] = n
+        params.pop("holdout_frac")
     if path.exists():
         split = Split.load(path)
+        if split.params.get("label_rule_version") != df.attrs.get("label_rule_version", "provided-labels-v1"):
+            raise SplitError("правило метки изменилось: пересоздайте разбиение и выполните новый dev")
         if split.params.get("data_hash") != df_hash:
             raise SplitError(
                 f"данные изменились с момента построения разбиения {path.name} (data_hash не совпадает): "
                 "перестройте разбиение осознанно — удалите файл и запустите --stage dev; новая оценка "
                 "отложенной выборки попадёт в holdout_access.log с новым отпечатком разбиения"
             )
-        saved = {**{k: split.params.get(k) for k in SPLIT_KEYS}, "seed": split.seed}
-        if saved != {k: params[k] for k in (*SPLIT_KEYS, "seed")}:
+        saved = {**{k: split.params.get(k) for k in SPLIT_KEYS if k != "holdout_frac"}, "seed": split.seed}
+        if saved != {k: params[k] for k in (*SPLIT_KEYS, "seed") if k != "holdout_frac"}:
             raise SplitError(f"параметры split в конфиге не совпадают с сохранённым разбиением {path.name}")
         return split
     split = make_split(df, _groups(df, params), **params, data_hash=df_hash)
@@ -144,7 +158,8 @@ def _manifest(cfg: dict, spec: dict, digest: str, df_hash: str, split: Split, be
     return {"name": cfg["name"], "stage": stage, "method_spec": spec, "data_hash": df_hash,
             "split_fingerprint": split.fingerprint(), "config_hash": digest, "seed": split.seed, "beta": beta,
             "data_source": cfg["data_source"],
-            "cost_per_item": cost.per_item(n), "frozen": frozen}
+            "cost_per_item": cost.per_item(n), "frozen": frozen,
+            "score_kind": frozen.get("score_kind", "uncalibrated_score")}
 
 
 def _llm_identity(spec: dict, settings: Settings) -> dict | None:
@@ -153,29 +168,102 @@ def _llm_identity(spec: dict, settings: Settings) -> dict | None:
         return None
     if settings.fake_backends:
         return {"fake": True}
-    return {"model": settings.llm_model, "host": urlsplit(settings.llm_base_url or "").netloc}
+    return {"model": settings.llm_model, "endpoint": settings.llm_base_url,
+            "deployment_version": settings.llm_deployment_version,
+            "deployment_version_source": "operator_declared_unverified",
+            "tokenizer_identity": "unavailable_from_server",
+            "reproducibility_limitation":
+            "No verified immutable server identity; model/version names do not prove weights or tokenizer."}
+
+
+def _apply_declared_statistics(cfg):
+    """Use one declared resampling budget; reject conflicting executable overrides."""
+    if not cfg.get('protocol'):
+        return
+    protocol = yaml.safe_load(Path(cfg['protocol']).read_text(encoding='utf-8'))
+    stats = protocol.get('statistics', {})
+    n_boot = stats.get('bootstrap', {}).get('n_resamples')
+    n_permutations = stats.get('test', {}).get('n_resamples')
+    for key, declared in [('n_boot', n_boot), ('n_permutations', n_permutations)]:
+        if not isinstance(declared, int) or isinstance(declared, bool) or declared < 1:
+            raise ConfigError('declared resampling budget must be a positive integer')
+        explicit = cfg.get('bootstrap', {}).get(key)
+        if explicit is not None and explicit != declared:
+            raise ConfigError('resampling budget conflicts with declared protocol')
+    cfg['bootstrap'] = {**cfg.get('bootstrap', {}), 'n_boot': n_boot,
+                        'n_permutations': n_permutations}
+
+
+def _protocol_context(cfg):
+    context = cfg.get('_frozen_context', {k: v for k, v in cfg.items() if k not in {'name', 'data_source', 'methods'}})
+    if cfg.get('protocol'):
+        context = {**context, 'declared_protocol': yaml.safe_load(Path(cfg['protocol']).read_text(encoding='utf-8'))}
+    return context
+
+
+def _synthetic_artifacts(value):
+    """Copy declared candidates with an explicit fake embedder identity for smoke only."""
+    if isinstance(value, dict):
+        return {k: ('fake' if k == 'embedder_artifact' else _synthetic_artifacts(v))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_synthetic_artifacts(v) for v in value]
+    return value
 
 
 def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash) -> None:
-    dev = run_dev(spec, df, split, settings, beta)
+    from appeals.eval.selection import select_method
+    selection = None
+    if cfg.get("selection_space"):
+        from appeals.eval.selection import declared_candidates
+        protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
+        if cfg.get("protocol_version") != protocol.get("protocol_version"):
+            raise ConfigError("research protocol version mismatch")
+        candidates = declared_candidates(spec["method"], protocol)
+        if settings.fake_backends and cfg.get("data_source") == "synthetic":
+            candidates = _synthetic_artifacts(candidates)
+        selection = select_method(candidates, df, split, settings, beta)
+        dev = selection.dev
+    elif "candidates" in spec:
+        base = {k: v for k, v in spec.items() if k != "candidates"}
+        selection = select_method([{**base, **candidate} for candidate in spec["candidates"]],
+                                  df, split, settings, beta)
+        dev = selection.dev
+    else:
+        dev = run_dev(spec, df, split, settings, beta)
+    from appeals.eval.harness import bind_dev_protocol
+    from appeals.experiments.protocol import public_protocol, atomic_json
+    seal = bind_dev_protocol(dev, _protocol_context(cfg),
+                            ([{'spec': r.selected_spec, 'criterion': r.dev_metrics['fbeta'],
+                               'cost': vars(r.cost)} for r in selection.candidate_results] if selection else []))
     digest = config_hash(spec, dev.frozen, split.fingerprint(), df_hash)
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     dev.oof.to_csv(run_dir / "dev_oof.csv", index=False)
+    if selection:
+        for index, result in enumerate(selection.candidate_results):
+            result.oof.to_csv(run_dir / f"candidate_{index}_oof.csv", index=False)
     state = {"method_spec": spec, "split_fingerprint": split.fingerprint(), "data_hash": df_hash, "beta": beta,
              "threshold": dev.threshold, "thresholds_by_repeat": dev.thresholds_by_repeat,
              "dev_metrics": dev.dev_metrics, "frozen": dev.frozen, "cost": vars(dev.cost),
+             "selected_spec": dev.selected_spec, "score_kind": dev.score_kind, "final_state": dev.final_state,
+             "selection_candidates": ([{"spec": r.selected_spec, "criterion": r.dev_metrics["fbeta"],
+                                        "cost": vars(r.cost)} for r in selection.candidate_results]
+                                      if selection else []),
              "git_commit": git_commit(), "llm": _llm_identity(spec, settings)}
-    (run_dir / "dev.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_json(run_dir / "dev.json", state)
     payload = {"stage": "dev", "method": spec["method"], "hypotheses": cfg.get("hypotheses", []),
                "threshold": dev.threshold, "thresholds_by_repeat": dev.thresholds_by_repeat,
                "metrics": dev.dev_metrics, "n_dev": len(split.dev_ids), "n_repeats": len(split.folds),
                "manifest": _manifest(cfg, spec, digest, df_hash, split, beta, dev.cost, len(dev.oof), "dev",
                                      dev.frozen)}
+    payload["manifest"].update(public_protocol(seal))
+    payload["manifest"]["selected_spec"] = dev.selected_spec
+    payload["manifest"]["selection_cost"] = vars(selection.cost) if selection else vars(dev.cost)
     path = write_results(out_dir, payload, df)
     # вложенные ключи (stages, band_candidates) печатаются отдельно
     shown = ", ".join(f"{k}={v:.3f}" for k, v in dev.dev_metrics.items() if isinstance(v, (int, float)))
     band = f"; полоса {dev.frozen['band']}" if "band_candidates" in dev.dev_metrics else ""
-    print(f"dev {spec['method']}: порог {dev.threshold:.3f}; {shown}{_stages_text(dev.dev_metrics)}{band} -> {path}")
+    print(f"dev {spec['method']}: порог {dev.threshold}; {shown}{_stages_text(dev.dev_metrics)}{band} -> {path}")
 
 
 def _stages_text(metrics: dict) -> str:
@@ -201,7 +289,11 @@ def _load_dev(run_dir: Path, spec: dict, split: Split, df_hash: str, beta: float
               "верните прежние или перезапустите --stage dev")
     oof = pd.read_csv(run_dir / "dev_oof.csv", dtype={"id": str})
     dev = DevResult(oof, state["threshold"], state["thresholds_by_repeat"], state["dev_metrics"],
-                    CostLog(**state["cost"]), state["frozen"])
+                    CostLog(**state["cost"]), state["frozen"],
+                    state.get("selected_spec", {}), state.get("score_kind", "uncalibrated_score"),
+                    state.get("final_state", {}))
+    if not dev.final_state:
+        raise HarnessError('legacy dev has no frozen final artifacts; repeat --stage dev (no migration)')
     return dev, state
 
 
@@ -220,16 +312,23 @@ def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir
     res.scores.to_csv(run_dir / "holdout_scores.csv", index=False)
     manifest = _manifest(cfg, spec, res.config_hash, df_hash, split, beta, res.cost, len(res.scores), "holdout",
                          dev.frozen)
-    manifest.update(holdout_frozen=res.frozen, holdout_evaluations=res.evaluations,
+    from appeals.experiments.protocol import public_protocol
+    seal = json.loads((Path(dev.final_state['directory']) / 'protocol.json').read_text())
+    manifest.update(public_protocol(seal))
+    manifest.update(selected_spec=dev.selected_spec, score_kind=dev.score_kind,
+                    holdout_frozen=res.frozen, holdout_evaluations=res.evaluations,
                     dev_git_commit=state.get("git_commit", "unknown"),
                     scores_sha256=hashlib.sha256((run_dir / 'holdout_scores.csv').read_bytes()).hexdigest())
     payload = {"stage": "holdout", "method": spec["method"], "hypotheses": cfg.get("hypotheses", []),
                "threshold": dev.threshold, "n_boot": n_boot, "metrics": res.metrics, "subgroups": res.subgroups,
                "manifest": manifest}
-    path = write_results(_holdout_dir(out_dir, force), payload, df)
-    set_lock_status(lock_dir, res.config_hash, STATUS_WRITTEN)
+    path = write_results(_holdout_dir(out_dir, force or getattr(res, "forced", False)), payload, df)
+    from appeals.eval.harness import complete_holdout
+    complete_holdout(res, lock_dir, published=True)
+    if "average_precision" not in res.metrics and "pr_auc" in res.metrics:
+        res.metrics["average_precision"] = res.metrics["pr_auc"]
     shown = ", ".join(f"{k}={res.metrics[k][0]:.3f} [{res.metrics[k][1]:.3f}; {res.metrics[k][2]:.3f}]"
-                      for k in ("precision", "recall", "fbeta", "pr_auc"))
+                      for k in ("precision", "recall", "fbeta", "average_precision"))
     print(f"holdout {spec['method']}: {shown}{_stages_text(res.metrics)} -> {path}")
 
 
@@ -253,18 +352,30 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
                 raise ConfigError(f"нужен ровно один источник dev для {spec['method']}")
             source = candidates[0]
         dev, state = _load_dev(source, spec, split, df_hash, beta, settings)
+        if dev.final_state.get('context') != _protocol_context(cfg):
+            raise HarnessError('experiment/search protocol changed after dev; repeat --stage dev')
         items.append((spec, dev, state, run_dir, out_dir))
     if not force:
         msgs = [m for spec, dev, *_ in items if (m := check_holdout_lock(spec, dev, df, split, lock_dir))]
         if msgs:
             raise HoldoutLockedError("; ".join(msgs))
-    pending = [prepare_holdout(spec, dev, df, split, settings, lock_dir, force) for spec, dev, *_ in items]
-    for (spec, dev, state, run_dir, out_dir), p in zip(items, pending):
-        n_eval = lock_holdout(p, lock_dir, force)
-        run_dir.mkdir(parents=True, exist_ok=True)
-        res = score_holdout(p, dev, df, split, beta, n_boot, n_eval)
-        _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir, df_hash, force, n_boot,
-                       lock_dir)
+    # Validate every final snapshot before opening any method's holdout.
+    from appeals.eval.harness import _restore_final
+    for spec, dev, *_ in items:
+        _restore_final(spec, dev, df, split, settings)
+    pending = []
+    try:
+        for spec, dev, *_ in items:
+            pending.append(prepare_holdout(spec, dev, df, split, settings, lock_dir, force, beta=beta, n_boot=n_boot))
+        for (spec, dev, state, run_dir, out_dir), p in zip(items, pending):
+            n_eval = lock_holdout(p, lock_dir, force)
+            run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            res = score_holdout(p, dev, df, split, beta, n_boot, n_eval)
+            _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir, df_hash, force, n_boot,
+                           lock_dir)
+    finally:
+        for p in pending:
+            p.reservation.finish('failed')
 
 
 def run(args: argparse.Namespace) -> int:
@@ -286,7 +397,15 @@ def _run(args: argparse.Namespace) -> None:
         _fail("подделки (--fake, APPEALS_FAKE_BACKENDS) допустимы только с --data synthetic: на настоящих данных "
               "они израсходовали бы отложенную выборку")
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    if cfg.get("execution_admitted") is False and not synthetic:
+        raise ConfigError("research protocol requires author confirmation before real execution")
+    if cfg.get("protocol") and not synthetic:
+        protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
+        if protocol.get("execution_admitted") is not True:
+            raise ConfigError("research protocol requires author confirmation before real execution")
+    _apply_declared_statistics(cfg)
     cfg["data_source"] = "synthetic" if synthetic else "real"
+    cfg['_frozen_context'] = {k: v for k, v in cfg.items() if k not in {'name', 'data_source', 'methods'}}
     names = [str(spec.get("method")) for spec in cfg["methods"]]
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup:
@@ -346,6 +465,7 @@ def _check_data(args: argparse.Namespace) -> None:
     given = cfg.get("split") or {}
     threshold = given.get("near_dup_threshold", DEFAULT_THRESHOLD)
     groups = _groups(df, {"near_dup_threshold": threshold})
+    print(f"отчёт о группах: {group_report(groups, df.label.to_numpy())}")
     counts = pd.Series(list(groups)).value_counts()
     multi = counts[counts >= 2]
     print(f"почти-дубли (порог {threshold}): групп из 2+ текстов {len(multi)}, текстов в них {int(multi.sum())}")
@@ -361,12 +481,14 @@ def _check_data(args: argparse.Namespace) -> None:
 
 def compare_results(args: argparse.Namespace) -> int:
     from appeals.experiments.exp1 import compare
+    from appeals.experiments.protocol import comparison_protocol
 
     try:
         path = Path(args.experiment)
         if path.suffix != '.yaml':
             path = REPO_ROOT / 'experiments/configs' / f'{args.experiment}.yaml'
         cfg = yaml.safe_load(path.read_text(encoding='utf-8'))
+        _apply_declared_statistics(cfg)
         synthetic = args.data == 'synthetic'
         root = Path(args.results_dir or (SMOKE_RESULTS_DIR if synthetic else RESULTS_DIR))
         settings = load_settings(Path('.env'), state_dir=root / '_state' if synthetic else None)
@@ -395,11 +517,16 @@ def compare_results(args: argparse.Namespace) -> int:
             if manifest.get('scores_sha256') != digest:
                 raise HarnessError('оценки не соответствуют агрегатам holdout (возможно, выполнен --force)')
             frame = pd.read_csv(scores_path, dtype={'id': str})
-            frame.attrs.update(result_dir=directory, scores_sha256=digest)
+            dev_state = json.loads((settings.data_dir / 'runs' / source / name / 'dev.json').read_text(encoding='utf-8'))
+            final = dev_state.get('final_state', {})
+            seal = json.loads((Path(final['directory']) / 'protocol.json').read_text(encoding='utf-8'))
+            frame.attrs.update(result_dir=directory, scores_sha256=digest, frozen_protocol=seal)
             frames[name] = frame
         compare(root / cfg['name'], frames, df, split, beta=float(cfg.get('beta', .5)),
                 beta_robustness=cfg.get('beta_robustness', [.25, 1.]),
-                n_boot=int(cfg.get('bootstrap', {}).get('n_boot', 2000)))
+                n_boot=int(cfg.get('bootstrap', {}).get('n_boot', 2000)),
+                n_permutations=int(cfg.get('bootstrap', {}).get('n_permutations', 99999)),
+                comparison_protocol=comparison_protocol(_protocol_context(cfg)))
         print(f"сравнение {cfg['name']}: агрегаты записаны")
     except (*CLEAN_ERRORS, OSError, ValueError, KeyError) as err:
         # Путь, содержимое повреждённого CSV/JSON и значения полей могут быть закрытыми.
@@ -423,6 +550,8 @@ def figures(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="appeals.cli", description="Прогон эксперимента")
     sub = parser.add_subparsers(dest="command", required=True)
+    p_llm = sub.add_parser("check-llm", help="synthetic-only label scoring contract preflight")
+    p_llm.add_argument("config")
     p_run = sub.add_parser("run", help="прогнать методы из конфига")
     p_run.add_argument("config", help="YAML-конфиг эксперимента")
     p_run.add_argument("--stage", choices=["dev", "holdout"], required=True)
@@ -450,6 +579,11 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("config", help="YAML-конфиг эксперимента")
     p_check.add_argument("--data", choices=["synthetic"], help="synthetic: данные из data/synthetic-sample")
     args = parser.parse_args(argv)
+    if args.command == "check-llm":
+        from appeals.models.llm.preflight import check_label_scoring
+        cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+        print(json.dumps(check_label_scoring(None, cfg.get("label_spec", {})), ensure_ascii=False))
+        return 0
     if args.command == 'compare':
         return compare_results(args)
     if args.command == 'figures':

@@ -6,7 +6,7 @@ data:
   rule: label_rule.yaml
   unlabeled: unlabeled.jsonl
 split:
-  holdout_frac: 0.5
+  holdout_n_splits: 2
   n_folds: 3
   n_repeats: 2
   seed: 20261022

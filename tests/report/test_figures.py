@@ -48,3 +48,33 @@ def test_percentile_interval_need_not_include_point_estimate(exp1_synthetic_run,
     payload['methods']['accurate']['metrics']['fbeta'] = [.5, .6, .8]
     path.write_text(json.dumps(payload))
     assert len(build_figures('exp1', results_root=exp1_synthetic_run.parent, out=tmp_path / 'figures')) == 2
+
+
+def test_tables_explain_ap_and_degenerate_intervals(exp1_synthetic_run, tmp_path):
+    from appeals.report.tables import build_tables
+    text = build_tables('exp1', results_root=exp1_synthetic_run.parent, out=tmp_path)[0].read_text()
+    assert 'Average precision' in text
+    assert 'гаранти' in text
+    assert 'Holm' in text
+    assert 'macro-F1' in text
+
+
+def test_diagnostics_include_empty_and_degenerate_subgroups(exp1_synthetic_run, tmp_path):
+    from appeals.eval.harness import _metrics_with_ci
+    from appeals.eval.results import _dumps
+    from appeals.report.tables import build_tables
+    import numpy as np
+    path = exp1_synthetic_run / 'comparison.json'
+    data = json.loads(path.read_text())
+    data['methods']['accurate']['subgroups']['banks'] = _metrics_with_ci(
+        np.array([0, 0]), np.array([1, 0]), None, np.array(['g', 'g']), .5, 7, 1)
+    empty = np.array([])
+    data['methods']['accurate']['subgroups']['other'] = _metrics_with_ci(
+        empty, empty, None, empty, .5, 7, 1)
+    path.write_text(_dumps(data))
+    text = build_tables('exp1', results_root=exp1_synthetic_run.parent, out=tmp_path)[0].read_text()
+    assert '| accurate | Все | precision |' in text
+    assert '| accurate | Банки | precision | 1 |' in text
+    assert '| accurate | Прочие | precision | 0 |' in text
+    assert '| 1 | 7 | True |' in text
+    assert '| 0 | 0 | False |' in text

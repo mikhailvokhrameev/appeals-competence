@@ -104,7 +104,7 @@ def test_votes_when_no_logprobs():
 def test_votes_ignore_unparsed_runs():
     fake = FakeLLM(logprobs=False, script=[["да", "не знаю", "нет"], ["?", "", "абв"]])
     p = LLMPrompt(fake, PROMPT, n_runs=3).fit([], np.array([]), None).predict_proba(["a", "b"], None)
-    assert p[0] == pytest.approx(0.5) and math.isnan(p[1])
+    assert math.isnan(p[0]) and math.isnan(p[1])
 
 
 def test_single_run_without_logprobs_votes_at_zero_temperature():
@@ -139,7 +139,7 @@ def test_logprobs_reply_without_p_yes_falls_back_to_answer():
             return dataclasses.replace(reply, p_yes=None)
 
     p = LLMPrompt(NoTop(not_cb_words=["x"]), PROMPT).fit([], np.array([]), None).predict_proba(["x", "y"], None)
-    assert p.tolist() == [0.0, 1.0]
+    assert all(math.isnan(x) for x in p)
 
 
 def test_all_runs_failed_gives_nan():
@@ -165,7 +165,9 @@ def test_cost_charged_for_every_reply_including_cache_hits():
     m = LLMPrompt(Cached(), PROMPT).fit([], np.array([]), None)
     m.predict_proba(["a", "b"], None)
     assert (m.cost.llm_calls, m.cost.tokens_in, m.cost.tokens_out) == (2, 20, 4)
-    assert m.cost.seconds == pytest.approx(3.0)
+    assert m.cost.seconds == 0
+    assert m.cost.historical_seconds == pytest.approx(3.0)
+    assert m.cost.cache_hits == 2
 
 
 def test_n_runs_capped():
@@ -295,3 +297,13 @@ def test_blank_lines_inside_examples_kept():
 def test_registry_passes_max_tokens(settings):
     fake = dataclasses.replace(settings, fake_backends=True)
     assert registry.build({"method": "llm_zero", "max_tokens": 8}, fake).frozen_state()["max_tokens"] == 8
+
+
+def test_votes_only_does_not_replace_explicit_real_mode():
+    with pytest.raises(ValueError, match="scoring_mode"):
+        LLMPrompt(object(), PROMPT, votes_only=True)
+
+
+def test_votes_only_conflicting_mode_rejected():
+    with pytest.raises(ValueError, match="votes_only"):
+        LLMPrompt(FakeLLM(), PROMPT, votes_only=True, scoring_mode="label_logprobs")

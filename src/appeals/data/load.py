@@ -113,7 +113,13 @@ def _finalize(df: pd.DataFrame, rule: LabelRule | None, require_code: bool) -> p
         df["label"] = pd.Series([pd.NA] * len(df), dtype="Int8")
     df["category"] = df["category"].astype(object)
     df["banks"] = _validate_banks(df)
-    return df[COLUMNS]
+    result = df[COLUMNS]
+    if rule is not None:
+        payload = {"other_body_codes": sorted(rule.other_body_codes), "known_codes": sorted(rule.known_codes),
+                   "columns": rule.columns}
+        result.attrs["label_rule_version"] = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return result
 
 
 def load_labeled(paths: list[Path], rule: LabelRule) -> pd.DataFrame:
@@ -128,11 +134,11 @@ def load_unlabeled(path: Path) -> pd.DataFrame:
 
 
 def data_hash(df: pd.DataFrame) -> str:
-    """sha256 по строкам, отсортированным по id: id, text, label (<NA> -> null)."""
+    """sha256 по строкам, отсортированным по id: id, text, label, banks, category, outcome_code (<NA> -> null)."""
     ordered = df.sort_values("id", kind="stable")
     h = hashlib.sha256()
-    for record_id, text, label in zip(ordered["id"], ordered["text"], ordered["label"]):
-        item = [str(record_id), str(text), None if pd.isna(label) else int(label)]
+    for row in ordered.reindex(columns=["id", "text", "label", "banks", "category", "outcome_code"]).itertuples(index=False, name=None):
+        item = [None if pd.isna(v) else (v.item() if hasattr(v, "item") else v) for v in row]
         h.update(json.dumps(item, ensure_ascii=False).encode("utf-8"))
         h.update(b"\n")
     return h.hexdigest()

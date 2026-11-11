@@ -22,7 +22,7 @@ DEFAULT_MAX_TOKENS = 16  # ответ — одно слово; рассужда�
 MAX_RETRY_AFTER = 120.0  # дольше Retry-After не ждём
 CACHE_LOCK_TIMEOUT = 60  # секунд: кэш может открыть второй процесс
 PROBE_MESSAGES = [{"role": "user", "content": "Ответь одним словом: да или нет. Это проверка связи."}]
-PARSE_VERSION = 1  # увеличить при изменении parse_yes_no / _p_yes; влияет на кэш и frozen
+PARSE_VERSION = 3  # увеличить при изменении parse_yes_no / _p_yes; влияет на кэш и frozen
 _YES_TOKENS = {"да"}
 _NO_TOKENS = {"нет"}
 
@@ -51,6 +51,8 @@ class LLMReply:
     cached: bool = False
     seconds: float = 0.0
     rejected: bool = False  # упал из-за отказа сервера 4xx (а не сбоя связи или 5xx)
+    network_attempts: int = 0
+    retry_wait_seconds: float = 0.0
     rejected_status: int | None = None
 
 
@@ -82,19 +84,21 @@ def parse_yes_no(text: str | None) -> int | None:
 
 
 def _p_yes(choice: Any) -> float | None:
-    """P(да)/(P(да)+P(нет)) по top_logprobs первого токена; None, если нет ни того, ни другого."""
+    """Диагностическая нормировка двух точных меток; отсутствие любой — неизвестно.
+
+    Не является контрактом API и не используется для исследовательского скоринга."""
     try:
         top = choice.logprobs.content[0].top_logprobs
     except (AttributeError, IndexError, TypeError):
         return None
-    yes = no = 0.0
+    yes = no = None
     for item in top or []:
-        token = item.token.strip().lower()
+        token = item.token
         if token in _YES_TOKENS:
-            yes += math.exp(item.logprob)
+            yes = math.exp(item.logprob)
         elif token in _NO_TOKENS:
-            no += math.exp(item.logprob)
-    if yes + no == 0:
+            no = math.exp(item.logprob)
+    if yes is None or no is None or not math.isfinite(yes + no) or yes + no == 0:
         return None
     return yes / (yes + no)
 
@@ -113,6 +117,9 @@ class LLMClient:
         sleep: Any = time.sleep,
     ) -> None:
         base_url, api_key, self.model = settings.require_llm()
+        self._cache_contract = self._implementation_identity()
+        self._endpoint = base_url
+        self._deployment_version = settings.llm_deployment_version
         self._host = urlsplit(base_url).netloc  # в ключе кэша: та же модель у другого провайдера — другие ответы
         if transport is None:
             import openai
@@ -134,10 +141,15 @@ class LLMClient:
         self.logprobs_probe_status = None
         self._db.commit()
 
+    @staticmethod
+    def _implementation_identity():
+        from appeals.experiments.protocol import runtime_identity
+        return runtime_identity()
+
     def _key(self, messages: list[dict], temperature: float, run: int, logprobs: bool, max_tokens: int) -> str:
         # float(): 0 и 0.0 — один ключ; sort_keys: порядок ключей в сообщениях не влияет
         payload = json.dumps(
-            [PARSE_VERSION, self._host, self.model, messages, float(temperature), run, logprobs, max_tokens],
+            [PARSE_VERSION, self._endpoint, self._deployment_version, self.model, self._cache_contract, messages, float(temperature), run, logprobs, max_tokens],
             ensure_ascii=False,
             sort_keys=True,
         )
@@ -154,7 +166,10 @@ class LLMClient:
 
     def _request(self, kwargs: dict) -> Any | None:
         """Ответ транспорта; None после исчерпания повторов; `_Rejected` — отказ 4xx без повторов."""
+        self._attempts = 0
+        self._retry_wait = 0.0
         for attempt in range(self.max_retries + 1):
+            self._attempts += 1
             try:
                 return self.transport.create(**kwargs)
             except Exception as exc:  # noqa: BLE001 — классифицируем ниже
@@ -166,6 +181,7 @@ class LLMClient:
                 if status is None and not _is_network_error(exc):
                     raise
                 if attempt < self.max_retries and (delay := self._delay(exc, attempt)) > 0:
+                    self._retry_wait += delay
                     self._sleep(delay)
         return None
 
@@ -194,26 +210,54 @@ class LLMClient:
         except _Rejected as exc:
             reply = _failed(rejected=True)
             reply.rejected_status = int(exc.args[0])
+            reply.network_attempts = self._attempts
+            reply.retry_wait_seconds = self._retry_wait
             reply.seconds = time.monotonic() - start
             return reply
+        except Exception as exc:
+            # Preserve configuration/programming errors while exposing incurred costs.
+            reply = _failed()
+            reply.seconds = time.monotonic() - start
+            reply.network_attempts = self._attempts
+            reply.retry_wait_seconds = self._retry_wait
+            exc.llm_reply = reply
+            raise
         seconds = time.monotonic() - start
         if response is None:
-            return _failed()
-        choice = response.choices[0]
-        usage = response.usage
-        reply = LLMReply(
-            text=choice.message.content,
-            p_yes=_p_yes(choice) if logprobs else None,
-            tokens_in=getattr(usage, "prompt_tokens", 0) or 0,
-            tokens_out=getattr(usage, "completion_tokens", 0) or 0,
-            failed=False,
-            seconds=seconds,
-        )
-        self._db.execute(
-            "INSERT OR REPLACE INTO replies VALUES (?, ?, ?, ?, ?, ?)",
-            (key, reply.text, reply.p_yes, reply.tokens_in, reply.tokens_out, seconds),
-        )
-        self._db.commit()
+            reply = _failed()
+            reply.seconds = seconds
+            reply.network_attempts = self._attempts
+            reply.retry_wait_seconds = self._retry_wait
+            return reply
+        reply = _failed()
+        reply.seconds = seconds
+        reply.network_attempts = self._attempts
+        reply.retry_wait_seconds = self._retry_wait
+        try:
+            usage = getattr(response, "usage", None)
+            reply.tokens_in = getattr(usage, "prompt_tokens", 0) or 0
+            reply.tokens_out = getattr(usage, "completion_tokens", 0) or 0
+            choice = response.choices[0]
+            text = choice.message.content
+            if choice.finish_reason != "stop" or not isinstance(text, str):
+                return reply
+        except (AttributeError, IndexError, TypeError):
+            return reply
+        except Exception as exc:
+            exc.llm_reply = reply
+            raise
+        reply.text = text
+        reply.failed = False
+        # top-k does not guarantee full label scoring; p_yes stays unknown.
+        try:
+            self._db.execute(
+                "INSERT OR REPLACE INTO replies VALUES (?, ?, ?, ?, ?, ?)",
+                (key, reply.text, reply.p_yes, reply.tokens_in, reply.tokens_out, seconds),
+            )
+            self._db.commit()
+        except Exception as exc:
+            exc.llm_reply = reply
+            raise
         return reply
 
     def supports_logprobs(self) -> bool:

@@ -26,6 +26,8 @@ class TfidfLR:
         char_ngrams: tuple[int, int] = (3, 5),
         class_weight: str | None = "balanced",
         seed: int = 20261022,
+        sublinear_tf: bool = True,
+        max_iter: int = 2000,
         settings: Settings | None = None,
     ) -> None:
         self.settings = settings
@@ -35,15 +37,17 @@ class TfidfLR:
         self.char_ngrams = tuple(char_ngrams)
         self.class_weight = class_weight
         self.seed = seed
+        self.sublinear_tf = sublinear_tf
+        self.max_iter = max_iter
         self._pipe: Pipeline | None = None
 
     def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame) -> TfidfLR:
         features = FeatureUnion([
-            ("word", TfidfVectorizer(analyzer="word", ngram_range=self.word_ngrams, sublinear_tf=True)),
-            ("char", TfidfVectorizer(analyzer="char_wb", ngram_range=self.char_ngrams, sublinear_tf=True)),
+            ("word", TfidfVectorizer(analyzer="word", ngram_range=self.word_ngrams, sublinear_tf=self.sublinear_tf)),
+            ("char", TfidfVectorizer(analyzer="char_wb", ngram_range=self.char_ngrams, sublinear_tf=self.sublinear_tf)),
         ])
         clf = LogisticRegression(
-            C=self.C, class_weight=self.class_weight, max_iter=2000, random_state=self.seed
+            C=self.C, class_weight=self.class_weight, max_iter=self.max_iter, random_state=self.seed
         )
         self._pipe = Pipeline([("features", features), ("clf", clf)]).fit(texts, np.asarray(labels))
         return self

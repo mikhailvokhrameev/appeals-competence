@@ -2,10 +2,10 @@
 # Дымовой прогон этого же конфига: --data synthetic --fake --out <каталог> (числа — не результаты).
 name: exp1_base
 data:
-  labeled: [labeled.xlsx]   # без dir: каталог — APPEALS_DATA_DIR
+  labeled: [labeled-appeals.xlsx]   # без dir: каталог — APPEALS_DATA_DIR
   rule: label_rule.yaml
 split:                                # docs/decisions/0002-split.md
-  holdout_frac: 0.5
+  holdout_n_splits: 2
   n_folds: 5
   n_repeats: 3
   seed: 20261022
@@ -20,3 +20,8 @@ hypotheses:
   - "Обученные методы (tfidf_lr, encoder_lr) превосходят all_cb и keywords по F-бета (β = 0,5)."
   - "encoder_lr не хуже tfidf_lr по F-бета: эмбеддинги переносят смысл между формулировками, которых нет в обучающей части."
   - "keywords превосходит all_cb по точности: словарь отсекает часть обращений не в компетенции ЦБ."
+
+protocol: experiments/configs/protocol.yaml
+protocol_version: 2026-11-09.16D.proposal2
+execution_admitted: false
+selection_space: protocol.methods

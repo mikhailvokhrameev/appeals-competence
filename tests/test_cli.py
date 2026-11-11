@@ -115,7 +115,9 @@ def test_cli_manifests_record_frozen_state_and_git(env):
     base = results / "smoke" / "all_cb"
     dev = json.loads((base / "dev" / "manifest.json").read_text(encoding="utf-8"))
     hold = json.loads((base / "holdout" / "manifest.json").read_text(encoding="utf-8"))
-    assert dev["frozen"] == {} and hold["frozen"] == {} and hold["holdout_frozen"] == {}
+    assert dev["frozen"]["score_kind"] == "decision"
+    assert hold["frozen"]["score_kind"] == "decision"
+    assert hold["holdout_frozen"] == {"score_kind": "decision"}
     assert hold["holdout_evaluations"] == 1
     assert isinstance(dev["git_dirty"], bool) and isinstance(hold["git_dirty"], bool)
     state = json.loads((data / "runs" / "smoke" / "all_cb" / "dev.json").read_text(encoding="utf-8"))
@@ -126,15 +128,15 @@ def test_cli_manifests_record_frozen_state_and_git(env):
     assert [json.loads(p.read_text(encoding="utf-8"))["status"] for p in locks] == ["results_written"]
 
 
-def test_cli_leak_leaves_started_lock_and_clean_error(env, capsys, sample_df, tmp_path):
+def test_cli_changed_hypotheses_rejected_before_holdout(env, capsys, sample_df, tmp_path):
     data, results = env
     _run("dev", results)
     leaky = _config(tmp_path, hypotheses=[f"обращение {sample_df.id.iloc[0]}"])
     err = _refused(capsys, "holdout", results, config=leaky)
-    assert "сырые данные" in err and sample_df.id.iloc[0] not in err
+    assert "protocol changed" in err and sample_df.id.iloc[0] not in err
     assert not (results / "smoke" / "all_cb" / "holdout").exists()
-    err = _refused(capsys, "holdout", results)
-    assert "started" in err
+    assert not (data / "locks").exists()
+    assert _run("holdout", results) == 0
 
 
 def test_cli_unknown_method_clean_error(env, capsys, tmp_path):
@@ -188,9 +190,11 @@ def test_llm_errors_are_clean(env, capsys, tmp_path, error):
 def test_llm_identity(settings):
     llm = dataclasses.replace(settings, llm_base_url="https://host-a:8000/v1", llm_model="m1")
     assert cli._llm_identity({"method": "all_cb"}, llm) is None
-    assert cli._llm_identity({"method": "llm_zero"}, llm) == {"model": "m1", "host": "host-a:8000"}
+    identity = cli._llm_identity({"method": "llm_zero"}, llm)
+    assert identity['model'] == 'm1' and identity['endpoint'] == 'https://host-a:8000/v1'
+    assert identity['deployment_version'] is None and identity['reproducibility_limitation']
     hybrid = {"method": "hybrid", "cheap": {"method": "tfidf_lr"}, "llm": {"method": "llm_few", "k_shot": 2}}
-    assert cli._llm_identity(hybrid, llm) == {"model": "m1", "host": "host-a:8000"}
+    assert cli._llm_identity(hybrid, llm) == identity
     assert cli._llm_identity({"method": "cascade"}, dataclasses.replace(llm, fake_backends=True)) == {"fake": True}
 
 
@@ -285,7 +289,7 @@ def test_fake_flag_selects_fake_embedder(env, tmp_path):
     assert cli.main(["run", str(cfg), "--stage", "dev", "--data", "synthetic", "--fake", "--out", str(out)]) == 0
     assert (out / "smoke" / "encoder_lr" / "dev" / "metrics.json").exists()
     manifest = json.loads((out / "smoke" / "encoder_lr" / "dev" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["frozen"]["embedder"] == "fake"
+    assert len(manifest["frozen"]["embedder_fingerprint"]) == 64
 
 
 def test_fake_refused_on_real_data_flag(env, tmp_path, capsys):
@@ -342,7 +346,7 @@ class Flaky(AllCB):
         return super().predict_proba(texts, meta)
 
 
-def test_cli_failed_method_leaves_no_locks(env, tmp_path):
+def test_cli_failed_method_retains_audit_and_resumes(env, tmp_path):
     data, results = env
     cfg = _config(tmp_path, methods=[{"method": "all_cb"}, {"method": "flaky"}])
     with registry.override("flaky", Flaky):
@@ -352,7 +356,8 @@ def test_cli_failed_method_leaves_no_locks(env, tmp_path):
         try:
             with pytest.raises(RuntimeError):
                 _run("holdout", results, config=cfg)
-            assert not (data / "locks").exists()
+            assert (data / "locks" / "holdout_access.log").is_file()
+            assert list((data / "locks").rglob("reservation.json"))
         finally:
             Flaky.fail = False
         assert _run("holdout", results, config=cfg) == 0
@@ -489,22 +494,20 @@ def test_fake_cascade_writes_stage_shares(env, tmp_path, capsys):
     for stage in ("dev", "holdout"):
         assert cli.main(["run", str(cfg), "--stage", stage, "--data", "synthetic", "--fake", "--out", str(out)]) == 0
         metrics = json.loads((out / "smoke" / "cascade" / stage / "metrics.json").read_text(encoding="utf-8"))
-        assert metrics["metrics"]["stages"]["unanimous_share"] == 1.0
-    assert "unanimous_share=1.000" in capsys.readouterr().out
+        assert "llm_share" in metrics["metrics"]["stages"]
+    assert "llm_share=" in capsys.readouterr().out
 
 
-def test_fake_hybrid_bands_dev_then_holdout(env, tmp_path, capsys):
+def test_fake_hybrid_learned_policy_dev_then_holdout(env, tmp_path, capsys):
     out = tmp_path / "out"
-    spec = {"method": "hybrid", "cheap": {"method": "tfidf_lr"}, "llm": {"method": "llm_few", "k_shot": 2},
-            "bands": [[0.3, 0.7], [0.4, 0.6]]}
+    spec = {"method": "hybrid", "cheap": {"method": "encoder_lr"}, "llm": {"method": "llm_few", "k_shot": 2}}
     cfg = _config(tmp_path, methods=[spec])
     for stage in ("dev", "holdout"):
         assert cli.main(["run", str(cfg), "--stage", stage, "--data", "synthetic", "--fake", "--out", str(out)]) == 0
     base = out / "smoke" / "hybrid"
     read = lambda stage, name: json.loads((base / stage / name).read_text(encoding="utf-8"))  # noqa: E731
-    band = read("dev", "manifest.json")["frozen"]["band"]
-    assert band in spec["bands"] and len(read("dev", "metrics.json")["metrics"]["band_candidates"]) == 2
-    assert read("holdout", "manifest.json")["holdout_frozen"]["band"] == band
+    assert read("dev", "manifest.json")["frozen"]["score_kind"] == "decision"
+    assert read("holdout", "manifest.json")["holdout_frozen"]["routing_optimizer"] == "exact_group_oof"
     assert "llm_share" in read("holdout", "metrics.json")["metrics"]["stages"]
     assert "llm_share=" in capsys.readouterr().out
 
@@ -564,7 +567,7 @@ def test_compare_separate_runs_checks_shared_split(env, tmp_path):
                      '--sources', 'base', 'llm']) == 0
 
 
-def test_late_write_failure_does_not_lock_remaining_methods(env, tmp_path, monkeypatch):
+def test_late_write_failure_keeps_all_reservations_resumable(env, tmp_path, monkeypatch):
     data, results = env
     cfg = _config(tmp_path, methods=[{'method': 'all_cb'}, {'method': 'keywords'}, {'method': 'tfidf_lr'}])
     _run('dev', results, config=cfg)
@@ -579,18 +582,18 @@ def test_late_write_failure_does_not_lock_remaining_methods(env, tmp_path, monke
         patch.setattr(cli, '_write_holdout', broken)
         with pytest.raises(SystemExit):
             _run('holdout', results, config=cfg)
-    assert len(list((data / 'locks').glob('*.lock'))) == 2
+    assert len(list((data / 'locks').glob('*.lock'))) == 3
     assert _run('holdout', results, '--methods', 'tfidf_lr', config=cfg) == 0
     assert not (data / 'locks/overrides.log').exists()
     assert _run('holdout', results, '--methods', 'keywords', '--force', config=cfg) == 0
-    assert len((data / 'locks/overrides.log').read_text().splitlines()) == 1
+    assert not (data / 'locks/overrides.log').exists()  # identical interrupted protocol resumed
 
 
 def test_standard_configs_use_one_labeled_file():
     for name in ("smoke", "exp1", "exp1_base", "exp1_llm"):
         path = SMOKE.parent / f"{name}.yaml"
         cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
-        expected = "labeled.jsonl" if path == SMOKE else "labeled.xlsx"
+        expected = "labeled.jsonl" if path == SMOKE else "labeled-appeals.xlsx"
         assert cfg["data"]["labeled"] == [expected], path.name
         assert cfg["data"]["rule"] == "label_rule.yaml"
 
@@ -605,3 +608,110 @@ def test_synthetic_data_loads_single_fixed_file():
                       LabelRule.from_yaml(root / cli.SYNTHETIC_DATA["rule"]))
     assert len(df) == 120
     assert set(zip(df.label, df.banks)) == {(0, False), (0, True), (1, False), (1, True)}
+
+
+def test_split_rejects_changed_rule_version(sample_df, tmp_path):
+    path = tmp_path / 'split.json'
+    cfg = {'split': {'n_folds': 3, 'n_repeats': 1, 'holdout_n_splits': 2}}
+    cli._split(cfg, sample_df, path, 'synthetic-hash')
+    changed = sample_df.copy()
+    changed.attrs['label_rule_version'] = 'new-rule'
+    with pytest.raises(cli.SplitError, match='dev'):
+        cli._split(cfg, changed, path, 'synthetic-hash')
+
+
+def test_split_rejects_inexact_fraction_before_save(sample_df, tmp_path):
+    path = tmp_path / 'split.json'
+    with pytest.raises(cli.SplitError, match='1/k'):
+        cli._split({'split': {'holdout_frac': .4}}, sample_df, path, 'synthetic-hash')
+    assert not path.exists()
+
+
+def test_selection_candidates_written_in_dev(env, tmp_path):
+    data, results = env
+    cfg = tmp_path / 'selection.yaml'
+    cfg.write_text('name: selection\nmethods:\n  - method: tfidf_lr\n    candidates:\n      - C: 0.1\n      - C: 1.0\n', encoding='utf-8')
+    assert cli.main(['run', str(cfg), '--stage', 'dev', '--data', 'synthetic', '--fake',
+                     '--out', str(results)]) == 0
+    state = json.loads((results / '_state/runs/selection/tfidf_lr/dev.json').read_text())
+    assert state['selected_spec']['C'] in [.1, 1.]
+    assert len(state['selection_candidates']) == 2
+
+
+def test_unadmitted_protocol_refused_before_data(env, tmp_path, capsys):
+    _, results = env
+    cfg = tmp_path / 'unadmitted.yaml'
+    cfg.write_text('name: blocked\nexecution_admitted: false\nmethods: []\n')
+    with pytest.raises(SystemExit):
+        cli.main(['run', str(cfg), '--stage', 'dev', '--out', str(results)])
+    assert 'author' in capsys.readouterr().err
+
+
+def test_synthetic_artifact_remap_is_recursive_and_does_not_mutate_protocol():
+    from appeals.cli import _synthetic_artifacts
+    original = [{'method': 'hybrid', 'cheap': {'embedder_artifact': 'protected-artifact'},
+                 'llm': {'prompt': 'unchanged'}}]
+    result = _synthetic_artifacts(original)
+    assert result[0]['cheap']['embedder_artifact'] == 'fake'
+    assert original[0]['cheap']['embedder_artifact'] == 'protected-artifact'
+    assert result[0]['llm'] == original[0]['llm']
+
+
+def test_declared_protocol_admission_blocks_real_execution(env, tmp_path, capsys):
+    from appeals.cli import main
+    import yaml
+    protocol = tmp_path / 'protocol.yaml'
+    protocol.write_text('execution_admitted: false\n')
+    config = tmp_path / 'blocked.yaml'
+    config.write_text(yaml.safe_dump({'name': 'blocked', 'protocol': str(protocol),
+                                     'execution_admitted': True, 'methods': []}))
+    with pytest.raises(SystemExit):
+        main(['run', str(config), '--stage', 'dev'])
+    assert 'author confirmation' in capsys.readouterr().err
+
+
+def test_declared_resampling_budget_is_used_and_conflicts_are_rejected(tmp_path):
+    from appeals.cli import _apply_declared_statistics
+    from appeals.config import ConfigError
+    import yaml
+    protocol = tmp_path / 'protocol.yaml'
+    protocol.write_text(yaml.safe_dump({'statistics': {'bootstrap': {'n_resamples': 17},
+                                                     'test': {'n_resamples': 31}}}))
+    cfg = {'protocol': str(protocol)}
+    _apply_declared_statistics(cfg)
+    assert cfg['bootstrap'] == {'n_boot': 17, 'n_permutations': 31}
+    cfg['bootstrap']['n_boot'] = 18
+    with pytest.raises(ConfigError, match='conflicts'):
+        _apply_declared_statistics(cfg)
+
+
+@pytest.mark.parametrize('change', ['bootstrap', 'permutation', 'family', 'delete_controls', 'change_controls'])
+def test_compare_refuses_protocol_edits_after_frozen_holdout(env, tmp_path, monkeypatch, capsys, change):
+    protocol = tmp_path / 'comparison-protocol.yaml'
+    declared = {'execution_admitted': False, 'statistics': {
+        'bootstrap': {'n_resamples': 5}, 'test': {'n_resamples': 7},
+        'confirmatory_pairs': [['all_cb', 'keywords']], 'alpha': .05, 'correction': 'holm'},
+        'comparison_controls': {'stage': {'source': 'all_cb', 'component': 'first_stage_spec'}}}
+    protocol.write_text(yaml.safe_dump(declared))
+    config = _config(tmp_path, name='sealed', protocol=str(protocol), bootstrap={},
+                     methods=[{'method': 'all_cb'}, {'method': 'keywords'}])
+    out = tmp_path / 'synthetic-only'
+    for stage in ['dev', 'holdout']:
+        assert _run(stage, out, '--data', 'synthetic', '--fake', config=config) == 0
+    args = ['compare', str(config), '--data', 'synthetic', '--out', str(out)]
+    assert cli.main(args) == 0
+    immutable = {p: p.read_bytes() for p in out.rglob('*') if p.is_file()}
+    def forbidden(*args, **kwargs):
+        pytest.fail('compare must not invoke model inference')
+    monkeypatch.setattr(AllCB, 'predict_proba', forbidden)
+    if change == 'bootstrap': declared['statistics']['bootstrap']['n_resamples'] = 6
+    elif change == 'permutation': declared['statistics']['test']['n_resamples'] = 8
+    elif change == 'family': declared['statistics']['confirmatory_pairs'] = [['keywords', 'all_cb']]
+    elif change == 'delete_controls': del declared['comparison_controls']
+    else: declared['comparison_controls']['stage']['source'] = 'keywords'
+    protocol.write_text(yaml.safe_dump(declared))
+    with pytest.raises(SystemExit) as error:
+        cli.main(args)
+    assert error.value.code == 2
+    assert 'comparison protocol' in capsys.readouterr().err
+    assert all(p.read_bytes() == before for p, before in immutable.items())

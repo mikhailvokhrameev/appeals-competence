@@ -25,7 +25,8 @@ def test_cost_log_add_and_per_item():
     a.add(CostLog(llm_calls=2, tokens_in=100, tokens_out=30, failures=0, seconds=2.0))
     assert a == CostLog(4, 200, 40, 1, 4.0)
     assert a.per_item(4) == {"llm_calls": 1.0, "tokens_in": 50.0, "tokens_out": 10.0,
-                             "failures": 0.25, "seconds": 1.0}
+                             "failures": 0.25, "seconds": 1.0, "network_attempts": 0.0,
+                             "cache_hits": 0.0, "retry_wait_seconds": 0.0, "historical_seconds": 0.0}
     assert a.per_item(0)["llm_calls"] == 0.0
 
 

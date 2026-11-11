@@ -36,8 +36,11 @@ def test_encoder_lr_predict_before_fit(sample_df):
 
 
 def test_encoder_lr_frozen_state_strips_directories():
-    assert EncoderLR(PathEmbedder()).frozen_state() == {"embedder": "USER-bge-m3"}
-    assert EncoderLR(FakeEmbedder()).frozen_state() == {"embedder": "fake"}
+    # PathEmbedder is a FakeEmbedder subclass: only its content contract is public.
+    assert EncoderLR(PathEmbedder()).frozen_state() == EncoderLR(FakeEmbedder()).frozen_state()
+    frozen = EncoderLR(FakeEmbedder()).frozen_state()
+    assert len(frozen['embedder_fingerprint']) == 64
+    assert 'fake' not in str(frozen)
 
 
 def test_registry_builds_encoder_lr_with_fake_backend(settings):
@@ -66,7 +69,9 @@ def test_encoder_lr_cost_same_on_cold_and_warm_cache(sample_df, tmp_path, monkey
 
 def test_frozen_state_includes_max_length(tmp_path):
     e = Embedder("/srv/USER-bge-m3", tmp_path, max_length=512, backend=FakeEmbedder())
-    assert EncoderLR(e).frozen_state() == {"embedder": "USER-bge-m3", "max_length": 512}
+    frozen = EncoderLR(e).frozen_state()
+    assert frozen['max_length'] == 512 and len(frozen['embedder_fingerprint']) == 64
+    assert 'USER-bge-m3' not in str(frozen)
 
 
 def test_registry_passes_embedder_params(settings, tmp_path):

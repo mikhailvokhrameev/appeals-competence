@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from contextlib import contextmanager
 
 from appeals.config import Settings
@@ -35,6 +36,16 @@ def _encoder_lr(
 
     `max_length`, `batch_size`, `device` — параметры эмбеддера; остальное уходит в `EncoderLR`.
     """
+    artifact = params.pop("embedder_artifact", None)
+    if artifact is not None:
+        if settings.fake_backends:
+            if artifact != "fake":
+                raise ValueError("embedder_artifact mismatch")
+        else:
+            from appeals.experiments.protocol import artifact_identity
+            actual = artifact_identity(Path(settings.embedder_path))["fingerprint"]
+            if artifact != actual:
+                raise ValueError("embedder_artifact fingerprint mismatch; repeat dev")
     if settings.fake_backends:
         embedder = FakeEmbedder()
     else:
@@ -55,6 +66,24 @@ def _llm_client(settings: Settings):
 
 
 def _llm_prompt(name: str, settings: Settings, prompt: str, k_shot: int, **params) -> Method:
+    import hashlib
+    from appeals.models.llm import client as client_module
+    from appeals.models.llm.prompting import RENDER_VERSION
+    import inspect
+    checks = {
+        "prompt_sha": hashlib.sha256((REPO_ROOT / prompt).read_bytes()).hexdigest(),
+        "parser_version": hashlib.sha256(Path(inspect.getfile(client_module)).read_bytes()).hexdigest(),
+        "render_version": RENDER_VERSION,
+        "selection_policy": "seeded_equal_classes_without_replacement_train_only",
+    }
+    for field, expected in checks.items():
+        if field in params and params.pop(field) != expected:
+            raise ValueError(f"{field}: declared contract does not match implementation")
+    if "scoring" in params:
+        scoring = params.pop("scoring")
+        if "scoring_mode" in params and params["scoring_mode"] != scoring:
+            raise ValueError("scoring conflicts with scoring_mode")
+        params["scoring_mode"] = scoring
     method = LLMPrompt(_llm_client(settings), REPO_ROOT / prompt, k_shot=k_shot, **params)
     method.name = name
     return method
@@ -65,6 +94,12 @@ def _llm_zero(settings: Settings, prompt: str = DEFAULT_PROMPT, k_shot: int = 0,
     if k_shot != 0:
         raise ValueError(f"llm_zero: k_shot должно быть 0, получено {k_shot} (для примеров — llm_few)")
     return _llm_prompt("llm_zero", settings, prompt, 0, **params)
+
+
+def _llm_verify(settings: Settings, prompt: str = DEFAULT_VERIFY_PROMPT, k_shot: int = 0, **params) -> Method:
+    if k_shot != 0:
+        raise ValueError("verification control does not use examples")
+    return _llm_prompt("llm_verify", settings, prompt, 0, **params)
 
 
 def _llm_few(settings: Settings, prompt: str = DEFAULT_PROMPT, k_shot: int | None = None, **params) -> Method:
@@ -78,21 +113,36 @@ def _cascade(
     settings: Settings, prompt: str = DEFAULT_PROMPT, verify_prompt: str = DEFAULT_VERIFY_PROMPT, **params
 ) -> Method:
     """`prompt` и `verify_prompt` — пути от корня репозитория; один клиент на оба этапа."""
+    if "first_stage_spec" in params or "second_stage_spec" in params:
+        if set(params) != {"first_stage_spec", "second_stage_spec"}:
+            raise ValueError("cascade requires exactly both component specifications")
+        first, second = params["first_stage_spec"], params["second_stage_spec"]
+        if not isinstance(first, dict) or not isinstance(second, dict):
+            raise ValueError("cascade requires component specifications")
+        if (first.get("method") not in {"llm_zero", "llm_few"}
+                or first.get("scoring", first.get("scoring_mode")) != "votes"
+                or (REPO_ROOT / first.get("prompt", DEFAULT_PROMPT)).resolve() != (REPO_ROOT / prompt).resolve()):
+            raise ValueError("cascade first stage requires classification-prompt votes")
+        second_default = DEFAULT_VERIFY_PROMPT if second.get("method") == "llm_verify" else DEFAULT_PROMPT
+        if (second.get("method") not in {"llm_zero", "llm_verify"}
+                or second.get("k_shot", 0) != 0
+                or second.get("scoring", second.get("scoring_mode")) not in {"votes", "label_logprobs"}
+                or (REPO_ROOT / second.get("prompt", second_default)).resolve() != (REPO_ROOT / verify_prompt).resolve()):
+            raise ValueError("cascade second stage requires the declared verification prompt and scoring mode")
+        method = Hybrid(build(first, settings), build(second, settings),
+                        cheap_factory=lambda: build(first, settings), llm_factory=lambda: build(second, settings))
+        method.name = "cascade"
+        return method
     return Cascade(_llm_client(settings), REPO_ROOT / prompt, REPO_ROOT / verify_prompt, **params)
 
 
-def _hybrid(settings: Settings, cheap: dict, llm: dict, band: list[float] | None = None, **params) -> Method:
-    """`cheap` и `llm` — вложенные спецификации методов реестра; `band` — [lo, hi].
-
-    Кандидаты `bands` разворачивает харнесс на dev (`run_dev`), сюда приходит одна выбранная полоса.
-    """
-    if "bands" in params:
-        raise ValueError("hybrid: `bands` разворачивает харнесс (run_dev), в метод передаётся одна полоса `band`")
-    if params:
-        raise ValueError(f"hybrid: неизвестные параметры {', '.join(sorted(params))}")
-    if band is None:
-        raise ValueError("hybrid: нужна полоса `band` = [lo, hi] (или кандидаты `bands` в конфиге)")
-    return Hybrid(build(cheap, settings), build(llm, settings), band)
+def _hybrid(settings: Settings, cheap: dict, llm: dict, n_splits: int = 3,
+            seed: int = 20261022, beta: float = .5) -> Method:
+    if cheap.get("method") != "encoder_lr" or llm.get("method") != "llm_few":
+        raise ValueError("hybrid requires encoder_lr and llm_few")
+    return Hybrid(build(cheap, settings), build(llm, settings), n_splits=n_splits,
+                  seed=seed, beta=beta, cheap_factory=lambda: build(cheap, settings),
+                  llm_factory=lambda: build(llm, settings))
 
 
 _METHODS: dict[str, Callable[..., Method]] = {
@@ -101,13 +151,14 @@ _METHODS: dict[str, Callable[..., Method]] = {
     "tfidf_lr": TfidfLR,
     "encoder_lr": _encoder_lr,
     "llm_zero": _llm_zero,
+    "llm_verify": _llm_verify,
     "llm_few": _llm_few,
     "cascade": _cascade,
     "hybrid": _hybrid,
 }
 
 
-LLM_METHODS = frozenset({"llm_zero", "llm_few", "cascade"})
+LLM_METHODS = frozenset({"llm_zero", "llm_few", "llm_verify", "cascade"})
 
 
 def uses_llm(spec: dict) -> bool:
@@ -150,3 +201,41 @@ def override(name: str, cls: Callable[..., Method]) -> Iterator[None]:
             del _METHODS[name]
         else:
             _METHODS[name] = previous
+
+
+def resolve_spec(spec: dict) -> dict:
+    """Materialize explicit constructor defaults, including values equal to defaults."""
+    import inspect
+    from copy import deepcopy
+
+    resolved = deepcopy(spec)
+    if "scoring" in resolved:
+        resolved.setdefault("scoring_mode", resolved["scoring"])
+    factory = _METHODS.get(spec.get("method"))
+    if factory is None:
+        raise UnknownMethodError("неизвестный метод")
+    wrapped = {"encoder_lr": EncoderLR, "llm_zero": LLMPrompt, "llm_few": LLMPrompt, "llm_verify": LLMPrompt,
+               "cascade": Cascade}.get(spec.get("method"))
+    if spec.get("method") == "cascade" and "first_stage_spec" in spec:
+        wrapped = None
+    if wrapped:
+        for name, parameter in inspect.signature(wrapped).parameters.items():
+            if name != "settings" and parameter.default is not inspect.Parameter.empty:
+                resolved.setdefault(name, deepcopy(parameter.default))
+    if spec.get("method") in {"llm_zero", "llm_few", "llm_verify", "cascade"} and "first_stage_spec" not in spec and resolved.get("temperature") is None:
+        resolved["temperature"] = 0.0 if resolved.get("n_runs", 1) == 1 else 0.7
+    for name, parameter in inspect.signature(factory).parameters.items():
+        if name != "settings" and parameter.default is not inspect.Parameter.empty:
+            resolved.setdefault(name, deepcopy(parameter.default))
+    for key, value in list(resolved.items()):
+        if isinstance(value, dict) and "method" in value:
+            resolved[key] = resolve_spec(value)
+    if spec.get('method') in {'llm_zero', 'llm_few', 'llm_verify'}:
+        import hashlib
+        import inspect
+        from appeals.models.llm import client as client_module
+        from appeals.models.llm.prompting import RENDER_VERSION
+        resolved.setdefault('prompt_sha', hashlib.sha256((REPO_ROOT / resolved['prompt']).read_bytes()).hexdigest())
+        resolved.setdefault('parser_version', hashlib.sha256(Path(inspect.getfile(client_module)).read_bytes()).hexdigest())
+        resolved.setdefault('render_version', RENDER_VERSION)
+    return resolved

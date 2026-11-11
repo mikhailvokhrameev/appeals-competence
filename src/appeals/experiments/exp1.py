@@ -13,9 +13,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from appeals.data.groups import DEFAULT_THRESHOLD, near_duplicate_groups
 from appeals.data.load import data_hash
-from appeals.eval.bootstrap import mcnemar, paired_bootstrap_diff
+from appeals.eval.bootstrap import mcnemar, paired_bootstrap_diff, paired_group_permutation, holm_adjust
 from appeals.eval.harness import HarnessError, _metrics_with_ci
 from appeals.eval.metrics import binary_metrics
 from appeals.eval.results import _dumps, check_no_raw, write_results
@@ -28,8 +27,56 @@ def _read(path: Path) -> dict:
         raise HarnessError("нет корректных агрегатов holdout для сравнения") from exc
 
 
+CONFIRMATORY_PAIRS = (
+    ('tfidf_lr', 'all_cb'), ('encoder_lr', 'all_cb'), ('encoder_lr', 'tfidf_lr'),
+    ('llm_few', 'llm_zero'), ('cascade', 'cascade_first_stage'),
+    ('cascade', 'cascade_verify_all'), ('hybrid', 'encoder_lr'), ('hybrid', 'llm_few'))
+EXPLORATORY_PAIRS = tuple(('keywords', m) for m in
+    ('all_cb', 'tfidf_lr', 'encoder_lr', 'llm_zero', 'llm_few', 'cascade', 'hybrid'))
+
+
+def _validate_comparison_contract(frozen, requested):
+    if frozen != requested:
+        raise HarnessError('comparison protocol changed after freeze')
+
+
+def _cascade_control_sources(manifests, declarations, identities=None):
+    """Reuse only declared all-row controls with complete matching frozen contracts."""
+    from appeals.models.registry import resolve_spec
+    cascade = manifests.get('cascade', {}).get('selected_spec', {})
+    sources = {}
+    allowed_components = {'first_stage_spec', 'second_stage_spec'}
+    for alias, declaration in declarations.items():
+        if (not isinstance(declaration, dict) or set(declaration) != {'component', 'source'}
+                or declaration['component'] not in allowed_components):
+            raise HarnessError('invalid comparison control declaration')
+        component, source = declaration['component'], declaration['source']
+        expected = cascade.get(component)
+        actual = manifests.get(source, {}).get('selected_spec')
+        if not expected or not actual:
+            continue
+        def canonical(spec):
+            result = resolve_spec(spec)
+            if result.get('method') == 'llm_verify':
+                result['method'] = 'llm_zero'
+            return result
+        if canonical(expected) != canonical(actual):
+            continue
+        if identities is not None:
+            left, right = identities.get('cascade'), identities.get(source)
+            if not left or not right:
+                continue
+            # Full endpoint/deployment/type identity and runtime, independent of
+            # model snapshot bytes and method-specific external-file key paths.
+            keys = ('runtime', 'fake', 'llm')
+            if any(left.get(k) != right.get(k) for k in keys):
+                continue
+        sources[alias] = source
+    return sources
+
+
 def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, split, *,
-            beta: float = .5, beta_robustness=(.25, 1.), n_boot: int = 2000) -> dict:
+            beta: float = .5, beta_robustness=(.25, 1.), n_boot: int = 2000, n_permutations: int = 99999, comparison_protocol=None) -> dict:
     """Сравнить методы на одном holdout; записать comparison.json и сводные metrics/manifest.
 
     По умолчанию манифест и порог читаются из `<results_dir>/<method>/holdout/`.
@@ -39,7 +86,7 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
     if len(holdout_scores) < 2:
         raise HarnessError("для сравнения нужны хотя бы два метода")
     betas = [float(beta), *map(float, beta_robustness)]
-    if any(not np.isfinite(b) or b <= 0 for b in betas) or n_boot < 1:
+    if any(not np.isfinite(b) or b <= 0 for b in betas) or n_boot < 1 or n_permutations < 1:
         raise HarnessError("beta и n_boot должны быть положительными")
     root = Path(results_dir)
     dhash, fingerprint = data_hash(df), split.fingerprint()
@@ -50,15 +97,40 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
         raise HarnessError("данные не соответствуют составу отложенной выборки")
     rows = by_id.loc[split.holdout_ids]
     y = rows['label'].astype(int).to_numpy()
-    all_groups = near_duplicate_groups(df.text.astype(str).tolist(),
-                                      threshold=split.params.get('near_dup_threshold', DEFAULT_THRESHOLD))
-    group_of = dict(zip(df.id.astype(str), all_groups))
+    group_of = split.groups
     groups = np.array([group_of[i] for i in split.holdout_ids])
     banks = rows.banks.astype(bool).to_numpy()
-    methods, manifests, predictions, sources = {}, {}, {}, set()
+    requested_contract = comparison_protocol or {
+        'n_boot': n_boot, 'n_permutations': n_permutations,
+        'beta_robustness': list(beta_robustness), 'pairs': [list(p) for p in CONFIRMATORY_PAIRS],
+        'controls': {}, 'alpha': .05, 'correction': 'holm'}
+    if (requested_contract['n_boot'] != n_boot or requested_contract['n_permutations'] != n_permutations
+            or requested_contract.get('alpha') != .05 or requested_contract.get('correction') != 'holm'):
+        raise HarnessError('unsupported comparison protocol')
+    methods, manifests, predictions, sources, identities = {}, {}, {}, set(), {}
     for name, frame in sorted(holdout_scores.items()):
         directory = Path(frame.attrs.get('result_dir', root / name / 'holdout'))
         manifest, saved = _read(directory / 'manifest.json'), _read(directory / 'metrics.json')
+        selection = None
+        if manifest.get('protocol_hash'):
+            from appeals.experiments.protocol import digest
+            seal = frame.attrs.get('frozen_protocol')
+            if (not seal or digest({k: v for k, v in seal.items() if k != 'protocol_hash'}) != manifest['protocol_hash']
+                    or seal.get('protocol_hash') != manifest['protocol_hash']):
+                raise HarnessError('frozen comparison protocol integrity failure')
+            from appeals.experiments.protocol import public_protocol
+            public = public_protocol(seal)
+            if (manifest.get('selected_spec') != seal['config'].get('selected')
+                    or any(manifest.get(k) != v for k, v in public.items())):
+                raise HarnessError('frozen execution contract differs from holdout manifest')
+            _validate_comparison_contract(seal['config'].get('comparison'), requested_contract)
+            selection = seal['selection']
+            if (saved.get('threshold') != selection['threshold']
+                    or manifest.get('score_kind') != selection['frozen']['score_kind']):
+                raise HarnessError('frozen selection contract differs from holdout results')
+            identities[name] = seal['artifacts']['identity']
+        elif comparison_protocol is not None:
+            raise HarnessError('missing frozen comparison protocol')
         expected = {'data_hash': dhash, 'split_fingerprint': fingerprint, 'beta': beta}
         if any(manifest.get(k) != v for k, v in expected.items()):
             raise HarnessError("парное сравнение требует одинаковых данных, разбиения и beta dev")
@@ -77,17 +149,25 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
             raise HarnessError("состав оценок отличается от holdout или содержит дубли")
         try:
             p = frame.set_index(ids).loc[split.holdout_ids, 'score'].to_numpy(dtype=float)
-            threshold = float(saved['threshold'])
+            frozen_threshold = selection['threshold'] if selection is not None else saved['threshold']
+            threshold = None if frozen_threshold is None else float(frozen_threshold)
         except (ValueError, TypeError, KeyError) as exc:
             raise HarnessError("некорректные оценки или порог dev") from exc
-        if not np.isfinite(p).all() or ((p < 0) | (p > 1)).any() or not np.isfinite(threshold):
+        if not np.isfinite(p).all() or ((p < 0) | (p > 1)).any() or (threshold is not None and not np.isfinite(threshold)):
             raise HarnessError("оценки должны быть в [0; 1], порог dev — конечным")
-        predictions[name] = (p, p >= threshold)
+        score_kind = selection['frozen']['score_kind'] if selection is not None else manifest.get('score_kind')
+        if score_kind == 'decision':
+            threshold = None
+        if threshold is None and not np.isin(p, [0, 1]).all():
+            raise HarnessError("двоичные решения должны быть 0 или 1")
+        predictions[name] = (p, p.astype(int) if threshold is None else p >= threshold)
         manifests[name] = manifest
         costs = manifest.get('cost_per_item', {})
         # Фиксированная сетка: в отчёт не переносим оценки отдельных обращений.
-        curve = [binary_metrics(y, p >= t, beta) for t in np.linspace(0, 1, 101)]
+        curve = ([binary_metrics(y, pred, beta) for pred in (np.ones(len(y), dtype=int), p.astype(int), np.zeros(len(y), dtype=int))]
+                 if threshold is None else [binary_metrics(y, p >= t, beta) for t in np.linspace(0, 1, 101)])
         methods[name] = {'threshold_dev': threshold,
+                         'score_kind': manifest.get('score_kind', 'unspecified'),
                          'cost_per_1000': {k: 1000 * float(v) for k, v in costs.items()},
                          'precision_keep_curve': [{'precision': r['precision'], 'keep_share': r['keep_share']}
                                                   for r in curve if r['keep_share'] > 0]}
@@ -111,23 +191,62 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
                 continue
             def statistic(method):
                 pred = predictions[method][1]
-                return lambda idx: (binary_metrics(y[idx], pred[idx], b)['fbeta']
-                                    if y[idx].sum() else float('nan'))
+                return lambda idx: binary_metrics(y[idx], pred[idx], b)['fbeta']
             diff = paired_bootstrap_diff(statistic(best), statistic(name), len(y), groups,
                                          n_boot=n_boot, seed=split.seed, return_n_valid=True)
             mc = mcnemar(y, predictions[best][1], predictions[name][1])
             pairs[f'{best} vs {name}'] = {'mcnemar_p': mc['pvalue'], 'b': mc['b'], 'c': mc['c'],
                                          'diff_fbeta_ci': list(diff[:3]), 'n_boot_valid': diff[3],
-                                         'supports_positive_difference': bool(diff[1] > 0 and mc['pvalue'] < .05)}
+                                         'permutation': paired_group_permutation(y, predictions[best][1], predictions[name][1], groups, beta=b, n_permutations=n_permutations, seed=split.seed),
+                                         'mcnemar': {**mc, 'independent_rows': len(np.unique(groups)) == len(y),
+                                                     'valid_group_evidence': len(np.unique(groups)) == len(y),
+                                                     'error_rate_difference_a_minus_b': (mc['c'] - mc['b']) / len(y),
+                                                     'metric': 'error_rate'}}
         return {'beta': b, 'best_by_fbeta': best, 'methods': summaries, 'pairs': pairs}
 
     result = view(beta)
     for name in methods:
         result['methods'][name].update(methods[name])
     result['robustness'] = {str(float(b)): view(b) for b in beta_robustness}
-    result['inference'] = 'exploratory_selected_reference_unadjusted'
+    control_sources = _cascade_control_sources(manifests, requested_contract['controls'], identities if identities else None)
+    for alias, source in control_sources.items():
+        predictions[alias] = predictions[source]
+    result['control_sources'] = control_sources
+    def family(pairs, adjusted):
+        records, pvalues = {}, {}
+        for a, b in pairs:
+            key = f'{a} vs {b}'
+            if a not in predictions or b not in predictions:
+                records[key] = {'status': 'unavailable'}
+                pvalues[key] = 1.0
+                continue
+            pa, pb = predictions[a][1], predictions[b][1]
+            stat = lambda pred: lambda idx: binary_metrics(y[idx], pred[idx], beta)['fbeta']
+            ci = paired_bootstrap_diff(stat(pa), stat(pb), len(y), groups,
+                                       n_boot=n_boot, seed=split.seed, return_n_valid=True)
+            test = paired_group_permutation(y, pa, pb, groups, beta=beta,
+                                             n_permutations=n_permutations, seed=split.seed)
+            records[key] = {'status': 'evaluated', 'diff_fbeta_ci': list(ci[:3]),
+                            'n_boot_valid': ci[3], 'permutation': test}
+            pvalues[key] = test['pvalue']
+        correction = holm_adjust(pvalues, .05) if adjusted else {}
+        for key, entry in records.items():
+            if adjusted:
+                entry['holm'] = correction[key]
+                entry['supports_fbeta_difference'] = bool(entry['status'] == 'evaluated'
+                    and entry['diff_fbeta_ci'][1] > 0 and correction[key]['reject'])
+        return records
+    result['confirmatory_pairs'] = family(requested_contract['pairs'], True)
+    result['exploratory_dictionary_pairs'] = family(EXPLORATORY_PAIRS, False)
+    result['descriptive_ranking'] = sorted(methods, key=lambda n: -result['methods'][n]['metrics']['fbeta'][0])
+    result['inference'] = 'prespecified_family_holm; selected_reference_pairs_exploratory'
+    result['limitations'] = ['Independent original groups and paired exchangeability required.',
+                            'No population quality guarantee; nonsignificance is not equivalence.',
+                            'Beta robustness keeps final predictions fixed; no holdout retuning.']
     manifest = {'data_hash': dhash, 'split_fingerprint': fingerprint, 'seed': split.seed, 'beta': beta,
-                'data_source': sources.pop(), 'n_boot': n_boot,
+                'data_source': next(iter(sources)), 'research_result': sources == {'real'},
+                'n_boot': n_boot, 'n_permutations': n_permutations, 'alpha': .05,
+                'resampling_parameters_require_pre_holdout_freeze': True,
                 'bank_approved': all(m.get('bank_approved') is True for m in manifests.values()),
                 'method_config_hashes': {n: m.get('config_hash') for n, m in manifests.items()}}
     result['manifest'] = manifest

@@ -172,7 +172,7 @@ def test_data_hash_changes_with_text_or_label(sample_df):
 
 def test_data_hash_ignores_other_columns(sample_df):
     other = sample_df.copy()
-    other["category"] = "x"
+    other["unused_metadata"] = "x"
     assert data_hash(other) == data_hash(sample_df)
 
 
@@ -217,3 +217,13 @@ def test_single_xlsx_rejects_invalid_records(single_xlsx, field, value):
     frame.to_excel(path, index=False)
     with pytest.raises(DataValidationError):
         load_labeled([path], rule)
+
+
+@pytest.mark.parametrize('field,value', [('banks', False), ('category', 'synthetic-new'), ('outcome_code', 'synthetic-new')])
+def test_hash_covers_all_significant_fields(sample_df, field, value):
+    from appeals.data.load import data_hash
+    changed = sample_df.copy()
+    if field == 'banks':
+        value = not bool(changed.loc[0, field])
+    changed.loc[0, field] = value
+    assert data_hash(changed) != data_hash(sample_df)

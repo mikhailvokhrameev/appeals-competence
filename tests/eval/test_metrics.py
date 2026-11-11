@@ -28,10 +28,10 @@ def test_trivial_all_cb_scores():
     assert m["precision"] == 0.75 and m["keep_share"] == 1.0
 
 
-def test_no_predicted_positives_gives_zero_precision_without_warnings(recwarn):
+def test_no_predicted_positives_gives_undefined_precision_without_warnings(recwarn):
     y = np.array([1, 0, 1])
     m = binary_metrics(y, np.zeros(3, int))
-    assert m["precision"] == 0.0 and m["recall"] == 0.0
+    assert np.isnan(m["precision"]) and m["recall"] == 0.0
     assert m["f1"] == 0.0 and m["fbeta"] == 0.0 and m["keep_share"] == 0.0
     assert len(recwarn) == 0
 

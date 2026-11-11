@@ -118,14 +118,14 @@ def test_fingerprint_depends_on_content(sample_df):
 
 def test_fold_without_minority_raises():
     df = _df(labels=[1] * 30 + [0] * 2)
-    with pytest.raises(SplitError, match="не ЦБ") as exc:
+    with pytest.warns(UserWarning, match="least populated class"), pytest.raises(SplitError, match="не ЦБ") as exc:
         make_split(df, np.arange(len(df)), n_folds=5)
     assert "S00" not in str(exc.value)
 
 
 def test_missing_cb_class_raises():
     df = _df(labels=[0] * 30 + [1] * 2)
-    with pytest.raises(SplitError, match="«ЦБ»"):
+    with pytest.warns(UserWarning, match="least populated class"), pytest.raises(SplitError, match="«ЦБ»"):
         make_split(df, np.arange(len(df)), n_folds=5)
 
 
@@ -170,3 +170,81 @@ def test_data_hash_recorded_in_params(sample_df):
     sp = make_split(sample_df, g, n_folds=3, n_repeats=1, data_hash="dh")
     assert sp.params["data_hash"] == "dh"
     assert "data_hash" not in make_split(sample_df, g, n_folds=3, n_repeats=1).params
+
+
+def test_reject_inexact_legacy_fraction(sample_df):
+    with pytest.raises(SplitError, match='1/k'):
+        make_split(sample_df, near_duplicate_groups(sample_df.text.tolist()), holdout_frac=.4)
+
+
+def test_persist_groups_and_versions(sample_df, tmp_path):
+    groups = near_duplicate_groups(sample_df.text.tolist())
+    sp = make_split(sample_df, groups, holdout_n_splits=2, n_folds=3, n_repeats=1)
+    for i, record_id in enumerate(sample_df.id):
+        assert {other for j, other in enumerate(sample_df.id) if groups[j] == groups[i]} == {
+            other for other, group in sp.groups.items() if group == sp.groups[record_id]}
+    assert all(sp.params[k] for k in ('label_rule_version', 'grouping_version', 'splitter_version'))
+    path = tmp_path / 'split.json'
+    sp.save(path)
+    assert Split.load(path).groups == sp.groups
+    raw = json.loads(path.read_text())
+    del raw['params']['splitter_version']
+    path.write_text(json.dumps(raw))
+    with pytest.raises(SplitError, match='dev'):
+        Split.load(path)
+
+
+def test_group_label_conflict_rejected(sample_df):
+    groups = np.arange(len(sample_df))
+    other = next(i for i in range(1, len(sample_df)) if sample_df.label[i] != sample_df.label[0])
+    groups[other] = groups[0]
+    with pytest.raises(SplitError, match='конфликт'):
+        make_split(sample_df, groups)
+
+
+def test_rule_version_changes_fingerprint(sample_df):
+    groups = near_duplicate_groups(sample_df.text.tolist())
+    first = make_split(sample_df, groups, n_folds=3, n_repeats=1)
+    other = sample_df.copy()
+    other.attrs['label_rule_version'] = 'changed-rule'
+    assert first.fingerprint() != make_split(other, groups, n_folds=3, n_repeats=1).fingerprint()
+
+
+def test_group_report_contains_only_aggregates(sample_df):
+    from appeals.data.groups import group_report
+    groups = near_duplicate_groups(sample_df.text.tolist())
+    report = group_report(groups, sample_df.label.to_numpy())
+    assert report['n_groups'] == len(set(groups))
+    assert report['conflicting_groups'] == 0
+    assert report['max_group_size'] >= 1
+
+
+def test_actual_composition_report(sample_df):
+    sp = make_split(sample_df, near_duplicate_groups(sample_df.text.tolist()), n_folds=3, n_repeats=1)
+    assert sum(sp.params['composition']['holdout'].values()) == len(sp.holdout_ids)
+    assert sum(sp.params['composition']['dev'].values()) == len(sp.dev_ids)
+
+
+def test_largest_group_not_always_assigned_to_holdout():
+    df = _balanced_df(240, minority=.5)
+    groups = np.arange(len(df))
+    groups[0:20:2] = 0
+    placements = []
+    for seed in range(12):
+        split = make_split(df, groups, n_folds=3, n_repeats=1, seed=seed)
+        placements.append(df.id[0] in split.holdout_ids)
+    assert any(placements) and not all(placements)
+
+
+def test_regrouping_after_row_permutation_preserves_split(sample_df):
+    from appeals.data.load import data_hash
+
+    first = make_split(sample_df, near_duplicate_groups(sample_df.text.tolist()),
+                       n_folds=3, n_repeats=2, data_hash=data_hash(sample_df))
+    shuffled = sample_df.sample(frac=1, random_state=7).reset_index(drop=True)
+    second = make_split(shuffled, near_duplicate_groups(shuffled.text.tolist()),
+                        n_folds=3, n_repeats=2, data_hash=data_hash(shuffled))
+    assert second.holdout_ids == first.holdout_ids
+    assert second.folds == first.folds
+    assert second.groups == first.groups
+    assert second.fingerprint() == first.fingerprint()

@@ -117,6 +117,22 @@ def git_dirty() -> bool | None:
         return None
 
 
+def check_no_private(obj):
+    """Fail closed before exporting runtime identities, endpoints or credentials."""
+    forbidden = {'endpoint', 'base_url', 'llm_base_url', 'llm_model', 'model_path', 'api_key',
+                 'llm_api_key', 'deployment_version', 'final_state', 'directory', 'host', 'model'}
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if str(key).lower() in forbidden:
+                raise RawLeakError('private runtime field in exported results')
+            check_no_private(value)
+    elif isinstance(obj, (list, tuple)):
+        for value in obj:
+            check_no_private(value)
+    elif isinstance(obj, str) and ('://' in obj or obj.startswith('/')):
+        raise RawLeakError('private address/path in exported results')
+
+
 def write_results(out_dir: Path, payload: dict, df: pd.DataFrame) -> Path:
     """Записать `metrics.json` (payload без ключа `manifest`) и `manifest.json`.
 
@@ -131,6 +147,7 @@ def write_results(out_dir: Path, payload: dict, df: pd.DataFrame) -> Path:
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         **payload.get("manifest", {}),
     }
+    check_no_private({"metrics": metrics, "manifest": manifest})
     check_no_raw({"metrics": metrics, "manifest": manifest}, df)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

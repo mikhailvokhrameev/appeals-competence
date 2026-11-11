@@ -42,7 +42,7 @@ def build_figures(experiment: str, *, results_root=REPO_ROOT / 'experiments/resu
     fig, ax = plt.subplots(figsize=(7, 4.6), layout='constrained')
     for name, entry in data['methods'].items():
         curve = sorted(entry['precision_keep_curve'], key=lambda p: p['keep_share'])
-        ax.plot([p['keep_share'] for p in curve], [p['precision'] for p in curve], '.-', markersize=3, label=name)
+        ax.plot([p['keep_share'] for p in curve], [p['precision'] for p in curve], '.-', markersize=3, label=f"{name} (рабочих точек: {entry['metrics'].get('attainable_working_points', 'н/д')})")
     ax.set(xlabel='Доля оставляемого потока', ylabel='Точность класса «ЦБ»', xlim=(0, 1.02), ylim=(0, 1.03))
     ax.grid(alpha=.2)
     ax.legend(fontsize=7)

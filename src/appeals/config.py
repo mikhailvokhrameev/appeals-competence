@@ -24,6 +24,7 @@ class Settings:
     embedder_path: str = DEFAULT_EMBEDDER
     forbidden_patterns_file: Path | None = None
     fake_backends: bool = False
+    llm_deployment_version: str | None = None
 
     def require_llm(self) -> tuple[str, str, str]:
         values = {
@@ -63,6 +64,7 @@ def load_settings(env_file: Path | None = None, *, state_dir: Path | None = None
         llm_base_url=_get("LLM_BASE_URL"),
         llm_api_key=_get("LLM_API_KEY"),
         llm_model=_get("LLM_MODEL"),
+        llm_deployment_version=_get("LLM_DEPLOYMENT_VERSION"),
         embedder_path=_get("EMBEDDER_PATH") or DEFAULT_EMBEDDER,
         forbidden_patterns_file=Path(patterns) if patterns else None,
         fake_backends=fake,

@@ -23,7 +23,7 @@ def response(text="да", top=None, tin=7, tout=1):
         logprobs = SimpleNamespace(content=content)
     message = SimpleNamespace(content=text)
     return SimpleNamespace(
-        choices=[SimpleNamespace(message=message, logprobs=logprobs)],
+        choices=[SimpleNamespace(message=message, logprobs=logprobs, finish_reason="stop")],
         usage=SimpleNamespace(prompt_tokens=tin, completion_tokens=tout),
     )
 
@@ -93,12 +93,14 @@ def test_retries_then_fails(llm_settings, tmp_path):
     t = Transport(StatusError(500))
     r = make(llm_settings, tmp_path, t, max_retries=2).complete(MSGS, temperature=0)
     assert r.failed and r.text is None and r.p_yes is None and t.calls == 3
+    assert r.network_attempts == 3 and r.seconds >= 0
 
 
 def test_retries_on_timeout_and_429_then_succeeds(llm_settings, tmp_path):
     t = Transport(TimeoutError(), StatusError(429), response("нет"))
     r = make(llm_settings, tmp_path, t).complete(MSGS, temperature=0)
     assert not r.failed and r.text == "нет" and t.calls == 3
+    assert r.network_attempts == 3
 
 
 def test_failed_reply_not_cached(llm_settings, tmp_path):
@@ -132,7 +134,7 @@ def test_p_yes_from_top_logprobs(llm_settings, tmp_path):
     top = [("Да", math.log(0.6)), ("да", math.log(0.1)), ("Нет", math.log(0.2)), ("прочее", math.log(0.1))]
     t = Transport(response("Да", top=top))
     r = make(llm_settings, tmp_path, t).complete(MSGS, temperature=0)
-    assert r.p_yes == pytest.approx(0.7 / 0.9)
+    assert r.p_yes is None
     assert t.kwargs[0]["logprobs"] is True and t.kwargs[0]["model"] == "m"
 
 
@@ -152,7 +154,7 @@ def test_logprobs_false_not_requested(llm_settings, tmp_path):
 def test_supports_logprobs_probe_single_call(llm_settings, tmp_path):
     t = Transport(response("да", top=[("да", -0.1), ("нет", -2.0)]))
     c = make(llm_settings, tmp_path, t)
-    assert c.supports_logprobs() and c.supports_logprobs()
+    assert not c.supports_logprobs() and not c.supports_logprobs()
     assert t.calls == 1
     assert not make(llm_settings, tmp_path / "other", Transport()).supports_logprobs()
 
@@ -314,3 +316,83 @@ def test_parser_version_invalidates_reply_cache(llm_settings, tmp_path, monkeypa
     monkeypatch.setattr(client, 'PARSE_VERSION', client.PARSE_VERSION + 1)
     t = Transport()
     assert not make(llm_settings, tmp_path, t).complete(MSGS, temperature=0).cached
+
+
+def test_retry_wait_is_charged(llm_settings, tmp_path):
+    t = Transport(StatusError(500), response("да"))
+    c = make(llm_settings, tmp_path, t, backoff=2, sleep=lambda _: None)
+    r = c.complete(MSGS, temperature=0)
+    assert r.network_attempts == 2 and r.retry_wait_seconds == 2
+    cached = c.complete(MSGS, temperature=0)
+    assert cached.cached and cached.network_attempts == 0 and cached.retry_wait_seconds == 0
+
+
+def test_truncated_answer_is_uncached_refusal(llm_settings, tmp_path):
+    truncated = response("да", tin=10, tout=4)
+    truncated.choices[0].finish_reason = "length"
+    c = make(llm_settings, tmp_path, Transport(truncated, response()))
+    r = c.complete(MSGS, temperature=0)
+    assert r.failed and r.p_yes is None
+    assert (r.tokens_in, r.tokens_out, r.network_attempts) == (10, 4, 1)
+    assert r.seconds >= 0
+    assert not c.complete(MSGS, temperature=0).cached
+
+
+def test_retry_then_malformed_keeps_accounting(llm_settings, tmp_path):
+    malformed = SimpleNamespace(choices=[], usage=SimpleNamespace(prompt_tokens=8, completion_tokens=2))
+    c = make(llm_settings, tmp_path, Transport(StatusError(500), malformed), backoff=2, sleep=lambda _: None)
+    from appeals.models.llm.prompting import LLMPrompt
+    m = LLMPrompt(c, "experiments/prompts/classify_v1.md", scoring_mode="votes")
+    assert math.isnan(m.score("synthetic"))
+    assert m.cost.network_attempts == 2 and m.cost.retry_wait_seconds == 2
+    assert m.cost.failures == 1 and m.cost.tokens_in == 8 and m.cost.tokens_out == 2
+
+
+@pytest.mark.parametrize("terminal", [StatusError(401), ValueError("unexpected")])
+def test_retry_then_terminal_exception_keeps_accounting(llm_settings, tmp_path, terminal):
+    c = make(llm_settings, tmp_path, Transport(StatusError(500), terminal), backoff=2, sleep=lambda _: None)
+    from appeals.models.llm.prompting import LLMPrompt
+    m = LLMPrompt(c, "experiments/prompts/classify_v1.md", scoring_mode="votes")
+    with pytest.raises((LLMConfigError, ValueError)):
+        m.score("synthetic")
+    assert m.cost.network_attempts == 2 and m.cost.retry_wait_seconds == 2
+    assert m.cost.failures == 1 and m.cost.llm_calls == 1 and m.cost.seconds >= 0
+
+
+def test_retry_then_unexpected_parse_error_keeps_accounting(llm_settings, tmp_path):
+    class Malformed:
+        usage = SimpleNamespace(prompt_tokens=9, completion_tokens=3)
+        @property
+        def choices(self):
+            raise ValueError("malformed transport response")
+    c = make(llm_settings, tmp_path, Transport(StatusError(500), Malformed()), backoff=2, sleep=lambda _: None)
+    from appeals.models.llm.prompting import LLMPrompt
+    m = LLMPrompt(c, "experiments/prompts/classify_v1.md", scoring_mode="votes")
+    with pytest.raises(ValueError):
+        m.score("synthetic")
+    assert m.cost.network_attempts == 2 and m.cost.retry_wait_seconds == 2
+    assert m.cost.tokens_in == 9 and m.cost.tokens_out == 3 and m.cost.failures == 1
+
+
+@pytest.mark.parametrize("fail_on", ["write", "commit"])
+def test_cache_write_failure_keeps_successful_network_cost(llm_settings, tmp_path, fail_on):
+    import sqlite3
+    from appeals.models.llm.prompting import LLMPrompt
+    c = make(llm_settings, tmp_path, Transport(response(tin=11, tout=3)))
+    db = c._db
+    class BrokenCache:
+        def execute(self, sql, *args):
+            if sql.startswith("INSERT") and fail_on == "write":
+                raise sqlite3.OperationalError("cache write failed")
+            return db.execute(sql, *args)
+        def commit(self):
+            if fail_on == "commit":
+                raise sqlite3.OperationalError("cache commit failed")
+            return db.commit()
+    c._db = BrokenCache()
+    m = LLMPrompt(c, "experiments/prompts/classify_v1.md", scoring_mode="votes")
+    with pytest.raises(sqlite3.OperationalError):
+        m.score("synthetic")
+    assert m.cost.network_attempts == 1 and m.cost.llm_calls == 1
+    assert m.cost.tokens_in == 11 and m.cost.tokens_out == 3
+    assert m.cost.seconds >= 0 and m.cost.cache_hits == 0

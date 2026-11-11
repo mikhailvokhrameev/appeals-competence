@@ -35,14 +35,10 @@ class LLMPrompt:
     подставляются примеры, при `k_shot=0` — пусто), после — user-сообщение (в `{text}` — текст
     обращения). Подстановка — `str.replace`: в текстах бывают фигурные скобки.
 
-    Оценка: при поддержке logprobs и одном прогоне — P(да) первого токена; иначе `n_runs` прогонов
-    (при нескольких — с температурой > 0) и доля ответов «да» среди разобранных. Нет ни одного
-    разобранного ответа — `NaN` (отказ). `votes_only=True` — всегда голоса, без пробы logprobs.
-    `max_tokens` — предел длины ответа (в запросе, ключе кэша и frozen). `stage_counts`: `n` — оценённых
-    обращений, `logprob_missing` — в режиме logprobs среди вероятных токенов не было ни «да», ни «нет»
-    (оценка — разобранный ответ, 0 или 1).
-    Стоимость списывается за каждый ответ, включая попадания в кэш (токены и исходное время из
-    кэша), `failures` — за каждый упавший вызов.
+    Исследовательский запуск требует явного scoring_mode после preflight.
+    Голосование использует все запланированные ответы; неполный набор — NaN.
+    Нарушение контракта logprobs — NaN без переключения способа скоринга.
+    seconds — измеренное время, historical_seconds — прежние затраты из кэша.
     """
 
     name = "llm_prompt"
@@ -57,8 +53,19 @@ class LLMPrompt:
         max_chars: int | None = None,
         seed: int = 20261022,
         votes_only: bool = False,
+        scoring_mode: str | None = None,
         max_tokens: int = DEFAULT_MAX_TOKENS,
     ) -> None:
+        if scoring_mode not in (None, "label_logprobs", "votes"):
+            raise ValueError("scoring_mode must be label_logprobs or votes")
+        if scoring_mode is None and not isinstance(client, llm_client.FakeLLM):
+            raise ValueError("scoring_mode is required after preflight")
+        if votes_only and scoring_mode not in (None, "votes"):
+            raise ValueError("votes_only conflicts with scoring_mode")
+        if scoring_mode == "label_logprobs" and not isinstance(client, llm_client.FakeLLM):
+            from appeals.models.llm.preflight import check_label_scoring
+            if not check_label_scoring(client, {"labels": ["да", "нет"]})["eligible_logprobs"]:
+                raise ValueError("label_logprobs contract is unavailable; run check-llm")
         if not 1 <= n_runs <= MAX_RUNS:
             raise ValueError(f"n_runs должно быть от 1 до {MAX_RUNS}, получено {n_runs}")
         if k_shot < 0:
@@ -85,7 +92,7 @@ class LLMPrompt:
         self.max_tokens = max_tokens
         self.stage_counts = {"n": 0, "logprob_missing": 0}
         self.examples: list[tuple[str, int]] = []
-        self._scoring: str | None = "votes" if votes_only else None
+        self._scoring: str | None = ("logprobs" if scoring_mode == "label_logprobs" else scoring_mode) or ("votes" if votes_only else None)
         self._probe_status: int | None = None
 
     @property
@@ -131,40 +138,52 @@ class LLMPrompt:
         self.cost.llm_calls += 1
         self.cost.tokens_in += reply.tokens_in
         self.cost.tokens_out += reply.tokens_out
-        self.cost.seconds += reply.seconds
+        self.cost.seconds += 0.0 if reply.cached else reply.seconds
+        self.cost.historical_seconds += reply.seconds if reply.cached else 0.0
+        self.cost.network_attempts += reply.network_attempts
+        self.cost.cache_hits += int(reply.cached)
+        self.cost.retry_wait_seconds += reply.retry_wait_seconds
         self.cost.failures += int(reply.failed)
+
+    def _complete(self, messages, **kwargs) -> LLMReply:
+        try:
+            reply = self.client.complete(messages, **kwargs)
+        except Exception as exc:
+            accounting = getattr(exc, "llm_reply", None)
+            if accounting is not None:
+                self._charge(accounting)
+            raise
+        self._charge(reply)
+        return reply
 
     def _score(self, text: str, scoring: str) -> float:
         self.stage_counts["n"] += 1
         if scoring == "logprobs":
             messages = self._messages(text)
-            reply = self.client.complete(
+            reply = self._complete(
                 messages, temperature=self.temperature, logprobs=True, max_tokens=self.max_tokens
             )
-            self._charge(reply)
             if reply.failed:
                 return float("nan")
             if reply.p_yes is not None:
                 return float(reply.p_yes)
             self.stage_counts["logprob_missing"] += 1
-            answer = parse_yes_no(reply.text)  # «да/нет» нет среди top_logprobs — берём сам ответ
-            return float("nan") if answer is None else float(answer)
+            return float("nan")
         votes = self.votes(text)
-        return float(np.mean(votes)) if votes else float("nan")
+        return float(np.mean(votes)) if len(votes) == self.n_runs else float("nan")
 
     def votes(self, text: str) -> list[int]:
-        """Разобранные ответы `n_runs` прогонов (1 — «да», 0 — «нет»); упавшие и неразборчивые пропущены."""
+        """Полный набор `n_runs` голосов; при любом отказе возвращается пустой список."""
         messages = self._messages(text)
         votes = []
         for run in range(self.n_runs):
-            reply = self.client.complete(
+            reply = self._complete(
                 messages, temperature=self.temperature, run=run, logprobs=False, max_tokens=self.max_tokens
             )
-            self._charge(reply)
             answer = None if reply.failed else parse_yes_no(reply.text)
             if answer is not None:
                 votes.append(answer)
-        return votes
+        return votes if len(votes) == self.n_runs else []
 
     def score(self, text: str) -> float:
         """Оценка одного обращения способом из `frozen_state()["scoring"]`; `NaN` — отказ."""

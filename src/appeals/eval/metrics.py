@@ -1,7 +1,7 @@
 """Метрики бинарной классификации; класс «ЦБ» = 1 — положительный.
 
-Конвенция нулевого знаменателя как у sklearn (`zero_division=0`): точность, полнота
-и Fβ без положительных предсказаний (или без положительных примеров) равны 0.0.
+Precision без положительных предсказаний не определена (NaN).
+F-метрики используют счётчики и конвенцию zero_division=0.
 """
 
 from __future__ import annotations
@@ -36,8 +36,16 @@ def binary_metrics(y, yhat, beta: float = 0.5) -> dict:
     fp = float(np.sum((y == 0) & (yhat == 1)))
     fn = float(np.sum((y == 1) & (yhat == 0)))
     precision, recall, f1, fbeta = _prf(tp, fp, fn, beta)
+    tn = float(np.sum((y == 0) & (yhat == 0)))
+    p0, r0, f0, _ = _prf(tn, fn, fp, beta)
     return {
-        "precision": precision,
+        "confusion_counts": dict(tp=int(tp), fp=int(fp), fn=int(fn), tn=int(tn)),
+        "class_0": dict(precision=p0 if tn + fn else float("nan"), recall=r0, f1=f0),
+        "class_1": dict(precision=precision if tp + fp else float("nan"), recall=recall, f1=f1),
+        "macro_f1": (f0 + f1) / 2,
+        "accuracy": _ratio(tp + tn, len(y)),
+        "precision_denominator": int(tp + fp),
+        "precision": precision if tp + fp else float("nan"),
         "recall": recall,
         "f1": f1,
         "fbeta": fbeta,
@@ -45,8 +53,8 @@ def binary_metrics(y, yhat, beta: float = 0.5) -> dict:
     }
 
 
-def pr_auc(y, p) -> float:
-    """Площадь под PR-кривой (average precision)."""
+def average_precision(y, p) -> float:
+    """Average precision (не трапецеидальная площадь)."""
     return float(average_precision_score(np.asarray(y).astype(int), np.asarray(p, dtype=float)))
 
 
@@ -90,8 +98,11 @@ def best_threshold(y, p, beta: float = 0.5) -> float:
     if len(y) == 0:
         raise ValueError("пустой набор: порог выбрать не из чего")
     vals, keep_n, keep_tp = threshold_counts(y, p)
+    vals = np.append(vals, np.nextafter(float(p.max()), np.inf))
+    keep_n = np.append(keep_n, 0)
+    keep_tp = np.append(keep_tp, 0)
     total_pos = y.sum()
-    precision = keep_tp / keep_n
+    precision = np.divide(keep_tp, keep_n, out=np.zeros_like(keep_tp), where=keep_n > 0)
     recall = keep_tp / total_pos if total_pos > 0 else np.zeros_like(precision)
     b2 = beta**2
     den = b2 * precision + recall
@@ -129,3 +140,7 @@ def poststratified_metrics(
         "fbeta": fbeta,
         "keep_share": _ratio(float(np.sum(weights * (yhat == 1))), float(weights.sum())),
     }
+
+
+# Совместимость со старыми агрегатами и вызывающим кодом.
+pr_auc = average_precision

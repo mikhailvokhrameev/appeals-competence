@@ -18,6 +18,10 @@ class CostLog:
     tokens_out: int = 0
     failures: int = 0
     seconds: float = 0.0
+    network_attempts: int = 0
+    cache_hits: int = 0
+    retry_wait_seconds: float = 0.0
+    historical_seconds: float = 0.0
 
     def add(self, other: CostLog) -> CostLog:
         """Прибавить `other` на месте; возвращает self."""

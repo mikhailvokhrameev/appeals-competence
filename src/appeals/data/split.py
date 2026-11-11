@@ -9,16 +9,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-import random
-from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from sklearn.model_selection import StratifiedGroupKFold
 
 from appeals.data.groups import DEFAULT_THRESHOLD
 from appeals.data.labels import LABEL_CB, LABEL_NOT_CB
+
+VERSIONS = {"grouping_version": "char-tfidf-3-5-digit0-union-v1", "splitter_version": "sgkf-canonical-groups-rng-fold-v2"}
 
 DEFAULT_SEED = 20261022
 _CLASS_NAMES = {LABEL_NOT_CB: "не ЦБ", LABEL_CB: "ЦБ"}
@@ -36,6 +37,8 @@ class Split:
     seed: int
     params: dict = field(default_factory=dict)
 
+    groups: dict[str, int] = field(default_factory=dict)
+
     def _canonical(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -47,46 +50,26 @@ class Split:
     @classmethod
     def load(cls, path: str | Path) -> Split:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        if any(raw.get("params", {}).get(k) != v for k, v in VERSIONS.items()) or not raw.get("groups") or not raw.get("params", {}).get("label_rule_version"):
+            raise SplitError("устаревшее разбиение: пересоздайте разбиение и выполните новый dev")
         folds = [[(list(tr), list(va)) for tr, va in rep] for rep in raw["folds"]]
-        return cls(raw["holdout_ids"], raw["dev_ids"], folds, raw["seed"], raw["params"])
+        return cls(raw["holdout_ids"], raw["dev_ids"], folds, raw["seed"], raw["params"], raw["groups"])
 
     def fingerprint(self) -> str:
         return hashlib.sha256(self._canonical().encode("utf-8")).hexdigest()
 
 
 def _assign_groups(ids: list[str], groups: list[int], strata: list[int], n_folds: int, seed: int) -> dict[str, int]:
-    """Фолд для каждого ID: группа целиком в один фолд, страты распределяются жадно.
-
-    Группы упорядочиваются по ID (независимо от порядка строк), перемешиваются с `seed`, затем
-    сортируются по размеру (крупные первыми). Группа идёт в фолд, где суммарная доля её страт после
-    добавления минимальна; при равенстве — в меньший фолд, затем с меньшим номером.
-    """
-    members: dict[int, list[int]] = {}
-    for row, group in enumerate(groups):
-        members.setdefault(group, []).append(row)
-    if len(members) < n_folds:
-        raise SplitError(f"{len(members)} групп не хватает на {n_folds} фолдов")
-
-    ordered = sorted((sorted(rows, key=lambda r: ids[r]) for rows in members.values()), key=lambda rows: ids[rows[0]])
-    random.Random(seed).shuffle(ordered)
-    ordered.sort(key=len, reverse=True)
-
-    totals = Counter(strata)
-    counts = [Counter() for _ in range(n_folds)]
-    sizes = [0] * n_folds
-    assignment: dict[str, int] = {}
-    for rows in ordered:
-        need = Counter(strata[r] for r in rows)
-
-        def cost(fold: int) -> tuple[float, int, int]:
-            share = sum((counts[fold][s] + c) / totals[s] for s, c in need.items())
-            return share, sizes[fold], fold
-
-        fold = min(range(n_folds), key=cost)
-        counts[fold].update(need)
-        sizes[fold] += len(rows)
-        for r in rows:
-            assignment[ids[r]] = fold
+    if len(set(groups)) < n_folds:
+        raise SplitError(f"число групп недостаточно для {n_folds} фолдов")
+    order = np.argsort(ids)
+    ids = np.asarray(ids)[order]
+    groups = np.asarray(groups)[order]
+    strata = np.asarray(strata)[order]
+    splitter = StratifiedGroupKFold(n_splits=n_folds, shuffle=True, random_state=seed)
+    assignment = {}
+    for fold, (_, val) in enumerate(splitter.split(np.zeros(len(ids)), strata, groups)):
+        assignment.update({str(ids[i]): fold for i in val})
     return assignment
 
 
@@ -100,46 +83,64 @@ def _require_both_classes(labels: dict[str, int], ids: list[str], where: str) ->
 def make_split(
     df: pd.DataFrame,
     groups: np.ndarray,
-    holdout_frac: float = 0.5,
+    holdout_frac: float | None = None,
     n_folds: int = 5,
     n_repeats: int = 3,
     seed: int = DEFAULT_SEED,
     near_dup_threshold: float = DEFAULT_THRESHOLD,
     data_hash: str | None = None,
+    holdout_n_splits: int | None = None,
 ) -> Split:
-    """Отложенная выборка и `n_repeats` повторов `n_folds`-фолдового разбиения dev.
+    """SGKF по класс × banks; независимый RNG выбирает один holdout-фолд.
 
-    `groups[i]` — группа строки `df.iloc[i]` (см. `near_duplicate_groups`); `near_dup_threshold` —
-    порог, с которым они посчитаны, он лишь записывается в `Split.params` (харнесс пересчитывает
-    группы отложенной выборки с тем же порогом). `data_hash` — версия данных, на которой построено
-    разбиение; тоже только записывается в `Split.params` (CLI сверяет её при повторной загрузке).
-    Отложенная выборка — один фолд из
-    `round(1 / holdout_frac)`; повтор r разбивает dev с сидом `seed + 1 + r`.
+    Исходные номера groups сохраняются для downstream-оценки. Порядок строк не влияет
+    на разбиение. Seed не перебирается при отсутствии классов.
     """
     groups = np.asarray(groups)
     if len(groups) != len(df):
         raise ValueError(f"длина groups ({len(groups)}) не равна числу строк ({len(df)})")
     if df["label"].isna().any():
         raise ValueError("в наборе есть строки без метки")
-    if not 0 < holdout_frac <= 0.5:
-        raise SplitError(f"holdout_frac должна быть в (0; 0.5], получено {holdout_frac}")
+    if holdout_frac is not None:
+        if not 0 < holdout_frac <= .5 or not np.isclose(1 / holdout_frac, round(1 / holdout_frac), rtol=0, atol=1e-12):
+            raise SplitError("holdout_frac допускается только как 1/k, k >= 2")
+        legacy = round(1 / holdout_frac)
+        if holdout_n_splits is not None and holdout_n_splits != legacy:
+            raise SplitError("holdout_frac и holdout_n_splits противоречат друг другу")
+        holdout_n_splits = legacy
+    if holdout_n_splits is None:
+        holdout_n_splits = 2
+    if not isinstance(holdout_n_splits, int) or holdout_n_splits < 2:
+        raise SplitError("holdout_n_splits должно быть целым не меньше 2")
     if int(n_folds) != n_folds or n_folds < 2:
         raise SplitError(f"n_folds должно быть целым не меньше 2, получено {n_folds}")
     if int(n_repeats) != n_repeats or n_repeats < 1:
         raise SplitError(f"n_repeats должно быть целым не меньше 1, получено {n_repeats}")
-    n_hold = round(1 / holdout_frac)
+    n_hold = holdout_n_splits
 
     ids = df["id"].astype(str).tolist()
     if len(set(ids)) != len(ids):
         raise ValueError("id обращений не уникальны")
+    # SGKF упорядочивает уникальные номера групп: одного порядка строк недостаточно.
+    # Минимальный стабильный ID задаёт порядок групп независимо от их входных номеров.
+    representatives = {}
+    for record_id, group in zip(ids, groups.tolist()):
+        representatives[group] = min(record_id, representatives.get(group, record_id))
+    canonical = {group: number for number, group in
+                 enumerate(sorted(representatives, key=representatives.get))}
+    groups = np.array([canonical[group] for group in groups.tolist()], dtype=int)
     label = dict(zip(ids, df["label"].astype(int)))
     strata = (df["label"].astype(int) * 2 + df["banks"].astype(int)).tolist()
     gid = dict(zip(ids, groups.tolist()))
     stratum = dict(zip(ids, strata))
+    conflicts = pd.DataFrame({"group": groups, "label": df.label.to_numpy()}).groupby("group").label.nunique()
+    if (conflicts > 1).any():
+        raise SplitError(f"конфликт меток внутри групп: {int((conflicts > 1).sum())} групп; требуется проверка автора")
 
     hold_fold = _assign_groups(ids, groups.tolist(), strata, n_hold, seed)
-    holdout_ids = sorted(i for i in ids if hold_fold[i] == 0)
-    dev_ids = sorted(i for i in ids if hold_fold[i] != 0)
+    selected = int(np.random.default_rng(np.random.SeedSequence([seed, 1729])).integers(n_hold))
+    holdout_ids = sorted(i for i in ids if hold_fold[i] == selected)
+    dev_ids = sorted(i for i in ids if hold_fold[i] != selected)
     _require_both_classes(label, holdout_ids, "отложенная выборка")
 
     folds = []
@@ -155,8 +156,16 @@ def make_split(
             rep_folds.append((train, val))
         folds.append(rep_folds)
 
-    params = {"holdout_frac": holdout_frac, "n_folds": n_folds, "n_repeats": n_repeats,
+    params = {**VERSIONS, "label_rule_version": df.attrs.get("label_rule_version", "provided-labels-v1"),
+              "holdout_n_splits": n_hold, "holdout_frac": 1 / n_hold, "n_folds": n_folds, "n_repeats": n_repeats,
               "near_dup_threshold": near_dup_threshold}
+    def composition(part):
+        return {f"label={cls},banks={bank}": sum(stratum[i] == cls * 2 + bank for i in part)
+                for cls in (0, 1) for bank in (0, 1)}
+
+    params["composition"] = {"holdout": composition(holdout_ids), "dev": composition(dev_ids),
+                             **{f"repeat={r},fold={k},val": composition(va)
+                                for r, rep in enumerate(folds) for k, (_, va) in enumerate(rep)}}
     if data_hash is not None:
         params["data_hash"] = data_hash
-    return Split(holdout_ids, dev_ids, folds, seed, params)
+    return Split(holdout_ids, dev_ids, folds, seed, params, {i: int(gid[i]) for i in sorted(ids)})

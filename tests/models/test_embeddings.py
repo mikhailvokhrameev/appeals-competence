@@ -129,7 +129,10 @@ def test_backend_construction_time_not_charged(tmp_path, monkeypatch):
                 self.backend = CountingBackend()
             return self.backend
 
-    e = SlowBuild("fake", tmp_path)
+    artifact = tmp_path / "artifact"
+    artifact.mkdir()
+    (artifact / "weights").write_bytes(b"synthetic")
+    e = SlowBuild(str(artifact), tmp_path / "cache")
     e.encode(["a", "b"])
     assert e.seconds < 5 and e.charged_seconds < 5
 
@@ -152,4 +155,27 @@ def test_missing_sentence_transformers_gives_clear_error(tmp_path, monkeypatch):
 
     monkeypatch.setitem(sys.modules, "sentence_transformers", None)  # import -> ImportError
     with pytest.raises(ConfigError, match="uv sync --extra embed"):
-        Embedder("m", tmp_path).encode(["a"])
+        from appeals.models.embeddings import _SentenceTransformersBackend
+        _SentenceTransformersBackend("m", 16, 128, None)
+
+
+def test_loaded_backend_cannot_poison_replaced_artifact_cache(tmp_path):
+    from appeals.experiments.protocol import ProtocolError
+    import pytest
+    artifact = tmp_path/'artifact'
+    artifact.mkdir()
+    weights = artifact/'weights'
+    weights.write_text('A')
+    class WeightsBackend:
+        def __init__(self):
+            self.version = weights.read_text()
+        def encode(self, texts):
+            return np.array([[1., 0.] if self.version == 'A' else [0., 1.] for _ in texts])
+    cache = tmp_path/'cache'
+    original = Embedder(str(artifact), cache, backend=WeightsBackend())
+    np.testing.assert_array_equal(original.encode(['old']), [[1., 0.]])
+    weights.write_text('B')
+    with pytest.raises(ProtocolError, match='changed'):
+        original.encode(['new'])
+    fresh = Embedder(str(artifact), cache, backend=WeightsBackend())
+    np.testing.assert_array_equal(fresh.encode(['new']), [[0., 1.]])

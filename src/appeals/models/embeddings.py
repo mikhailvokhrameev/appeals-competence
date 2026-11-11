@@ -73,11 +73,24 @@ class Embedder:
         self.max_length = max_length
         self.device = device
         self.backend = backend
+        from appeals.experiments.protocol import runtime_identity
+        self._cache_runtime = runtime_identity()
+        self._active_fingerprint = None
+        self._backend_fingerprint = self.artifact_fingerprint() if backend is not None else None
         self.seconds = 0.0
         self.charged_seconds = 0.0
 
+    def artifact_fingerprint(self) -> str:
+        from appeals.experiments.protocol import artifact_identity, digest
+        if self.backend is not None and not isinstance(self.backend, _SentenceTransformersBackend):
+            if not Path(self.model_path).exists():
+                return digest({'test_backend': type(self.backend).__qualname__, 'path': self.model_path})
+        return artifact_identity(Path(self.model_path))['fingerprint']
+
     def _key(self, text: str) -> str:
-        return hashlib.sha256(f"{self.model_path}\x00{self.max_length}\x00{text}".encode()).hexdigest()
+        from appeals.experiments.protocol import digest, runtime_identity
+        return digest([self._active_fingerprint or self.artifact_fingerprint(), self._cache_runtime, self.max_length,
+                       self.batch_size, self.device, 'l2_float32', text])
 
     def _path(self, text: str) -> Path:
         return self.cache_dir / f"{self._key(text)}.npz"
@@ -91,6 +104,11 @@ class Embedder:
 
     def encode(self, texts: list[str]) -> np.ndarray:
         """Матрица float32 (n, d), строки — в порядке `texts`, нормированы по L2."""
+        from appeals.experiments.protocol import ProtocolError
+        current = self.artifact_fingerprint()
+        if self.backend is not None and self._backend_fingerprint != current:
+            raise ProtocolError('embedder artifact changed after backend load; create a new instance')
+        self._active_fingerprint = current
         found: dict[str, tuple[np.ndarray, float]] = {}
         misses: list[str] = []
         for t in dict.fromkeys(texts):  # без повторов, в порядке появления
@@ -102,8 +120,13 @@ class Embedder:
                 misses.append(t)
         if misses:
             backend = self._backend()  # загрузка модели — до таймера: в кэш попадает только время вычисления
+            if self.artifact_fingerprint() != current:
+                raise ProtocolError('embedder artifact changed during backend load')
+            self._backend_fingerprint = current
             start = time.perf_counter()
             fresh = _normalise(backend.encode(misses))
+            if self.artifact_fingerprint() != current:
+                raise ProtocolError('embedder artifact changed during inference; cache was not written')
             spent = time.perf_counter() - start
             self.seconds += spent
             self.cache_dir.mkdir(parents=True, exist_ok=True)

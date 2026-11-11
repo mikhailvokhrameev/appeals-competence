@@ -106,3 +106,59 @@ def mcnemar(y, yhat_a, yhat_b) -> dict:
     if b + c == 0:
         return {"b": b, "c": c, "pvalue": 1.0}
     return {"b": b, "c": c, "pvalue": float(binomtest(b, b + c, 0.5).pvalue)}
+
+
+def paired_group_permutation(y, pred_a, pred_b, groups, *, beta, n_permutations, seed):
+    """Two-sided F-beta test under exchangeability of paired independent groups."""
+    from appeals.eval.metrics import binary_metrics
+    y, a, b, groups = map(np.asarray, (y, pred_a, pred_b, groups))
+    if y.ndim != 1 or not len(y) or any(v.shape != y.shape for v in (a, b, groups)):
+        raise ValueError("paired arrays must have the same nonempty shape")
+    if n_permutations < 1 or beta <= 0:
+        raise ValueError("positive beta and permutation budget required")
+    _, inverse = np.unique(groups, return_inverse=True)
+    g = int(inverse.max()) + 1
+    def difference(x, z):
+        return binary_metrics(y, x, beta)['fbeta'] - binary_metrics(y, z, beta)['fbeta']
+    observed = difference(a, b)
+    exact = 2 ** g <= n_permutations
+    draws = 2 ** g if exact else n_permutations
+    rng = np.random.default_rng(seed)
+    # Group-level sufficient counts avoid rescoring every record on every draw.
+    def counts(pred):
+        return np.array([np.bincount(inverse, weights=mask, minlength=g) for mask in
+                         ((y == 1) & (pred == 1), (y == 0) & (pred == 1),
+                          (y == 1) & (pred == 0))]).T
+    ca, cb = counts(a), counts(b)
+    base_a, base_b, delta = ca.sum(axis=0), cb.sum(axis=0), cb - ca
+    def fscore(c):
+        tp, fp, fn = c.T
+        den = (1 + beta**2) * tp + fp + beta**2 * fn
+        return np.divide((1 + beta**2) * tp, den, out=np.zeros_like(tp), where=den > 0)
+    extreme = 0
+    for start in range(0, draws, 2048):
+        size = min(2048, draws - start)
+        if exact:
+            swaps = ((np.arange(start, start + size)[:, None] >> np.arange(g)) & 1)
+        else:
+            swaps = rng.integers(0, 2, (size, g))
+        change = swaps @ delta
+        values = fscore(base_a + change) - fscore(base_b - change)
+        extreme += int(np.sum(np.abs(values) >= abs(observed) - 1e-14))
+    p = extreme / draws if exact else (extreme + 1) / (draws + 1)
+    return dict(difference=observed, pvalue=p, draws=draws, exact=exact,
+                n_groups=g, seed=seed, resolution=1 / (draws if exact else draws + 1),
+                monte_carlo_se=0.0 if exact else float(np.sqrt(p * (1-p) / draws)),
+                null_hypothesis='paired predictions exchangeable within independent groups',
+                metric='fbeta', alternative='two_sided')
+
+
+def holm_adjust(pvalues: dict[str, float], alpha: float) -> dict:
+    """Holm step-down adjustment over the entire prespecified family."""
+    if not 0 < alpha < 1 or any(not np.isfinite(p) or not 0 <= p <= 1 for p in pvalues.values()):
+        raise ValueError("invalid p-values or alpha")
+    result, previous = {}, 0.0
+    for i, (key, p) in enumerate(sorted(pvalues.items(), key=lambda item: item[1])):
+        previous = min(1.0, max(previous, (len(pvalues) - i) * p))
+        result[key] = dict(pvalue=p, adjusted_pvalue=previous, reject=previous <= alpha)
+    return result
