@@ -153,11 +153,7 @@ def test_fractions_use_each_outer_train_and_keep_whole_group_prefixes():
 def test_preflight_reports_every_ineligible_prefix_before_any_fit(settings, monkeypatch):
     from appeals.models import registry
 
-    dev = pd.DataFrame({
-        'id': range(80), 'group': [i//2 for i in range(80)],
-        'label': [0, 1]*40, 'banks': False,
-    })
-
+    dev = _synthetic_llm_frame(80)
     dev.loc[dev.group == 29, 'label'] = 0
 
     def forbidden(*args):
@@ -173,3 +169,77 @@ def test_preflight_reports_every_ineligible_prefix_before_any_fit(settings, monk
         )
     assert 'target_size=9 actual_size=10: inner fold' in str(exc.value)
     assert 'target_size=4' in str(exc.value)
+
+
+def test_duplicate_string_id_in_later_fold_is_rejected_before_fit(settings, monkeypatch):
+    from appeals.models import registry
+
+    dev = _synthetic_llm_frame(32)
+    dev['id'] = dev['id'].astype(object)
+    dev.loc[31, 'id'] = '30'
+    monkeypatch.setattr(registry, 'build', lambda *args: pytest.fail('unexpected fit'))
+    protocol = exp2.GroupedSelectionProtocol([{'method': 'all_cb'}], settings, inner_folds=2)
+    folds = [(range(16), range(16, 24)), (range(16, 32), range(16))]
+    with pytest.raises(ValueError, match='unique IDs'):
+        exp2.learning_curve(dev, outer_folds=folds, train_sizes=('all',),
+                            selection_protocol=protocol)
+
+
+def test_prepared_curve_rejects_a_different_or_modified_protocol(settings, monkeypatch):
+    from appeals.models import registry
+
+    dev = _synthetic_llm_frame(32)
+    protocol = exp2.GroupedSelectionProtocol([{'method': 'all_cb'}], settings, inner_folds=2)
+    replacement = exp2.GroupedSelectionProtocol([{'method': 'all_cb'}], settings, inner_folds=3)
+    prepared = exp2.prepare_learning_curve(
+        dev, outer_folds=[(range(16), range(16, 32))], train_sizes=('all',),
+        selection_protocol=protocol,
+    )
+    monkeypatch.setattr(registry, 'build', lambda *args: pytest.fail('unexpected fit'))
+    with pytest.raises(ValueError, match='prepared protocol'):
+        exp2.evaluate_learning_curve(prepared, selection_protocol=replacement)
+    protocol.candidates[:] = [{'method': 'llm_few', 'k_shot': 8}]
+    with pytest.raises(ValueError, match='prepared protocol'):
+        exp2.evaluate_learning_curve(prepared, selection_protocol=protocol)
+
+
+def _synthetic_llm_frame(size):
+    return pd.DataFrame({
+        'id': list(range(size)), 'group': [i//2 for i in range(size)],
+        'label': [0, 1]*(size//2), 'banks': False, 'category': 'synthetic',
+        'text': [f'synthetic {i}' for i in range(size)],
+    })
+
+
+def test_actual_zero_and_few_shot_share_outer_validation(settings, monkeypatch):
+    from dataclasses import replace
+    from appeals.experiments.nested_cv import build_nested_folds
+    from appeals.models.llm.prompting import LLMPrompt
+
+    dev = _synthetic_llm_frame(128)
+    folds = build_nested_folds(dev, seed=42)[:2]
+    expected = [tuple(dev.iloc[fold['val_idx']].id.astype(str)) for fold in folds]
+    held_out = set(expected)
+    seen = {'llm_zero': [], 'llm_few': []}
+    predict_proba = LLMPrompt.predict_proba
+
+    def record(self, texts, meta):
+        ids = tuple(meta.id)
+        if ids in held_out:
+            assert set(texts).isdisjoint(self.examples_texts)
+            assert len(self.examples) == self.k_shot
+            seen[self.name].append(ids)
+        return predict_proba(self, texts, meta)
+
+    monkeypatch.setattr(LLMPrompt, 'predict_proba', record)
+    fake_settings = replace(settings, fake_backends=True)
+    for candidates in (
+        [{'method': 'llm_zero'}],
+        [{'method': 'llm_few', 'k_shot': k} for k in (2, 4, 8)],
+    ):
+        protocol = exp2.GroupedSelectionProtocol(candidates, fake_settings)
+        out = exp2.learning_curve(dev, outer_folds=folds,
+                                 train_sizes=exp2.fractional_train_sizes,
+                                 selection_protocol=protocol, k_values=(2, 4, 8))
+        assert len(out) == 8
+    assert seen['llm_zero'] == seen['llm_few'] == [ids for ids in expected for _ in range(4)]

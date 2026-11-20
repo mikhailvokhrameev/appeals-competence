@@ -1,4 +1,6 @@
 """Paired outer evaluation on a dev-only frame; no holdout loader or split accepted."""
+from copy import deepcopy
+from dataclasses import dataclass, field
 from numbers import Integral
 import numpy as np
 import pandas as pd
@@ -8,6 +10,13 @@ from appeals.eval.metrics import binary_metrics
 def fractional_train_sizes(n_train: int) -> tuple[int | str, ...]:
     """Return the three ceiling targets and the full training subset."""
     return tuple((n_train * numerator + 3) // 4 for numerator in (1, 2, 3)) + ('all',)
+
+
+@dataclass(frozen=True)
+class _PreparedCurve:
+    parts: tuple = field(repr=False)
+    protocol: object = field(repr=False)
+    configuration: tuple | None = field(repr=False)
 
 
 def prepare_learning_curve(dev, *, outer_folds, train_sizes, selection_protocol,
@@ -23,7 +32,15 @@ def prepare_learning_curve(dev, *, outer_folds, train_sizes, selection_protocol,
         raise ValueError('nonempty labeled grouped dev required')
 
     grouped = isinstance(selection_protocol, GroupedSelectionProtocol)
-    specs = validate_candidates(selection_protocol.candidates) if grouped else ()
+    configuration = None
+    specs = ()
+    if grouped:
+        if not {'id', 'banks', 'category', 'text'} <= set(dev):
+            raise ValueError('id, banks, category and text columns are required')
+        if dev.id.isna().any() or dev.id.astype(str).duplicated().any():
+            raise ValueError('learning curve requires unique IDs after string conversion')
+        configuration = deepcopy(selection_protocol._configuration())
+        specs = validate_candidates(selection_protocol.candidates)
     if not callable(train_sizes):
         train_sizes = tuple(train_sizes)
     prepared = []
@@ -86,17 +103,21 @@ def prepare_learning_curve(dev, *, outer_folds, train_sizes, selection_protocol,
             prepared.append((base, subset, val, folds))
     if failures:
         raise ValueError('ineligible learning curve sizes:\n' + '\n'.join(failures))
-    return prepared
+    return _PreparedCurve(tuple(prepared), selection_protocol, configuration)
 
 
 def evaluate_learning_curve(prepared, *, selection_protocol, beta=.5):
     """Evaluate the same prepared training and validation parts for each method."""
+    grouped = isinstance(selection_protocol, GroupedSelectionProtocol)
+    configuration = selection_protocol._configuration() if grouped else None
+    if selection_protocol is not prepared.protocol or configuration != prepared.configuration:
+        raise ValueError('learning curve requires the prepared protocol without configuration changes')
     rows = []
-    for base, subset, val, folds in prepared:
+    for base, subset, val, folds in prepared.parts:
         if subset is None:
             rows.append(base.copy())
             continue
-        if isinstance(selection_protocol, GroupedSelectionProtocol):
+        if grouped:
             frozen = selection_protocol(subset.copy(), folds=folds)
         else:
             frozen = selection_protocol(subset.copy())
@@ -131,14 +152,16 @@ class GroupedSelectionProtocol:
     No holdout reservation, artifact freeze or loader is involved.
     """
     def __init__(self, candidates, settings, *, inner_folds=5, seed=42, beta=.5):
-        import copy
         if not candidates or type(inner_folds) is not int or inner_folds<2:
             raise ValueError('finite candidates and at least two inner folds required')
-        self.candidates=copy.deepcopy(candidates)
+        self.candidates=deepcopy(candidates)
         self.settings=settings
         self.inner_folds=inner_folds
         self.seed=seed
         self.beta=beta
+
+    def _configuration(self):
+        return self.candidates, self.settings, self.inner_folds, self.seed, self.beta
 
     def __call__(self, train, *, folds=None):
         import json
