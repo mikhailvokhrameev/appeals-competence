@@ -1,4 +1,4 @@
-# Preliminary finite research proposal; NOT author approval; CLI gate is not yet implemented.
+# Research execution requires explicit author admission and numerical stage_limits.
 protocol_version: 2026-11-09.16D.proposal2
 status: proposal_pending_author_16L
 execution_admitted: false
@@ -28,13 +28,9 @@ search:
   strategy: exhaustive_finite_proposal
   budget:
     max_candidates_per_method: 30
-    max_logical_llm_calls: 331776
-    max_tokens: 5457051648
     max_input_tokens_per_call: 16384
     max_output_tokens_per_call: 64
     capacity_max_records: 512
-    max_lr_fits: 720
-    max_policy_optimizations: 1116
     on_exceed: do_not_start_or_abort_without_claiming_completed_search
   rationale: Log-spaced C across four orders; unweighted versus balanced; small even few-shot sizes. Resource envelope
     is a proposal, not data evidence.
@@ -162,7 +158,7 @@ methods:
       max_tokens: 64
       seed: 20261022
       prompt: experiments/prompts/classify_v1.md
-      parser_version: 4e4bad429ba2bc51c5a240f5b29d248c43f596f005e8889703ad36a25e3d1ea1
+      parser_version: ac9d425c72cc6a0ed1fe8f52f0b2fda3858ab4488c04295309b9d8e5065aca0d
       render_version: 2
   llm_verify:
     candidates:
@@ -187,7 +183,7 @@ methods:
       max_tokens: 64
       seed: 20261022
       prompt: experiments/prompts/verify_v1.md
-      parser_version: 4e4bad429ba2bc51c5a240f5b29d248c43f596f005e8889703ad36a25e3d1ea1
+      parser_version: ac9d425c72cc6a0ed1fe8f52f0b2fda3858ab4488c04295309b9d8e5065aca0d
       render_version: 2
   llm_few:
     candidates:
@@ -216,7 +212,7 @@ methods:
       max_tokens: 64
       seed: 20261022
       prompt: experiments/prompts/classify_v1.md
-      parser_version: 4e4bad429ba2bc51c5a240f5b29d248c43f596f005e8889703ad36a25e3d1ea1
+      parser_version: ac9d425c72cc6a0ed1fe8f52f0b2fda3858ab4488c04295309b9d8e5065aca0d
       render_version: 2
       selection_policy: seeded_equal_classes_without_replacement_train_only
   cascade:
@@ -434,3 +430,6 @@ synthetic_budget:
     max_tokens: 82240000000
     max_network_attempts: 25000000
   holdout: *fake_budget
+  curve: *fake_budget
+  exp3: *fake_budget
+stage_limits: {}

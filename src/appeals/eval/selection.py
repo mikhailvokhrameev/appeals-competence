@@ -50,17 +50,21 @@ def select_method(candidates, df, split, settings, beta=0.5, *, dataset_hash=Non
     never a search dimension. Real execution requires the author admission gate.
     """
     specs = validate_candidates(candidates)
-    results = [run_dev(spec, df, split, settings, beta, freeze_final=False, dataset_hash=dataset_hash)
-               for spec in specs]
+    from appeals.experiments.execution import at, candidate_path, planned
+    results = []
+    for spec in specs:
+        with at(candidate_path(spec, winner=False)):
+            results.append(run_dev(spec, df, split, settings, beta, freeze_final=False, dataset_hash=dataset_hash))
     def key(result):
         return (-result.dev_metrics['fbeta'], result.cost.llm_calls,
                 result.cost.tokens_in + result.cost.tokens_out,
                 json.dumps(result.selected_spec, sort_keys=True, ensure_ascii=False, default=str))
-    chosen = min(results, key=key)
+    chosen = planned("select", "select", len(split.dev_ids), min, results, key=key)
     cost = CostLog()
     for result in results:
         cost.add(result.cost)
-    finalize_dev(chosen.selected_spec, chosen, df, split, settings, beta, dataset_hash=dataset_hash)
+    with at(candidate_path(chosen.selected_spec, winner=True)):
+        finalize_dev(chosen.selected_spec, chosen, df, split, settings, beta, dataset_hash=dataset_hash)
     return SelectionResult(chosen.selected_spec, results, chosen.threshold,
                            chosen.dev_metrics['fbeta'], cost,
                            'max Fbeta; min logical LLM calls; min tokens; canonical specification', chosen)

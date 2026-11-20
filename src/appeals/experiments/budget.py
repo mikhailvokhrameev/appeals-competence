@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from appeals.models import registry
+from appeals.experiments.execution import BudgetError, index_graph
 
 METRICS = ('lr_fits', 'policy_optimizations', 'logical_llm_calls', 'tokens', 'network_attempts')
 
@@ -12,9 +13,9 @@ _context = ContextVar("research_request_context", default=None)
 
 
 @contextmanager
-def request_context(*, max_input_tokens, context_window, count_tokens):
+def request_context(*, max_input_tokens, context_window, count_tokens, stage="research", calls=None):
     """Bind a verified prompt counter to this execution, including cache hits."""
-    token = _context.set((max_input_tokens, context_window, count_tokens))
+    token = _context.set((max_input_tokens, context_window, count_tokens, stage, [calls]))
     try:
         yield
     finally:
@@ -22,16 +23,93 @@ def request_context(*, max_input_tokens, context_window, count_tokens):
 
 
 def check_request_context(messages, max_output):
+    from appeals.experiments.execution import charge_logical_request
+    charge_logical_request()
     bound = _context.get()
     if bound is None:
         return
-    max_input, window, counter = bound
+    max_input, window, counter, stage, remaining = bound
     if (not callable(counter) or type(max_input) is not int or type(window) is not int
             or type(max_output) is not int or not 1 <= max_output <= 64):
-        raise ValueError("missing verified context budget")
+        raise BudgetError(f"{stage}: missing verified context budget")
     size = counter(messages)
     if type(size) is not int or size < 0 or size > max_input or size + max_output > window:
-        raise ValueError("request exceeds context budget")
+        raise BudgetError(f"{stage}: request exceeds context budget (input limit {max_input}, window {window})")
+    if remaining[0] is not None:
+        if remaining[0] <= 0:
+            raise BudgetError(f"{stage}: logical request limit exhausted")
+        remaining[0] -= 1
+
+
+def require_probe_admission(*, live):
+    from appeals.experiments.execution import active_operation
+    node = active_operation()
+    if live and (node is None or node["operation"] != "technical_probe"):
+        raise BudgetError("probes: live transport requires an admitted probe graph")
+    guard = _context.get()
+    if (live or guard is not None) and (guard is None or guard[3] != "probes" or guard[4][0] is None):
+        raise BudgetError("probes: explicit request budget and verified context required")
+
+
+def stage_request_context(protocol, settings, stage, calls=None):
+    maximum = protocol.get("search", {}).get("budget", {}).get("max_input_tokens_per_call")
+    return request_context(
+        max_input_tokens=maximum, context_window=maximum + 64 if type(maximum) is int else None,
+        count_tokens=(lambda messages: sum(len(m["content"].split()) for m in messages))
+                     if settings.fake_backends else None, stage=stage, calls=calls)
+
+
+def stage_graph(protocol, folds, *, stage, settings, **inputs):
+    limits = protocol.get("synthetic_budget" if settings.fake_backends else "stage_limits", {}).get(stage)
+    maximum = protocol.get("search", {}).get("budget", {}).get("max_input_tokens_per_call")
+    try:
+        nodes = build_execution_graph({**inputs, "max_input_tokens_per_call": maximum}, folds, stage=stage)
+        index = index_graph(nodes)
+        if stage in {"curve", "nested", "dev"}:
+            for method, grid in inputs["grids"].items():
+                for j in range(len(folds)):
+                    root = f"{stage}/{method}/{j}"
+                    required = [root]
+                    if method == "cascade" and stage != "curve":
+                        required.extend([root + "/first_stage_spec", root + "/second_stage_spec"])
+                    if any(key not in index for key in required):
+                        raise BudgetError("incomplete outer selection schedule")
+                if stage == "dev" and f"dev/{method}/freeze" not in index:
+                    raise BudgetError("missing final selection and freeze")
+        if any(n["logical_calls_bound"] and n["tokens_bound"] != n["logical_calls_bound"] * (maximum + 64)
+               for n in nodes):
+            raise BudgetError("inconsistent token budget")
+        estimate = summarize_budget(nodes)
+        validate_budget(estimate, limits)
+        if not settings.fake_backends:
+            if protocol.get("execution_admitted") is not True:
+                raise BudgetError("author admission required")
+            if estimate["logical_llm_calls"]:
+                raise BudgetError("verified token counter required before real LLM calls")
+    except ValueError as exc:
+        raise BudgetError(f"{stage}: {exc}") from exc
+    return nodes
+
+
+def stage_runner(nodes, *, protocol, settings, stage, root):
+    """Retain per-stage request and operation balances across interleaved rows."""
+    from contextvars import copy_context
+    from appeals.experiments.execution import execute_job
+    with execute_job(index_graph(nodes), {"key": root}), stage_request_context(
+            protocol, settings, stage, calls=summarize_budget(nodes)["logical_llm_calls"]):
+        context = copy_context()
+    return context.run
+
+
+def run_technical_probes(protocol, *, settings, probes, request):
+    """Issue the declared synthetic probe requests under a separate stage."""
+    from appeals.experiments.execution import planned
+    nodes = stage_graph(protocol, [], stage="probes", settings=settings, probes=probes)
+    run = stage_runner(nodes, protocol=protocol, settings=settings, stage="probes", root="probe")
+    def repeat(spec):
+        return [request(spec) for _ in range(spec["requests"])]
+    return [run(planned, str(i), "technical_probe", node["n_records"], repeat, node["resolved_spec"])
+            for i, node in enumerate(nodes)]
 
 
 def _children(spec):
@@ -77,6 +155,8 @@ def build_execution_graph(protocol: dict, folds: list[dict], *, stage: str) -> l
         calls = 0
         if spec['method'] in {'llm_zero', 'llm_verify', 'llm_few'}:
             mode = spec.get('scoring', spec.get('scoring_mode'))
+            if mode is None and protocol.get('synthetic_auto_scoring'):
+                mode = 'votes'  # FakeLLM auto mode takes at most n_runs calls.
             if mode not in {'votes', 'label_logprobs'} or spec['max_tokens'] > 64:
                 raise ValueError('budget requires explicit scoring and at most 64 output tokens')
             runs = spec['n_runs'] if mode == 'votes' else 1
@@ -146,6 +226,11 @@ def build_execution_graph(protocol: dict, folds: list[dict], *, stage: str) -> l
                 raise ValueError('exp3 requires selected spec and declared scenarios')
             for j, _ in enumerate(protocol['scenarios'][name]):
                 add(f'exp3/{name}/{j}', 'policy_optimization', protocol['n_dev'], grid[0])
+            if 'n_holdout' in protocol and _children(grid[0]):
+                # Additional calls are the subset of stage-two requests that the
+                # binary policy skipped. Bound the union independently for exp3.
+                predict(f'exp3/{name}/additional-second', _children(grid[0])[1],
+                        protocol['n_holdout'], [], None)
             continue
         if stage == 'holdout':
             if len(grid) != 1:

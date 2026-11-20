@@ -106,22 +106,72 @@ def prepare_learning_curve(dev, *, outer_folds, train_sizes, selection_protocol,
     return _PreparedCurve(tuple(prepared), selection_protocol, configuration)
 
 
-def evaluate_learning_curve(prepared, *, selection_protocol, beta=.5):
-    """Evaluate the same prepared training and validation parts for each method."""
+def _check_prepared(prepared, selection_protocol):
     grouped = isinstance(selection_protocol, GroupedSelectionProtocol)
     configuration = selection_protocol._configuration() if grouped else None
     if selection_protocol is not prepared.protocol or configuration != prepared.configuration:
         raise ValueError('learning curve requires the prepared protocol without configuration changes')
+
+
+def evaluate_learning_curves(prepared_curves, *, protocol, beta=.5):
+    """Admit every method and prefix together before fitting the first model."""
+    from collections import Counter
+    from appeals.experiments.budget import METRICS, stage_graph, stage_request_context, summarize_budget, validate_budget
+    from appeals.experiments.execution import BudgetError, index_graph
+    prepared_curves = list(prepared_curves)
+    if not prepared_curves:
+        raise BudgetError("curve: at least one prepared method required")
+    estimates = Counter(dict.fromkeys(METRICS, 0))
+    work = []
+    settings = prepared_curves[0].protocol.settings
+    for prepared in prepared_curves:
+        selection = prepared.protocol
+        _check_prepared(prepared, selection)
+        if not isinstance(selection, GroupedSelectionProtocol) or selection.settings != settings:
+            raise BudgetError("curve: shared execution settings required")
+        folds = [dict(inner_folds=inner, train_idx=range(len(subset)), val_idx=range(len(val)))
+                 for _, subset, val, inner in prepared.parts if subset is not None]
+        name = selection.candidates[0]["method"]
+        nodes = stage_graph(protocol, folds, stage="curve", settings=settings,
+                            grids={name: selection.candidates}, synthetic_auto_scoring=settings.fake_backends) if folds else []
+        estimates.update(summarize_budget(nodes))
+        work.append((prepared, index_graph(nodes), [n for n in nodes if n['operation'] == 'outer_selection']))
+    limits = protocol.get('synthetic_budget' if settings.fake_backends else 'stage_limits', {}).get('curve')
+    try:
+        validate_budget(estimates, limits)
+    except ValueError as exc:
+        raise BudgetError(f"curve: {exc}") from exc
+    with stage_request_context(protocol, settings, "curve", calls=estimates["logical_llm_calls"]):
+        return [_evaluate_prepared(prepared, selection_protocol=prepared.protocol, beta=beta,
+                                   index=index, jobs=jobs) for prepared, index, jobs in work]
+
+
+def evaluate_learning_curve(prepared, *, selection_protocol, beta=.5, protocol=None):
+    _check_prepared(prepared, selection_protocol)
+    if isinstance(selection_protocol, GroupedSelectionProtocol):
+        if protocol is None:
+            from appeals.models.keywords import REPO_ROOT
+            import yaml
+            protocol = yaml.safe_load((REPO_ROOT / 'experiments/configs/protocol.yaml').read_text())
+        return evaluate_learning_curves([prepared], protocol=protocol, beta=beta)[0]
+    return _evaluate_prepared(prepared, selection_protocol=selection_protocol, beta=beta)
+
+
+def _evaluate_prepared(prepared, *, selection_protocol, beta, index=None, jobs=()):
+    from appeals.experiments.execution import execute_job
+    grouped = isinstance(selection_protocol, GroupedSelectionProtocol)
+    jobs = iter(jobs)
     rows = []
     for base, subset, val, folds in prepared.parts:
         if subset is None:
             rows.append(base.copy())
             continue
-        if grouped:
-            frozen = selection_protocol(subset.copy(), folds=folds)
-        else:
-            frozen = selection_protocol(subset.copy())
-        predictions = np.asarray(frozen.predict(val.copy()))
+        with execute_job(index, next(jobs) if grouped else None):
+            if grouped:
+                frozen = selection_protocol(subset.copy(), folds=folds)
+            else:
+                frozen = selection_protocol(subset.copy())
+            predictions = np.asarray(frozen.predict(val.copy()))
         if predictions.shape != (len(val),) or not np.isin(predictions, [0, 1]).all():
             raise ValueError('frozen procedure must return binary predictions')
         rows.append({**base, 'status': 'evaluated',
@@ -130,7 +180,7 @@ def evaluate_learning_curve(prepared, *, selection_protocol, beta=.5):
 
 
 def learning_curve(dev, *, outer_folds, train_sizes, selection_protocol,
-                   stage='dev', seed=42, beta=.5, k_values=()):
+                   stage='dev', seed=42, beta=.5, k_values=(), protocol=None):
     """Evaluate inner selection on whole-group prefixes of paired outer folds.
 
     Supply integer sizes or a callable returning sizes for each outer train length.
@@ -140,7 +190,7 @@ def learning_curve(dev, *, outer_folds, train_sizes, selection_protocol,
         dev, outer_folds=outer_folds, train_sizes=train_sizes,
         selection_protocol=selection_protocol, stage=stage, seed=seed, k_values=k_values,
     )
-    return evaluate_learning_curve(prepared, selection_protocol=selection_protocol, beta=beta)
+    return evaluate_learning_curve(prepared, selection_protocol=selection_protocol, beta=beta, protocol=protocol)
 
 
 class GroupedSelectionProtocol:
@@ -180,12 +230,17 @@ class GroupedSelectionProtocol:
             folds = build_inner_folds(train, inner_folds=self.inner_folds, seed=self.seed)
         id_folds = [(ids[tr].tolist(), ids[va].tolist()) for tr, va in folds]
         split=Split([],ids.tolist(),[id_folds],self.seed,groups=dict(zip(ids,train.group)))
-        results=[run_dev(spec,train,split,self.settings,self.beta,freeze_final=False)
-                 for spec in candidates]
-        winner=min(results,key=lambda r:(-r.dev_metrics['fbeta'],r.cost.llm_calls,
-            r.cost.tokens_in+r.cost.tokens_out,json.dumps(r.selected_spec,sort_keys=True,ensure_ascii=False,default=str)))
-        model=registry.build(winner.selected_spec,self.settings)
-        model.fit(*_part(_indexed(train,split),split.dev_ids))
+        from appeals.experiments.execution import at, candidate_path, planned, train_model
+        results = []
+        for spec in candidates:
+            with at(candidate_path(spec, winner=False)):
+                results.append(run_dev(spec, train, split, self.settings, self.beta, freeze_final=False))
+        winner = planned("select", "select", len(train), min, results,
+                         key=lambda r: (-r.dev_metrics['fbeta'], r.cost.llm_calls,
+                                        r.cost.tokens_in+r.cost.tokens_out,
+                                        json.dumps(r.selected_spec, sort_keys=True, ensure_ascii=False, default=str)))
+        branch = candidate_path(winner.selected_spec, winner=True)
+        model = train_model(branch + '/refit', winner.selected_spec, self.settings, _part(_indexed(train, split),split.dev_ids))
         threshold=winner.threshold
         class FrozenPredictor:
             selected_spec = winner.selected_spec
@@ -193,7 +248,7 @@ class GroupedSelectionProtocol:
                 val=val.copy();val['id']=val.id.astype(str)
                 texts=val.text.astype(str).tolist()
                 meta=val[['id','banks','category','group']].reset_index(drop=True)
-                scores=_predict(model,texts,meta)
+                scores=planned(branch + '/val', 'predict', len(texts), _predict, model, texts, meta)
                 _require_finite(scores, 'outer validation')
                 _validate_decisions(scores, winner.score_kind)
                 return scores.astype(int) if threshold is None else scores>=threshold

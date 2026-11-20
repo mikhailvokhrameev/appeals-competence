@@ -202,12 +202,15 @@ def run_dev(method_spec: dict, df: pd.DataFrame, split: Split, settings: Setting
     by_id = _indexed(df, split, dev_only=dataset_hash is not None)
     rows, cost, method, stages = [], CostLog(), None, None
     reference_frozen = None
+    from appeals.experiments.execution import planned, train_model
+    fold_number = 0
     for rep, rep_folds in enumerate(split.folds):
         for train_ids, val_ids in rep_folds:
-            method = registry.build(method_spec, settings)
-            method.fit(*_part(by_id, train_ids))
+            fold_key = f'fold-{fold_number}'
+            fold_number += 1
+            method = train_model(fold_key + '/fit', method_spec, settings, _part(by_id, train_ids))
             texts, _, meta = _part(by_id, val_ids)
-            scores = _predict(method, texts, meta)
+            scores = planned(fold_key + "/val", "predict", len(texts), _predict, method, texts, meta)
             frozen = _score_contract(method.frozen_state(), method_spec)
             if reference_frozen is not None and _frozen_mismatch(reference_frozen, frozen):
                 raise HarnessError('замороженные параметры изменились между фолдами dev; повторите прогон')
@@ -335,7 +338,7 @@ def _restore_accounting(model, cost):
         raise HarnessError('unsupported frozen cost accounting')
 
 
-def _fit_three_way_policies(model, dev, df, split, scenarios):
+def _fit_three_way_policies(model, dev, df, split, scenarios, *, execute=None):
     """Train only the added policies from saved train-OOF scores."""
     policies=[]
     if scenarios:
@@ -347,8 +350,14 @@ def _fit_three_way_policies(model, dev, df, split, scenarios):
         else:
             stage_scores=dev.oof.groupby('id').score.mean().loc[split.dev_ids].to_numpy()
             score_kind=dev.score_kind
-        policies=[fit_three_way(train_y,stage_scores,score_kind=score_kind,**scenario).to_dict()
-                  for scenario in scenarios]
+        from appeals.experiments.execution import planned
+        for j, scenario in enumerate(scenarios):
+            if execute is None:
+                policy = fit_three_way(train_y, stage_scores, score_kind=score_kind, **scenario)
+            else:
+                policy = execute(planned, str(j), "policy_optimization", len(train_y), fit_three_way,
+                                 train_y, stage_scores, score_kind=score_kind, **scenario)
+            policies.append(policy.to_dict())
     return policies
 
 
@@ -365,8 +374,9 @@ def finalize_dev(spec, dev, df, split, settings, beta, n_boot=2000, *, three_way
             raise HarnessError('bound research context requires bind_three_way_policies; refinalize rejected')
     selected = _resolve_band(spec, dev)
     identity = _private_identity(selected, settings)
-    model = registry.build(selected, settings)
-    model.fit(*_part(_indexed(df, split, dev_only=dataset_hash is not None), split.dev_ids))
+    from appeals.experiments.execution import train_model
+    model = train_model('refit', selected, settings,
+                        _part(_indexed(df, split, dev_only=dataset_hash is not None), split.dev_ids))
     final_frozen = _score_contract(model.frozen_state(), selected)
     if _frozen_mismatch(dev.frozen, final_frozen):
         raise HarnessError("final state differs from dev contract; repeat dev")
@@ -403,8 +413,16 @@ def bind_three_way_policies(spec, dev, df, split, settings, scenarios, *, lock_d
         raise HarnessError('cannot change frozen evaluation while adding policies')
     # Restore the already frozen binary model, retaining its exact artifact and
     # research/search context. Adding outcomes must not refit/reselect the model.
+    declared = seal['config'].get('experiment', {}).get('declared_protocol')
+    execute = None
+    if declared is not None:
+        from appeals.experiments.budget import stage_graph, stage_runner
+        nodes = stage_graph(declared, [], stage="exp3", settings=settings,
+                    grids={spec["method"]: [dev.selected_spec]}, n_dev=len(split.dev_ids),
+                    n_holdout=len(split.holdout_ids), scenarios={spec["method"]: scenarios})
+        execute = stage_runner(nodes, protocol=declared, settings=settings, stage="exp3", root="exp3/" + spec["method"])
     model=_restore_final(spec,dev,df,split,settings)
-    policies=_fit_three_way_policies(model,dev,df,split,scenarios)
+    policies=_fit_three_way_policies(model,dev,df,split,scenarios,execute=execute)
     extended=freeze_protocol({**seal['config'],'scenarios':list(scenarios)},
                             {**seal['selection'],'three_way':policies},seal['artifacts'])
     directory=old.parent/extended['protocol_hash']
@@ -675,15 +693,29 @@ def prepare_holdout(
 
     method = _restore_final(method_spec, dev, df, split, settings)
     frozen = _score_contract(method.frozen_state(), method_spec)
+    from appeals.experiments.exp3 import ThreeWayPolicy, predict_frozen_three_way, routing_counts
+    seal_directory=Path(dev.final_state['directory'])
+    seal=json.loads((seal_directory/'protocol.json').read_text())
+    policies=[ThreeWayPolicy(**raw) for raw in seal['selection'].get('three_way',[])]
+    from appeals.experiments.execution import planned
+    def direct(function, *args, **kwargs):
+        return function(*args, **kwargs)
+    binary_execute = extra_execute = direct
+    declared = seal['config'].get('experiment', {}).get('declared_protocol')
+    if declared is not None and seal['config']['experiment'].get('selection_space'):
+        from appeals.experiments.budget import stage_graph, stage_runner
+        inputs = dict(grids={name: [dev.selected_spec]}, n_holdout=len(split.holdout_ids))
+        nodes = stage_graph(declared, [], stage="holdout", settings=settings, **inputs)
+        binary_execute = stage_runner(nodes, protocol=declared, settings=settings, stage="holdout", root="holdout")
+        if policies:
+            nodes = stage_graph(declared, [], stage="exp3", settings=settings, **inputs,
+                                n_dev=len(split.dev_ids), scenarios={name: seal["config"]["scenarios"]})
+            extra_execute = stage_runner(nodes, protocol=declared, settings=settings, stage="exp3", root="exp3/" + name)
     target_dir = Path(lock_dir) / "reservations" / name
     try:
         reservation = reserve_holdout(dev.final_state['protocol_hash'], dhash, fingerprint, target_dir, force=force, recover_saved=recover_saved)
     except ProtocolError as exc:
         raise HoldoutLockedError(str(exc)) from None
-    from appeals.experiments.exp3 import ThreeWayPolicy, predict_frozen_three_way, routing_counts
-    seal_directory=Path(dev.final_state['directory'])
-    seal=json.loads((seal_directory/'protocol.json').read_text())
-    policies=[ThreeWayPolicy(**raw) for raw in seal['selection'].get('three_way',[])]
     binding={'protocol_hash':dev.final_state['protocol_hash'],'data_hash':dhash,
              'split_hash':fingerprint,'snapshot_sha256':seal['artifacts']['snapshot_sha256'],
              'row_ids':list(split.holdout_ids)}
@@ -723,11 +755,12 @@ def prepare_holdout(
             raise HarnessError('saved predictions checkpoint is incomplete; recovery cannot predict')
         for index in range(len(saved), len(texts)):
             row_calls_before=method.cost.llm_calls
-            value = _predict(method, texts[index:index+1], meta.iloc[index:index+1])
+            value = binary_execute(planned, name, "predict", 1, _predict, method,
+                                   texts[index:index+1], meta.iloc[index:index+1])
             _require_finite(value, "на отложенной выборке")
             _validate_decisions(value, frozen['score_kind'])
             if policies:
-                row=predict_frozen_three_way(method,texts[index:index+1],meta.iloc[index:index+1],
+                row=extra_execute(predict_frozen_three_way, method,texts[index:index+1],meta.iloc[index:index+1],
                                              policies,binary_scores=value)[0]
                 row['label']=int(y[index])
                 row['llm_calls']=method.cost.llm_calls-row_calls_before

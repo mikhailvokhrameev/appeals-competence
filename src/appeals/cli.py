@@ -78,6 +78,8 @@ SPLIT_KEYS = ("holdout_frac", "holdout_n_splits", "n_folds", "n_repeats", "near_
 # LLM-ошибки — только код статуса, без тела ответа провайдера (вывод прогона попадает в журнал в git).
 from appeals.experiments.protocol import ProtocolError
 
+from appeals.experiments.execution import BudgetError
+
 CLEAN_ERRORS = (ProtocolError, ConfigError, DataValidationError, SplitError, HarnessError, RawLeakError, UnknownMethodError,
                 LLMConfigError, LLMUnavailableError)
 
@@ -212,16 +214,8 @@ def _synthetic_artifacts(value):
 
 
 def _research_budget(protocol, folds, *, stage, settings, **inputs):
-    from appeals.experiments.budget import build_execution_graph, summarize_budget, validate_budget
-    limits = protocol.get("synthetic_budget" if settings.fake_backends else "stage_limits", {}).get(stage)
-    input_limit = protocol.get("search", {}).get("budget", {}).get("max_input_tokens_per_call")
-    graph = build_execution_graph({**inputs, "max_input_tokens_per_call": input_limit},
-                                  folds, stage=stage)
-    estimate = summarize_budget(graph)
-    validate_budget(estimate, limits)
-    if estimate["logical_llm_calls"] and not settings.fake_backends:
-        raise ConfigError("research LLM execution requires a verified pre-transport context token counter")
-    return graph
+    from appeals.experiments.budget import stage_graph
+    return stage_graph(protocol, folds, stage=stage, settings=settings, **inputs)
 
 
 def _prepare_research_dev(cfg, df, split, settings):
@@ -249,13 +243,17 @@ def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, *,
     selection = None
     if research is not None:
         from appeals.experiments.nested_cv import evaluate_nested
+        from appeals.experiments.execution import execute_job, index_graph
         folds, graph = research
+        index = index_graph(graph)
         jobs = [n for n in graph if n.get("method") == spec["method"]]
         candidates = next(n["resolved_spec"] for n in jobs if n["operation"] == "final_selection")
-        outer = evaluate_nested(df, folds=folds, candidates=candidates, settings=settings, beta=beta, jobs=jobs)
+        outer = evaluate_nested(df, folds=folds, candidates=candidates, settings=settings, beta=beta, jobs=jobs, index=index)
         from appeals.experiments.protocol import atomic_bytes
         atomic_bytes(run_dir / "nested_cv.json", outer.to_json(orient="records", force_ascii=False).encode())
-        selection = select_method(candidates, df, split, settings, beta, dataset_hash=df_hash)
+        final_job = next(n for n in jobs if n["operation"] == "final_selection")
+        with execute_job(index, final_job):
+            selection = select_method(candidates, df, split, settings, beta, dataset_hash=df_hash)
         dev = selection.dev
     elif "candidates" in spec:
         base = {k: v for k, v in spec.items() if k != "candidates"}
@@ -400,7 +398,7 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
             # The binary holdout graph already budgets stage two on all rows.
             # The actual union route requests each missing stage score once.
             _research_budget(protocol, [], stage="exp3", settings=settings,
-                             grids=policy_grids, n_dev=len(split.dev_ids), scenarios=scenarios)
+                             grids=policy_grids, n_dev=len(split.dev_ids), n_holdout=len(split.holdout_ids), scenarios=scenarios)
         _research_budget(protocol, [], stage="holdout", settings=settings,
                          grids={spec["method"]: [dev.selected_spec] for spec, dev, *_ in items},
                          n_holdout=len(split.holdout_ids))
@@ -453,18 +451,11 @@ def _run(args: argparse.Namespace) -> None:
         if protocol.get("execution_admitted") is not True:
             raise ConfigError("research protocol requires author confirmation before real execution")
     from contextlib import nullcontext
-    from appeals.experiments.budget import request_context
+    from appeals.experiments.budget import stage_request_context
     guard = nullcontext()
     if cfg.get("selection_space"):
         protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
-        input_limit = protocol.get("search", {}).get("budget", {}).get("max_input_tokens_per_call")
-        # FakeLLM reports whitespace tokens in the user message. Count every role
-        # conservatively; a real deployment needs its exact tokenizer and template.
-        guard = request_context(
-            max_input_tokens=input_limit,
-            context_window=(input_limit + 64 if type(input_limit) is int else None),
-            count_tokens=(lambda messages: sum(len(m["content"].split()) for m in messages))
-                         if settings.fake_backends else None)
+        guard = stage_request_context(protocol, settings, args.stage)
     with guard:
         _run_config(args, cfg, settings, synthetic, results_dir)
 
@@ -502,6 +493,8 @@ def _run_config(args, cfg, settings, synthetic, results_dir):
             try:
                 _dev(cfg, spec, dev_frame, split, settings, beta, run_dir, out_dir, df_hash,
                      raw_index=raw_index, research=research)
+            except BudgetError:
+                raise
             except CLEAN_ERRORS as err:  # остальные методы прогоняются; сообщения без ID и текстов
                 print(f"dev {method}: не завершён — {err}", file=sys.stderr)
                 failed.append(method)

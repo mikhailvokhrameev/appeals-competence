@@ -7,6 +7,7 @@ import pandas as pd
 from sklearn.model_selection import StratifiedGroupKFold
 from appeals.eval.routing import apply_routing, fit_routing
 from appeals.models.base import CostLog
+from appeals.experiments.execution import planned
 
 
 class Hybrid:
@@ -37,17 +38,22 @@ class Hybrid:
         splitter = StratifiedGroupKFold(n_splits=self.n_splits, shuffle=True, random_state=self.seed)
         scores = np.full((len(texts), 2), np.nan)
         second_cost = np.zeros((len(texts), 2))
-        for train, val in splitter.split(texts, labels, meta['group']):
+        for j, (train, val) in enumerate(splitter.split(texts, labels, meta['group'])):
             if len(np.unique(labels[train])) != 2:
                 raise ValueError('inner training fold needs both classes')
             for stage, original in enumerate((self.cheap, self.llm)):
                 factory = self._factories[stage]
-                component = factory() if factory is not None else deepcopy(original)
-                component.fit([texts[i] for i in train], labels[train], meta.iloc[train].reset_index(drop=True))
+                prefix = f'{stage}/fold-{j}'
+                component = (planned(prefix + '/build', 'build', 0, factory)
+                             if factory is not None else deepcopy(original))
+                op = 'lr_fit' if getattr(component, 'name', '') in {'encoder_lr', 'tfidf_lr'} else 'fit'
+                planned(prefix, op, len(train), component.fit, [texts[i] for i in train],
+                        labels[train], meta.iloc[train].reset_index(drop=True))
                 # Per-row costs are required for exact lexicographic policy selection.
                 for i in val:
                     before = deepcopy(component.cost)
-                    prediction = np.asarray(component.predict_proba([texts[i]], meta.iloc[[i]].reset_index(drop=True)))
+                    prediction = np.asarray(planned(f'{stage}/oof', 'predict', 1, component.predict_proba,
+                                                    [texts[i]], meta.iloc[[i]].reset_index(drop=True)))
                     if prediction.shape != (1,) or not np.isfinite(prediction).all():
                         raise ValueError('incomplete component OOF responses')
                     scores[i, stage] = prediction[0]
@@ -56,17 +62,19 @@ class Hybrid:
                         second_cost[i] = [after.llm_calls - before.llm_calls,
                                           after.tokens_in + after.tokens_out - before.tokens_in - before.tokens_out]
                 self.training_cost.add(component.cost)
-        self.policy = fit_routing(labels, scores[:, 0], scores[:, 1], second_cost, self.beta)
+        self.policy = planned("route", "policy_optimization", len(labels), fit_routing,
+                              labels, scores[:, 0], scores[:, 1], second_cost, self.beta)
         # Scores and labels remain memory-only; never included in frozen_state.
         self.oof_stage_scores = scores
-        self.cheap.fit(texts, labels, meta)
-        self.llm.fit(texts, labels, meta)
+        for stage, component in enumerate((self.cheap, self.llm)):
+            op = 'lr_fit' if getattr(component, 'name', '') in {'encoder_lr', 'tfidf_lr'} else 'fit'
+            planned(f'{stage}/refit', op, len(texts), component.fit, texts, labels, meta)
         return self
 
     def predict_proba(self, texts, meta):
         if self.policy is None:
             raise ValueError('routing policy has not been fitted')
-        first = np.asarray(self.cheap.predict_proba(texts, meta), float)
+        first = np.asarray(planned('0', 'predict', len(texts), self.cheap.predict_proba, texts, meta), float)
         if first.shape != (len(texts),) or not np.isfinite(first).all():
             raise ValueError('incomplete first-stage responses')
         routed = (first >= self.policy.low) & (first < self.policy.high)
@@ -75,7 +83,8 @@ class Hybrid:
         self.stage_counts['n'] += len(texts)
         self.stage_counts['llm'] += len(idx)
         if len(idx):
-            values = np.asarray(self.llm.predict_proba([texts[i] for i in idx], meta.iloc[idx].reset_index(drop=True)), float)
+            values = np.asarray(planned('1', 'predict', len(idx), self.llm.predict_proba,
+                                        [texts[i] for i in idx], meta.iloc[idx].reset_index(drop=True)), float)
             if values.shape != (len(idx),) or not np.isfinite(values).all():
                 self.stage_counts['llm_fallback'] += len(idx)
                 raise ValueError('incomplete second-stage responses')

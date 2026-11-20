@@ -824,3 +824,42 @@ def test_dev_results_reject_raw_holdout_hypothesis(
     dev_results = results / "smoke" / "all_cb" / "dev"
     assert not (dev_results / "metrics.json").exists()
     assert not (dev_results / "manifest.json").exists()
+
+
+@pytest.mark.parametrize('damage', [False, True])
+def test_actual_research_dev_and_freeze_consume_graph(env, tmp_path, monkeypatch, damage):
+    from collections import Counter
+    from appeals.experiments import budget
+    built = Counter()
+    expected = Counter()
+    original = budget.build_execution_graph
+    def graph(*args, **kwargs):
+        nodes = original(*args, **kwargs)
+        expected['build'] = sum(n['operation'] == 'build' for n in nodes)
+        expected['fit'] = sum(n['operation'] == 'fit' for n in nodes)
+        expected['predict'] = sum(n['operation'] == 'predict' for n in nodes)
+        if damage:
+            # Detached final refit: dependencies remain a valid DAG, so only
+            # actual graph dispatch can prohibit training this missing operation.
+            missing = 'dev/all_cb/freeze/winner-0/refit'
+            nodes = [n for n in nodes if n['key'] != missing]
+            for n in nodes:
+                n['dependencies'] = [d for d in n['dependencies'] if d != missing]
+        return nodes
+    monkeypatch.setattr(budget, 'build_execution_graph', graph)
+    for obj, name, key in [(registry,'build','build'), (AllCB,'fit','fit'), (AllCB,'predict_proba','predict')]:
+        fn = getattr(obj, name)
+        def counted(*args, _fn=fn, _key=key, **kwargs):
+            built[_key] += 1
+            return _fn(*args, **kwargs)
+        monkeypatch.setattr(obj, name, counted)
+    config = _research_config(tmp_path, ['all_cb'])
+    if damage:
+        with pytest.raises(SystemExit):
+            _run('dev', env[1], '--data', 'synthetic', '--fake', config=config)
+        assert built['fit'] == expected['fit'] - 1
+        assert not list(env[1].rglob('model.pkl'))
+    else:
+        assert _run('dev', env[1], '--data', 'synthetic', '--fake', config=config) == 0
+        assert built == expected
+        assert list(env[1].rglob('model.pkl'))

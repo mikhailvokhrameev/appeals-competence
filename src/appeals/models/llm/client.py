@@ -121,6 +121,7 @@ class LLMClient:
         self._endpoint = base_url
         self._deployment_version = settings.llm_deployment_version
         self._host = urlsplit(base_url).netloc  # в ключе кэша: та же модель у другого провайдера — другие ответы
+        self._live_transport = transport is None
         if transport is None:
             import openai
 
@@ -194,6 +195,8 @@ class LLMClient:
         logprobs: bool = True,
         max_tokens: int = DEFAULT_MAX_TOKENS,
     ) -> LLMReply:
+        from appeals.experiments.budget import check_request_context
+        check_request_context(messages, max_tokens)
         key = self._key(messages, temperature, run, logprobs, max_tokens)
         row = self._db.execute(
             "SELECT text, p_yes, tokens_in, tokens_out, seconds FROM replies WHERE key = ?", (key,)
@@ -273,6 +276,8 @@ class LLMClient:
         if row is not None:
             self.logprobs_probe_status = row[1]
             return bool(row[0])
+        from appeals.experiments.budget import require_probe_admission
+        require_probe_admission(live=self._live_transport)
         reply = self.complete(PROBE_MESSAGES, temperature=0.0)
         if reply.failed and not reply.rejected:
             raise LLMUnavailableError("LLM не ответил на пробу logprobs: повторите прогон позже")
@@ -326,6 +331,8 @@ class FakeLLM:
         logprobs: bool = True,
         max_tokens: int = DEFAULT_MAX_TOKENS,
     ) -> LLMReply:
+        from appeals.experiments.budget import check_request_context
+        check_request_context(messages, max_tokens)
         self.calls += 1
         self.seen.append(messages)
         if self.fail_every and self.calls % self.fail_every == 0:

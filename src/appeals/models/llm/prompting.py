@@ -154,8 +154,6 @@ class LLMPrompt:
         self.cost.failures += int(reply.failed)
 
     def _complete(self, messages, **kwargs) -> LLMReply:
-        from appeals.experiments.budget import check_request_context
-        check_request_context(messages, kwargs["max_tokens"])
         try:
             reply = self.client.complete(messages, **kwargs)
         except Exception as exc:

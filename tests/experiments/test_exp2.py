@@ -59,7 +59,7 @@ def test_builtin_grouped_selection_protocol_runs_inner_oof_and_refits(tmp_path):
     df=pd.DataFrame({'id':[str(i) for i in range(16)], 'group':range(16),
                      'label':[0,1]*8, 'banks':[False]*16, 'category':['synthetic']*16,
                      'text':['synthetic alpha' if i%2 else 'synthetic beta' for i in range(16)]})
-    protocol=exp2.GroupedSelectionProtocol([{'method':'all_cb'}], Settings(data_dir=tmp_path, cache_dir=tmp_path), inner_folds=2)
+    protocol=exp2.GroupedSelectionProtocol([{'method':'all_cb'}], Settings(data_dir=tmp_path, cache_dir=tmp_path, fake_backends=True), inner_folds=2)
     out=exp2.learning_curve(df,outer_folds=[(list(range(12)),list(range(12,16)))],
                            train_sizes=('all',),selection_protocol=protocol)
     assert out.iloc[0].precision==.5
@@ -100,7 +100,8 @@ def test_outer_scores_rejected_after_valid_inner_oof(bad, kind, settings, monkey
         def predict_proba(self,texts,meta):
             return np.array([bad if int(t)>=12 else int(t)%2 for t in texts])
     monkeypatch.setattr(registry,'build',lambda *args:Model())
-    protocol=exp2.GroupedSelectionProtocol([{'method':'all_cb'}],settings,inner_folds=2)
+    from dataclasses import replace
+    protocol=exp2.GroupedSelectionProtocol([{'method':'all_cb'}],replace(settings, fake_backends=True),inner_folds=2)
     with pytest.raises(HarnessError):
         exp2.learning_curve(df,outer_folds=[(list(range(12)),list(range(12,16)))],train_sizes=('all',),selection_protocol=protocol)
 

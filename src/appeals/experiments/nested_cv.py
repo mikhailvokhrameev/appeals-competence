@@ -104,7 +104,7 @@ def validate_research_graph(dev, folds, candidates, split):
                 _check_fit(train, spec)
 
 
-def evaluate_nested(dev, *, folds, candidates, settings, beta: float, jobs=None) -> pd.DataFrame:
+def evaluate_nested(dev, *, folds, candidates, settings, beta: float, jobs=None, index=None) -> pd.DataFrame:
     """Each row describes one outer validation part of one repeat."""
     specs = validate_candidates(candidates)
     _validate_graph(dev, folds, specs)
@@ -130,10 +130,12 @@ def evaluate_nested(dev, *, folds, candidates, settings, beta: float, jobs=None)
             if "resolved_spec" in job and job["resolved_spec"] != grid:
                 raise ValueError("cascade control differs from budgeted component")
             name = "cascade_first_stage" if component == "first_stage_spec" else "cascade_verify_all"
-        predictor = GroupedSelectionProtocol(grid, settings, beta=beta)(train, folds=f["inner_folds"])
-        if job["operation"] == "outer_selection":
-            selected = predictor.selected_spec
-        rows.append(dict(repeat=f["repeat"], fold=f["fold"], method=name,
-                         selected_spec=predictor.selected_spec, validation_size=len(val),
-                         **binary_metrics(val.label.to_numpy(), predictor.predict(val), beta)))
+        from appeals.experiments.execution import execute_job
+        with execute_job(index, job):
+            predictor = GroupedSelectionProtocol(grid, settings, beta=beta)(train, folds=f["inner_folds"])
+            if job["operation"] == "outer_selection":
+                selected = predictor.selected_spec
+            rows.append(dict(repeat=f["repeat"], fold=f["fold"], method=name,
+                             selected_spec=predictor.selected_spec, validation_size=len(val),
+                             **binary_metrics(val.label.to_numpy(), predictor.predict(val), beta)))
     return pd.DataFrame(rows)

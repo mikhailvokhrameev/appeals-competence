@@ -69,8 +69,11 @@ def test_instrumented_selection_with_warm_cache(tmp_path, settings, monkeypatch)
     for pass_number in range(2):
         observed.clear()
         before = transport.calls
-        fitted = GroupedSelectionProtocol(grid, settings, inner_folds=2)(train, folds=inner)
-        fitted.predict(val)
+        from appeals.experiments.execution import execute_job, index_graph
+        job = next(n for n in nodes if n['operation'] == 'outer_selection')
+        with execute_job(index_graph(nodes), job):
+            fitted = GroupedSelectionProtocol(grid, settings, inner_folds=2)(train, folds=inner)
+            fitted.predict(val)
         assert observed['lr_fits'] == budget['lr_fits'] == 12
         assert observed['policy_optimizations'] == budget['policy_optimizations'] == 3
         assert 0 < observed['logical_llm_calls'] <= budget['logical_llm_calls']
@@ -123,3 +126,86 @@ def test_stage_schedules_are_separate():
     assert counts('probes')['network_attempts'] == 20
     with pytest.raises(ValueError):
         build_execution_graph({'max_input_tokens_per_call': 128}, [], stage='probes')
+
+
+def test_curve_admits_all_prepared_methods_before_first_build(settings, monkeypatch):
+    from dataclasses import replace
+    from tests.experiments.test_nested_cv import synthetic_dev
+    from appeals.experiments import exp2
+    from appeals.models import registry
+    dev = synthetic_dev().iloc[:48]
+    ensembles = []
+    for method in ('all_cb', 'encoder_lr'):
+        selection = exp2.GroupedSelectionProtocol([{'method': method}],
+                    replace(settings, fake_backends=True), inner_folds=2)
+        ensembles.append(exp2.prepare_learning_curve(dev, outer_folds=[(range(32),range(32,48))],
+                         train_sizes=('all',), selection_protocol=selection))
+    limits = {k: 0 for k in ('max_lr_fits','max_policy_optimizations','max_logical_llm_calls',
+                              'max_tokens','max_network_attempts')}
+    monkeypatch.setattr(registry, 'build', lambda *a: pytest.fail('built before full curve admission'))
+    with pytest.raises(ValueError, match='curve:.*lr_fits'):
+        exp2.evaluate_learning_curves(ensembles, protocol={'synthetic_budget': {'curve': limits}})
+
+
+def test_bound_exp3_requires_budget_before_optimization(sample_df, sample_split, settings, monkeypatch):
+    from dataclasses import replace
+    from appeals.eval import harness
+    from appeals.experiments import exp3
+    settings = replace(settings, fake_backends=True)
+    spec = {'method':'tfidf_lr'}
+    dev = harness.run_dev(spec, sample_df, sample_split, settings)
+    harness.bind_dev_protocol(dev, {'declared_protocol': {}}, [])
+    monkeypatch.setattr(exp3, 'fit_three_way', lambda *a, **kw: pytest.fail('premature optimization'))
+    with pytest.raises(ValueError, match='exp3:.*budget'):
+        harness.bind_three_way_policies(spec, dev, sample_df, sample_split, settings,
+            [{'x':.9,'y_max':.1,'basis':'synthetic'}], lock_dir=settings.data_dir / 'locks')
+
+
+def test_direct_probe_requires_own_admission_and_context(settings, tmp_path):
+    from dataclasses import replace
+    from tests.models.llm.test_client import Transport
+    from appeals.models.llm.client import LLMClient
+    from appeals.experiments.budget import request_context
+    transport = Transport()
+    settings = replace(settings, llm_base_url='http://unused', llm_api_key='test', llm_model='test')
+    client = LLMClient(settings, tmp_path / 'cache.sqlite', transport=transport)
+    with request_context(max_input_tokens=128, context_window=192, count_tokens=lambda _: 3,
+                         stage='dev', calls=1):
+        with pytest.raises(ValueError, match='probes:'):
+            client.supports_logprobs()
+    with request_context(max_input_tokens=128, context_window=192, count_tokens=lambda _: 200,
+                         stage='probes', calls=1):
+        with pytest.raises(ValueError, match='probes:.*context'):
+            client.supports_logprobs()
+    assert transport.calls == 0
+
+
+def test_exp3_reserves_incremental_stage_two_calls_separately():
+    hybrid = {'method': 'hybrid', 'cheap': {'method': 'encoder_lr'},
+              'llm': {'method': 'llm_few','k_shot':2,'scoring_mode':'votes','n_runs':3}}
+    config = {'grids': {'hybrid': [hybrid]}, 'n_dev': 48, 'n_holdout': 10,
+              'scenarios': {'hybrid': ['a','b']}, 'max_input_tokens_per_call': 128}
+    exp3 = summarize_budget(build_execution_graph(config, [], stage='exp3'))
+    assert exp3['policy_optimizations'] == 2
+    assert exp3['logical_llm_calls'] == 30
+
+
+def test_technical_probe_schedule_consumes_declared_requests(settings):
+    from dataclasses import replace
+    from appeals.experiments.budget import run_technical_probes
+    from appeals.models.llm.client import FakeLLM
+    transport = FakeLLM()
+    config = {'synthetic_budget': {'probes': {
+        'max_lr_fits': 0, 'max_policy_optimizations': 0, 'max_logical_llm_calls': 2,
+        'max_tokens': 384, 'max_network_attempts': 10}},
+        'search': {'budget': {'max_input_tokens_per_call': 128}}}
+    def request(spec):
+        return transport.complete([{'role':'user','content':'synthetic'}],
+                                  temperature=.7, logprobs=False, max_tokens=64)
+    run_technical_probes(config, settings=replace(settings, fake_backends=True),
+                         probes=[{'requests': 2}], request=request)
+    assert transport.calls == 2
+    with pytest.raises(ValueError, match='probes:.*budget'):
+        run_technical_probes(config, settings=replace(settings, fake_backends=True),
+                             probes=[{'requests': 3}], request=request)
+    assert transport.calls == 2
