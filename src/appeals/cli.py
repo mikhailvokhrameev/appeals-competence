@@ -63,7 +63,7 @@ from appeals.eval.harness import (
     score_holdout,
     set_lock_status,
 )
-from appeals.eval.results import RawLeakError, git_commit, write_results
+from appeals.eval.results import RawDataIndex, RawLeakError, git_commit, write_results
 from appeals.models.base import CostLog
 from appeals.models.llm.client import LLMConfigError, LLMUnavailableError
 from appeals.models.registry import UnknownMethodError, uses_llm
@@ -228,7 +228,8 @@ def _prepare_research_dev(cfg, df, split, settings):
     return folds, grids
 
 
-def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, *, research=None) -> None:
+def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, *,
+         raw_index, research=None) -> None:
     from appeals.eval.selection import select_method
     selection = None
     if research is not None:
@@ -275,7 +276,7 @@ def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, *, res
     payload["manifest"].update(public_protocol(seal))
     payload["manifest"]["selected_spec"] = dev.selected_spec
     payload["manifest"]["selection_cost"] = vars(selection.cost) if selection else vars(dev.cost)
-    path = write_results(out_dir, payload, df)
+    path = write_results(out_dir, payload, raw_index)
     # вложенные ключи (stages, band_candidates) печатаются отдельно
     shown = ", ".join(f"{k}={v:.3f}" for k, v in dev.dev_metrics.items() if isinstance(v, (int, float)))
     band = f"; полоса {dev.frozen['band']}" if "band_candidates" in dev.dev_metrics else ""
@@ -435,6 +436,7 @@ def _run(args: argparse.Namespace) -> None:
     name, beta = cfg["name"], float(cfg.get("beta", 0.5))
     df = _load_data(cfg, settings, synthetic)
     df_hash = data_hash(df)
+    raw_index = RawDataIndex.from_frame(df) if args.stage == "dev" else None
     split = _split(cfg, df, settings.data_dir / "splits" / f"{name}.json", df_hash)
     if args.stage == "holdout":
         _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, args.force, args.dev_sources)
@@ -448,7 +450,8 @@ def _run(args: argparse.Namespace) -> None:
             run_dir = settings.data_dir / "runs" / name / method
             out_dir = results_dir / name / method / "dev"
             try:
-                _dev(cfg, spec, dev_frame, split, settings, beta, run_dir, out_dir, df_hash, research=research)
+                _dev(cfg, spec, dev_frame, split, settings, beta, run_dir, out_dir, df_hash,
+                     raw_index=raw_index, research=research)
             except CLEAN_ERRORS as err:  # остальные методы прогоняются; сообщения без ID и текстов
                 print(f"dev {method}: не завершён — {err}", file=sys.stderr)
                 failed.append(method)

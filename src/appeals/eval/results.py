@@ -11,6 +11,7 @@ import json
 import math
 import re
 import subprocess
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,6 +23,18 @@ _TOKEN = re.compile(r"[^\W_]+")  # буквы и цифры; границы ID �
 
 class RawLeakError(ValueError):
     """В результатах есть ID или фрагмент текста обращения."""
+
+
+@dataclass(frozen=True)
+class RawDataIndex:
+    """Приватные строки для проверки публикации, отделённые от данных обучения."""
+
+    ids: tuple[str, ...] = field(repr=False)
+    texts: tuple[str, ...] = field(repr=False)
+
+    @classmethod
+    def from_frame(cls, df: pd.DataFrame) -> RawDataIndex:
+        return cls(tuple(df["id"].astype(str)), tuple(df["text"].astype(str)))
 
 
 def _strings(obj) -> list[str]:
@@ -65,8 +78,8 @@ def _clean(obj):
     return obj
 
 
-def check_no_raw(payload: dict, df: pd.DataFrame) -> None:
-    """`RawLeakError`, если в payload есть ID из `df` или фрагмент текста длиной `WINDOW`.
+def check_no_raw(payload: dict, df: pd.DataFrame | RawDataIndex) -> None:
+    """`RawLeakError`, если в payload есть ID из набора или фрагмент текста длиной `WINDOW`.
 
     Тексты ищутся в сериализованном JSON и в самих строках payload (до экранирования). ID ищутся
     только в строках и ключах (как целый токен) и среди целых значений: цифры метрик вроде `0.750`
@@ -82,15 +95,16 @@ def check_no_raw(payload: dict, df: pd.DataFrame) -> None:
     windows = {s[i:i + WINDOW] for s in sources for i in range(len(s) - WINDOW + 1)}
     joined = "\n".join(strings)
 
+    raw = df if isinstance(df, RawDataIndex) else RawDataIndex.from_frame(df)
     leaked_ids = 0
-    for record_id in df["id"].astype(str):
+    for record_id in raw.ids:
         if _TOKEN.fullmatch(record_id):
             leaked_ids += record_id in tokens or (record_id.isdecimal() and int(record_id) in ints)
         else:  # ID с разделителями: ищем с границами «не буква/цифра»
             pattern = rf"(?<![^\W_]){re.escape(record_id)}(?![^\W_])"
             leaked_ids += re.search(pattern, joined) is not None
     leaked_texts = 0
-    for text in df["text"].astype(str):
+    for text in raw.texts:
         leaked_texts += any(text[i:i + WINDOW] in windows for i in range(len(text) - WINDOW + 1))
     if leaked_ids or leaked_texts:
         raise RawLeakError(
@@ -133,7 +147,7 @@ def check_no_private(obj):
         raise RawLeakError('private address/path in exported results')
 
 
-def write_results(out_dir: Path, payload: dict, df: pd.DataFrame) -> Path:
+def write_results(out_dir: Path, payload: dict, df: pd.DataFrame | RawDataIndex) -> Path:
     """Записать `metrics.json` (payload без ключа `manifest`) и `manifest.json`.
 
     Манифест — `payload["manifest"]` (data_hash, split_fingerprint, config_hash, seed, beta,

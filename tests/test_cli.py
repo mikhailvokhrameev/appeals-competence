@@ -799,3 +799,28 @@ def test_entire_cli_preflights_late_hybrid_few_shot_before_first_fit(
         _run("dev", env[1], "--data", "synthetic", "--fake", config=config)
     assert stop.value.code == 2
     assert "research dev preflight: train: k_shot=12 requires" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("leak", ["id", "text"])
+def test_dev_results_reject_raw_holdout_hypothesis(
+    env, tmp_path, monkeypatch, capsys, sample_df, sample_split, leak,
+):
+    from appeals.eval.results import WINDOW
+
+    monkeypatch.setattr(cli, "_split", lambda *args: sample_split)
+    holdout = sample_df.loc[sample_df.id.isin(sample_split.holdout_ids)]
+    if leak == "id":
+        raw = holdout.id.iloc[0]
+    else:
+        dev_texts = sample_df.loc[sample_df.id.isin(sample_split.dev_ids), "text"]
+        fragments = (text[start:start + WINDOW] for text in holdout.text
+                     for start in range(1, len(text) - WINDOW))
+        raw = next(fragment for fragment in fragments if all(fragment not in dev for dev in dev_texts))
+    cfg = _config(tmp_path, hypotheses=[f"Проверка гипотезы: {raw}"])
+    results = env[1]
+    errors = "\n".join(_dev_failed(capsys, results, cfg))
+    assert "в результатах сырые данные" in errors
+    assert raw not in errors
+    dev_results = results / "smoke" / "all_cb" / "dev"
+    assert not (dev_results / "metrics.json").exists()
+    assert not (dev_results / "manifest.json").exists()
