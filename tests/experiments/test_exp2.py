@@ -114,3 +114,62 @@ def test_nested_seed_search_rejected_before_fit(settings,monkeypatch):
     candidates=[{'method':'hybrid','cheap':{'method':'encoder_lr','seed':seed},'llm':{'method':'llm_few','k_shot':2}} for seed in (1,2)]
     with pytest.raises(HarnessError,match='seed'):
         exp2.GroupedSelectionProtocol(candidates,settings,inner_folds=2)(df)
+
+
+def test_fractions_use_each_outer_train_and_keep_whole_group_prefixes():
+    assert exp2.fractional_train_sizes(11) == (3, 6, 9, 'all')
+    dev = pd.DataFrame({
+        'id': range(17), 'group': [0]*4 + [1]*7 + [2]*6,
+        'label': [0, 1]*8 + [0],
+    })
+    folds = [
+        dict(repeat=1, fold=2, train_idx=range(11), val_idx=range(11, 17)),
+        dict(repeat=2, fold=0, train_idx=range(4, 17), val_idx=range(4)),
+    ]
+    calls = []
+
+    def select(train):
+        class Frozen:
+            def predict(self, val):
+                calls.append((set(train.id), tuple(val.id)))
+                return val.label.to_numpy()
+        return Frozen()
+
+    for method in ('zero-shot', 'few-shot'):
+        result = exp2.learning_curve(
+            dev, outer_folds=folds, train_sizes=exp2.fractional_train_sizes,
+            selection_protocol=select,
+        )
+        assert result.target_size.tolist() == [3, 6, 9, 'all', 4, 7, 10, 'all'], method
+        assert result.repeat.tolist() == [1]*4 + [2]*4
+        assert result.fold.tolist() == [2]*4 + [0]*4
+        assert result.actual_size.iloc[0] > 3
+        for prefix_calls in (calls[-8:-4], calls[-4:]):
+            assert all(a[0] <= b[0] for a, b in zip(prefix_calls, prefix_calls[1:]))
+    expected_validation = [tuple(range(11, 17))]*4 + [tuple(range(4))]*4
+    assert [val for _, val in calls] == expected_validation*2
+
+
+def test_preflight_reports_every_ineligible_prefix_before_any_fit(settings, monkeypatch):
+    from appeals.models import registry
+
+    dev = pd.DataFrame({
+        'id': range(80), 'group': [i//2 for i in range(80)],
+        'label': [0, 1]*40, 'banks': False,
+    })
+
+    dev.loc[dev.group == 29, 'label'] = 0
+
+    def forbidden(*args):
+        pytest.fail('model construction started before preflight completed')
+
+    monkeypatch.setattr(registry, 'build', forbidden)
+    protocol = exp2.GroupedSelectionProtocol([{'method': 'all_cb'}], settings)
+    with pytest.raises(ValueError) as exc:
+        exp2.learning_curve(
+            dev, outer_folds=[(range(60), range(60, 80))],
+            train_sizes=('all', 9, 4), selection_protocol=protocol,
+            k_values=(2, 4, 8),
+        )
+    assert 'target_size=9 actual_size=10: inner fold' in str(exc.value)
+    assert 'target_size=4' in str(exc.value)
