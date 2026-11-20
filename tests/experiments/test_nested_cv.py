@@ -1,0 +1,107 @@
+from dataclasses import replace
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from appeals.experiments.nested_cv import build_nested_folds, evaluate_nested
+
+
+def synthetic_dev():
+    idx = np.arange(120)
+    return pd.DataFrame(dict(id=idx.astype(str), group=idx // 4, label=idx % 2,
+                             banks=idx % 4 // 2, text="synthetic", category="test"))
+
+
+def test_nested_partitions_reproducible_and_grouped(monkeypatch):
+    from sklearn.model_selection import StratifiedGroupKFold
+
+    split = StratifiedGroupKFold.split
+    def check_strata(self, frame, strata, groups):
+        np.testing.assert_array_equal(strata, 2 * frame.label + frame.banks)
+        np.testing.assert_array_equal(groups, frame.group)
+        return split(self, frame, strata, groups)
+    monkeypatch.setattr(StratifiedGroupKFold, "split", check_strata)
+    dev = synthetic_dev()
+    folds = build_nested_folds(dev, seed=42)
+    assert len(folds) == 15
+    for a, b in zip(folds, build_nested_folds(dev, seed=42), strict=True):
+        np.testing.assert_array_equal(a["val_idx"], b["val_idx"])
+        tr, va = dev.iloc[a["train_idx"]], dev.iloc[a["val_idx"]]
+        assert set(tr.group).isdisjoint(va.group)
+        assert len(va.groupby(["label", "banks"])) == 4
+        assert len(a["inner_folds"]) == 5
+        for ti, vi in a["inner_folds"]:
+            assert set(tr.iloc[ti].group).isdisjoint(tr.iloc[vi].group)
+    for repeat in range(3):
+        vals = np.concatenate([f["val_idx"] for f in folds if f["repeat"] == repeat])
+        np.testing.assert_array_equal(np.sort(vals), np.arange(len(dev)))
+
+
+def test_invalid_last_inner_fold_prevents_any_fit(monkeypatch, settings):
+    from appeals.models import registry
+    dev = synthetic_dev()
+    folds = build_nested_folds(dev, seed=42)
+    folds[-1]["inner_folds"][-1] = ([0], [0])
+    monkeypatch.setattr(registry, "build", lambda *args: pytest.fail("premature fit"))
+    with pytest.raises(ValueError):
+        evaluate_nested(dev, folds=folds, candidates=[{"method": "all_cb"}], settings=settings, beta=.5)
+
+
+def test_group_routing_components_and_few_shot_examples_stay_inside_outer_train(settings, monkeypatch):
+    from appeals.experiments.exp2 import GroupedSelectionProtocol
+    from appeals.models.encoder import EncoderLR
+    from appeals.models.hybrid import Hybrid
+    from appeals.models.llm.prompting import LLMPrompt
+
+    dev = synthetic_dev().iloc[:60].copy()
+    dev["text"] = dev.id.map(lambda idx: f"synthetic {idx}")
+    folds = build_nested_folds(dev, seed=42)
+    allowed = set()
+    calls = {cls: 0 for cls in (Hybrid, EncoderLR, LLMPrompt)}
+    original_select = GroupedSelectionProtocol.__call__
+
+    def select(self, train, **kwargs):
+        number = calls[Hybrid] // 6
+        expected = dev.iloc[folds[number]["train_idx"]]
+        assert set(train.id) == set(expected.id)
+        allowed.clear()
+        allowed.update(expected.text)
+        return original_select(self, train, **kwargs)
+
+    def spy(cls):
+        fit = cls.fit
+        def checked(self, texts, labels, meta):
+            assert set(texts) <= allowed
+            result = fit(self, texts, labels, meta)
+            if cls is LLMPrompt:
+                assert len(self.examples_texts) == 2
+                assert set(self.examples_texts) <= set(texts)
+            calls[cls] += 1
+            return result
+        return checked
+
+    for cls in calls:
+        monkeypatch.setattr(cls, "fit", spy(cls))
+    monkeypatch.setattr(GroupedSelectionProtocol, "__call__", select)
+    # Test routing and few-shot fitting; replace expensive inference with fixed scores.
+    for cls in (EncoderLR, LLMPrompt):
+        monkeypatch.setattr(cls, "predict_proba", lambda self, texts, meta: np.full(len(texts), .5))
+    settings = replace(settings, fake_backends=True)
+    spec = {"method": "hybrid", "cheap": {"method": "encoder_lr"},
+            "llm": {"method": "llm_few", "k_shot": 2, "scoring_mode": "votes"}}
+    rows = evaluate_nested(dev, folds=folds, candidates=[spec], settings=settings, beta=.5)
+    assert len(rows) == 15
+    assert calls == {Hybrid: 90, EncoderLR: 360, LLMPrompt: 360}
+
+
+def test_holdout_stage_rejected_before_data_access():
+    class HoldoutSentinel:
+        attrs = {"stage": "holdout"}
+        def __getattr__(self, field):
+            pytest.fail(f"read holdout field {field}")
+    with pytest.raises(ValueError, match="dev"):
+        build_nested_folds(HoldoutSentinel(), seed=42)
+    with pytest.raises(ValueError, match="dev"):
+        evaluate_nested(HoldoutSentinel(), folds=[], candidates=[{"method": "all_cb"}],
+                        settings=None, beta=.5)

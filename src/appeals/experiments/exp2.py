@@ -75,11 +75,11 @@ class GroupedSelectionProtocol:
         self.seed=seed
         self.beta=beta
 
-    def __call__(self, train):
+    def __call__(self, train, *, folds=None):
         import json
         from appeals.eval.selection import validate_candidates
         candidates = validate_candidates(self.candidates)
-        from sklearn.model_selection import StratifiedGroupKFold
+        from appeals.experiments.preflight import build_inner_folds
         from appeals.data.split import Split
         from appeals.eval.harness import run_dev, _part, _indexed, _predict, _validate_decisions, _require_finite
         from appeals.models import registry
@@ -88,22 +88,19 @@ class GroupedSelectionProtocol:
         train=train.copy()
         train['id']=train.id.astype(str)
         ids=train.id.to_numpy()
-        strata=train.label.astype(int)*2+train.banks.astype(int)
-        splitter=StratifiedGroupKFold(n_splits=self.inner_folds,shuffle=True,random_state=self.seed)
-        folds=[]
-        for tr,va in splitter.split(train,strata,train.group):
-            if set(train.iloc[tr].label)!={0,1} or set(train.iloc[va].label)!={0,1}:
-                raise ValueError('declared inner CV lacks a class; no fallback allowed')
-            folds.append((ids[tr].tolist(),ids[va].tolist()))
-        split=Split([],ids.tolist(),[folds],self.seed,groups=dict(zip(ids,train.group)))
+        if folds is None:
+            folds = build_inner_folds(train, inner_folds=self.inner_folds, seed=self.seed)
+        id_folds = [(ids[tr].tolist(), ids[va].tolist()) for tr, va in folds]
+        split=Split([],ids.tolist(),[id_folds],self.seed,groups=dict(zip(ids,train.group)))
         results=[run_dev(spec,train,split,self.settings,self.beta,freeze_final=False)
                  for spec in candidates]
         winner=min(results,key=lambda r:(-r.dev_metrics['fbeta'],r.cost.llm_calls,
-            r.cost.tokens_in+r.cost.tokens_out,json.dumps(r.selected_spec,sort_keys=True)))
+            r.cost.tokens_in+r.cost.tokens_out,json.dumps(r.selected_spec,sort_keys=True,ensure_ascii=False,default=str)))
         model=registry.build(winner.selected_spec,self.settings)
         model.fit(*_part(_indexed(train,split),split.dev_ids))
         threshold=winner.threshold
         class FrozenPredictor:
+            selected_spec = winner.selected_spec
             def predict(self, val):
                 val=val.copy();val['id']=val.id.astype(str)
                 texts=val.text.astype(str).tolist()

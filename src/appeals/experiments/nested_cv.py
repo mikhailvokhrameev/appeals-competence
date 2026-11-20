@@ -1,0 +1,111 @@
+"""Descriptive nested group CV on development data only."""
+from collections import Counter
+
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import StratifiedGroupKFold
+
+from appeals.eval.metrics import binary_metrics
+from appeals.eval.selection import validate_candidates
+from appeals.experiments.exp2 import GroupedSelectionProtocol
+from appeals.experiments.preflight import _validate_labels, build_inner_folds
+
+
+def build_nested_folds(dev: pd.DataFrame, *, seed: int) -> list[dict]:
+    if dev.attrs.get("stage", "dev") != "dev":
+        raise ValueError("nested CV requires dev")
+    graph = []
+    for repeat in range(3):
+        outer = build_inner_folds(dev, inner_folds=5, seed=seed + repeat)
+        for fold, (train, val) in enumerate(outer):
+            inner = build_inner_folds(dev.iloc[train], inner_folds=5,
+                                      seed=seed + 3 + repeat * 5 + fold)
+            graph.append(dict(repeat=repeat, fold=fold, train_idx=train, val_idx=val,
+                              inner_folds=inner))
+    return graph
+
+
+def _partition(part, train, val):
+    for positions in (train, val):
+        indices = np.asarray(positions)
+        if indices.ndim != 1 or indices.dtype.kind not in "iu" or not indices.size:
+            raise ValueError("invalid fold indices")
+    positions = np.concatenate((train, val))
+    if not np.array_equal(np.sort(positions), np.arange(len(part))):
+        raise ValueError("fold must partition every position once")
+    if set(part.iloc[train].group) & set(part.iloc[val].group):
+        raise ValueError("group leakage")
+    _validate_labels(part.iloc[val].label, (), context="validation")
+
+
+def _check_fit(part, spec):
+    k = spec.get("k_shot", 0)
+    if type(k) is not int or k < 0:
+        raise ValueError("invalid k_shot")
+    _validate_labels(part.label, (k,), context="train")
+    if spec["method"] == "hybrid":
+        children = [spec["cheap"], spec["llm"]]
+    elif spec["method"] == "cascade" and "first_stage_spec" in spec:
+        children = [spec["first_stage_spec"], spec["second_stage_spec"]]
+    else:
+        return
+    splitter = StratifiedGroupKFold(n_splits=spec.get("n_splits", 3), shuffle=True,
+                                    random_state=spec.get("seed", 20261022))
+    if part.group.nunique() < splitter.n_splits:
+        raise ValueError("insufficient groups for routing")
+    for train, _ in splitter.split(part, part.label, part.group):
+        for child in children:
+            _check_fit(part.iloc[train], child)
+
+
+def _validate_graph(dev, folds, specs):
+    if dev.attrs.get("stage", "dev") != "dev" or dev.id.astype(str).duplicated().any():
+        raise ValueError("nested CV requires dev with unique IDs")
+    if dev.group.isna().any() or not dev.banks.isin((0, 1)).all():
+        raise ValueError("invalid group or banks")
+    keys = Counter((f["repeat"], f["fold"]) for f in folds)
+    if keys != Counter((r, f) for r in range(3) for f in range(5)):
+        raise ValueError("expected three repeats of five folds")
+    outer_coverage = [Counter() for _ in range(3)]
+    for f in folds:
+        ti, vi = f["train_idx"], f["val_idx"]
+        _partition(dev, ti, vi)
+        outer_coverage[f["repeat"]].update(vi)
+        train = dev.iloc[ti]
+        if len(f["inner_folds"]) != 5:
+            raise ValueError("expected five inner folds")
+        for spec in specs:
+            _check_fit(train, spec)
+        inner_coverage = Counter()
+        for tr, va in f["inner_folds"]:
+            _partition(train, tr, va)
+            inner_coverage.update(va)
+            for spec in specs:
+                _check_fit(train.iloc[tr], spec)
+        if inner_coverage != Counter(range(len(train))):
+            raise ValueError("incomplete inner validation coverage")
+    if any(c != Counter(range(len(dev))) for c in outer_coverage):
+        raise ValueError("incomplete outer validation coverage")
+
+
+def evaluate_nested(dev, *, folds, candidates, settings, beta: float) -> pd.DataFrame:
+    """Each row describes one outer validation part of one repeat."""
+    specs = validate_candidates(candidates)
+    _validate_graph(dev, folds, specs)
+    protocol = GroupedSelectionProtocol(specs, settings, beta=beta)
+    rows = []
+    for f in folds:
+        train, val = dev.iloc[f["train_idx"]], dev.iloc[f["val_idx"]]
+        predictor = protocol(train, folds=f["inner_folds"])
+        def record(name, fitted):
+            rows.append(dict(repeat=f["repeat"], fold=f["fold"], method=name,
+                             selected_spec=fitted.selected_spec, validation_size=len(val),
+                             **binary_metrics(val.label.to_numpy(), fitted.predict(val), beta)))
+        selected = predictor.selected_spec
+        record(selected["method"], predictor)
+        if selected["method"] == "cascade" and "first_stage_spec" in selected:
+            for name, component in (("cascade_first_stage", "first_stage_spec"),
+                                    ("cascade_verify_all", "second_stage_spec")):
+                control = GroupedSelectionProtocol([selected[component]], settings, beta=beta)
+                record(name, control(train, folds=f["inner_folds"]))
+    return pd.DataFrame(rows)

@@ -222,6 +222,13 @@ def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash) -> Non
         candidates = declared_candidates(spec["method"], protocol)
         if settings.fake_backends and cfg.get("data_source") == "synthetic":
             candidates = _synthetic_artifacts(candidates)
+        from appeals.experiments.nested_cv import build_nested_folds, evaluate_nested
+        dev_frame = df.set_index(df["id"].astype(str), drop=False).loc[split.dev_ids].copy()
+        dev_frame["group"] = dev_frame.index.map(split.groups)
+        folds = build_nested_folds(dev_frame, seed=split.seed)
+        outer = evaluate_nested(dev_frame, folds=folds, candidates=candidates, settings=settings, beta=beta)
+        from appeals.experiments.protocol import atomic_bytes
+        atomic_bytes(run_dir / "nested_cv.json", outer.to_json(orient="records", force_ascii=False).encode())
         selection = select_method(candidates, df, split, settings, beta)
         dev = selection.dev
     elif "candidates" in spec:
