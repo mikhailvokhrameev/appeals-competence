@@ -211,33 +211,42 @@ def _synthetic_artifacts(value):
     return value
 
 
-def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash) -> None:
+def _prepare_research_dev(cfg, df, split, settings):
+    from appeals.eval.selection import declared_candidates
+    from appeals.experiments.nested_cv import build_nested_folds, validate_research_graph
+    protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
+    if cfg.get("protocol_version") != protocol.get("protocol_version"):
+        raise ConfigError("research protocol version mismatch")
+    grids = {spec["method"]: declared_candidates(spec["method"], protocol) for spec in cfg["methods"]}
+    if settings.fake_backends and cfg.get("data_source") == "synthetic":
+        grids = _synthetic_artifacts(grids)
+    try:
+        folds = build_nested_folds(df, seed=split.seed)
+        validate_research_graph(df, folds, grids.values(), split)
+    except ValueError as err:
+        raise ConfigError(f"research dev preflight: {err}") from err
+    return folds, grids
+
+
+def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, *, research=None) -> None:
     from appeals.eval.selection import select_method
     selection = None
-    if cfg.get("selection_space"):
-        from appeals.eval.selection import declared_candidates
-        protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
-        if cfg.get("protocol_version") != protocol.get("protocol_version"):
-            raise ConfigError("research protocol version mismatch")
-        candidates = declared_candidates(spec["method"], protocol)
-        if settings.fake_backends and cfg.get("data_source") == "synthetic":
-            candidates = _synthetic_artifacts(candidates)
-        from appeals.experiments.nested_cv import build_nested_folds, evaluate_nested
-        dev_frame = df.set_index(df["id"].astype(str), drop=False).loc[split.dev_ids].copy()
-        dev_frame["group"] = dev_frame.index.map(split.groups)
-        folds = build_nested_folds(dev_frame, seed=split.seed)
-        outer = evaluate_nested(dev_frame, folds=folds, candidates=candidates, settings=settings, beta=beta)
+    if research is not None:
+        from appeals.experiments.nested_cv import evaluate_nested
+        folds, grids = research
+        candidates = grids[spec["method"]]
+        outer = evaluate_nested(df, folds=folds, candidates=candidates, settings=settings, beta=beta)
         from appeals.experiments.protocol import atomic_bytes
         atomic_bytes(run_dir / "nested_cv.json", outer.to_json(orient="records", force_ascii=False).encode())
-        selection = select_method(candidates, df, split, settings, beta)
+        selection = select_method(candidates, df, split, settings, beta, dataset_hash=df_hash)
         dev = selection.dev
     elif "candidates" in spec:
         base = {k: v for k, v in spec.items() if k != "candidates"}
         selection = select_method([{**base, **candidate} for candidate in spec["candidates"]],
-                                  df, split, settings, beta)
+                                  df, split, settings, beta, dataset_hash=df_hash)
         dev = selection.dev
     else:
-        dev = run_dev(spec, df, split, settings, beta)
+        dev = run_dev(spec, df, split, settings, beta, dataset_hash=df_hash)
     from appeals.eval.harness import bind_dev_protocol
     from appeals.experiments.protocol import public_protocol, atomic_json
     seal = bind_dev_protocol(dev, _protocol_context(cfg),
@@ -430,13 +439,16 @@ def _run(args: argparse.Namespace) -> None:
     if args.stage == "holdout":
         _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, args.force, args.dev_sources)
     else:
+        dev_frame = df.set_index(df["id"].astype(str), drop=False).loc[split.dev_ids].copy()
+        dev_frame["group"] = dev_frame.index.map(split.groups)
+        research = _prepare_research_dev(cfg, dev_frame, split, settings) if cfg.get("selection_space") else None
         failed = []
         for spec in cfg["methods"]:
             method = str(spec.get("method"))
             run_dir = settings.data_dir / "runs" / name / method
             out_dir = results_dir / name / method / "dev"
             try:
-                _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash)
+                _dev(cfg, spec, dev_frame, split, settings, beta, run_dir, out_dir, df_hash, research=research)
             except CLEAN_ERRORS as err:  # остальные методы прогоняются; сообщения без ID и текстов
                 print(f"dev {method}: не завершён — {err}", file=sys.stderr)
                 failed.append(method)

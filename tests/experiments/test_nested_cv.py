@@ -105,3 +105,37 @@ def test_holdout_stage_rejected_before_data_access():
     with pytest.raises(ValueError, match="dev"):
         evaluate_nested(HoldoutSentinel(), folds=[], candidates=[{"method": "all_cb"}],
                         settings=None, beta=.5)
+
+
+def test_baseline_and_cascade_controls_predict_same_outer_positions(settings, monkeypatch):
+    from appeals.experiments.exp2 import GroupedSelectionProtocol
+
+    dev = synthetic_dev()
+    folds = build_nested_folds(dev, seed=42)
+    baseline = {"method": "all_cb"}
+    first = {"method": "llm_zero", "scoring_mode": "votes"}
+    second = {"method": "llm_verify"}
+    cascade = {"method": "cascade", "first_stage_spec": first, "second_stage_spec": second}
+    seen = {spec["method"]: [] for spec in (baseline, cascade, first, second)}
+
+    def select(self, train, *, folds):
+        class Predictor:
+            selected_spec = self.candidates[0]
+
+            def predict(self, val):
+                seen[self.selected_spec["method"]].append(tuple(val.index))
+                return np.zeros(len(val), dtype=int)
+
+        return Predictor()
+
+    monkeypatch.setattr(GroupedSelectionProtocol, "__call__", select)
+    baseline_rows = evaluate_nested(dev, folds=folds, candidates=[baseline], settings=settings, beta=.5)
+    cascade_rows = evaluate_nested(dev, folds=folds, candidates=[cascade], settings=settings, beta=.5)
+    expected = [tuple(f["val_idx"]) for f in folds]
+    coordinates = [(f["repeat"], f["fold"]) for f in folds]
+    for positions in seen.values():
+        assert positions == expected
+    for rows in (baseline_rows, cascade_rows):
+        for _, method_rows in rows.groupby("method"):
+            assert list(zip(method_rows.repeat, method_rows.fold)) == coordinates
+    assert set(cascade_rows.method) == {"cascade", "cascade_first_stage", "cascade_verify_all"}

@@ -43,14 +43,15 @@ def validate_candidates(candidates):
     return specs
 
 
-def select_method(candidates, df, split, settings, beta=0.5) -> SelectionResult:
+def select_method(candidates, df, split, settings, beta=0.5, *, dataset_hash=None) -> SelectionResult:
     """Select solely by Fβ, then logical calls, tokens and canonical full specification.
 
     Callers supply a predeclared finite space. Seed variation is sensitivity analysis,
     never a search dimension. Real execution requires the author admission gate.
     """
     specs = validate_candidates(candidates)
-    results = [run_dev(spec, df, split, settings, beta, freeze_final=False) for spec in specs]
+    results = [run_dev(spec, df, split, settings, beta, freeze_final=False, dataset_hash=dataset_hash)
+               for spec in specs]
     def key(result):
         return (-result.dev_metrics['fbeta'], result.cost.llm_calls,
                 result.cost.tokens_in + result.cost.tokens_out,
@@ -59,7 +60,7 @@ def select_method(candidates, df, split, settings, beta=0.5) -> SelectionResult:
     cost = CostLog()
     for result in results:
         cost.add(result.cost)
-    finalize_dev(chosen.selected_spec, chosen, df, split, settings, beta)
+    finalize_dev(chosen.selected_spec, chosen, df, split, settings, beta, dataset_hash=dataset_hash)
     return SelectionResult(chosen.selected_spec, results, chosen.threshold,
                            chosen.dev_metrics['fbeta'], cost,
                            'max Fbeta; min logical LLM calls; min tokens; canonical specification', chosen)

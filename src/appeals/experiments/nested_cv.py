@@ -88,6 +88,22 @@ def _validate_graph(dev, folds, specs):
         raise ValueError("incomplete outer validation coverage")
 
 
+def validate_research_graph(dev, folds, candidates, split):
+    """Check every fit in nested evaluation and the original final OOF/refit."""
+    from appeals.eval.harness import _validate_dev_split
+    _validate_dev_split(split)
+    specs = [spec for grid in candidates for spec in validate_candidates(grid)]
+    _validate_graph(dev, folds, specs)
+    for spec in specs:
+        _check_fit(dev, spec)
+    for repeat in split.folds:
+        for tr, va in repeat:
+            train = dev.loc[tr]
+            _validate_labels(dev.loc[va].label, (), context="final validation")
+            for spec in specs:
+                _check_fit(train, spec)
+
+
 def evaluate_nested(dev, *, folds, candidates, settings, beta: float) -> pd.DataFrame:
     """Each row describes one outer validation part of one repeat."""
     specs = validate_candidates(candidates)

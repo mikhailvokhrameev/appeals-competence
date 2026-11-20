@@ -93,13 +93,14 @@ def config_hash(method_spec: dict, frozen: dict, split_fingerprint: str, data_ha
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
 
-def _indexed(df: pd.DataFrame, split: Split) -> pd.DataFrame:
-    """df по id; все ID разбиения должны быть в df (иначе разбиение от другой версии данных)."""
+def _indexed(df: pd.DataFrame, split: Split, *, dev_only=False) -> pd.DataFrame:
+    """Проверить ID разбиения и индексировать данные. Для dev_only достаточно ID dev."""
     by_id = df.set_index(df["id"].astype(str), drop=False)
-    missing = len((set(split.dev_ids) | set(split.holdout_ids)) - set(by_id.index))
+    required = set(split.dev_ids) if dev_only else set(split.dev_ids) | set(split.holdout_ids)
+    missing = len(required - set(by_id.index))
     if missing:
         raise HarnessError(f"разбиение не соответствует данным: {missing} ID разбиения нет в наборе")
-    by_id = by_id.copy()
+    by_id = by_id.loc[split.dev_ids].copy() if dev_only else by_id.copy()
     by_id["group"] = by_id["id"].astype(str).map(split.groups)
     return by_id
 
@@ -182,7 +183,7 @@ def _resolve_band(method_spec: dict, dev: DevResult) -> dict:
 
 
 def run_dev(method_spec: dict, df: pd.DataFrame, split: Split, settings: Settings, beta: float = 0.5,
-            *, freeze_final: bool = True, n_boot: int = 2000) -> DevResult:
+            *, freeze_final: bool = True, n_boot: int = 2000, dataset_hash: str | None = None) -> DevResult:
     """OOF-оценки по всем повторам и фолдам, порог и метрики dev.
 
     `dev_metrics` — pooled OOF-метрики настройки (оптимистичные):
@@ -198,7 +199,7 @@ def run_dev(method_spec: dict, df: pd.DataFrame, split: Split, settings: Setting
     if "bands" in method_spec:
         return _run_dev_bands(method_spec, df, split, settings, beta)
     _validate_dev_split(split)
-    by_id = _indexed(df, split)
+    by_id = _indexed(df, split, dev_only=dataset_hash is not None)
     rows, cost, method, stages = [], CostLog(), None, None
     reference_frozen = None
     for rep, rep_folds in enumerate(split.folds):
@@ -239,7 +240,7 @@ def run_dev(method_spec: dict, df: pd.DataFrame, split: Split, settings: Setting
     result = DevResult(oof, threshold, thresholds, dev_metrics, cost,
                      {**method.frozen_state(), "score_kind": score_kind},
                      registry.resolve_spec(method_spec), score_kind)
-    return finalize_dev(method_spec, result, df, split, settings, beta, n_boot) if freeze_final else result
+    return finalize_dev(method_spec, result, df, split, settings, beta, n_boot, dataset_hash=dataset_hash) if freeze_final else result
 
 
 def evaluation_protocol(beta, n_boot, seed):
@@ -339,7 +340,7 @@ def _fit_three_way_policies(model, dev, df, split, scenarios):
     policies=[]
     if scenarios:
         from appeals.experiments.exp3 import fit_three_way
-        train_y=_indexed(df,split).loc[split.dev_ids,'label'].to_numpy()
+        train_y=_indexed(df,split,dev_only=True).loc[split.dev_ids,'label'].to_numpy()
         if hasattr(model,'oof_stage_scores'):
             stage_scores=model.oof_stage_scores
             score_kind='stage_score'
@@ -351,8 +352,11 @@ def _fit_three_way_policies(model, dev, df, split, scenarios):
     return policies
 
 
-def finalize_dev(spec, dev, df, split, settings, beta, n_boot=2000, *, three_way_scenarios=()):
-    """Fit final components on all dev, then persist a sealed private snapshot."""
+def finalize_dev(spec, dev, df, split, settings, beta, n_boot=2000, *, three_way_scenarios=(), dataset_hash=None):
+    """Fit final components on dev and seal the full dataset identity.
+
+    A dev-only frame requires the full dataset hash computed at split acquisition.
+    """
     if dev.final_state and (Path(dev.final_state['directory'])/'holdout-opened.json').exists():
         raise HoldoutLockedError('cannot retrain/freeze policies after holdout reservation')
     if dev.final_state:
@@ -362,7 +366,7 @@ def finalize_dev(spec, dev, df, split, settings, beta, n_boot=2000, *, three_way
     selected = _resolve_band(spec, dev)
     identity = _private_identity(selected, settings)
     model = registry.build(selected, settings)
-    model.fit(*_part(_indexed(df, split), split.dev_ids))
+    model.fit(*_part(_indexed(df, split, dev_only=dataset_hash is not None), split.dev_ids))
     final_frozen = _score_contract(model.frozen_state(), selected)
     if _frozen_mismatch(dev.frozen, final_frozen):
         raise HarnessError("final state differs from dev contract; repeat dev")
@@ -371,7 +375,7 @@ def finalize_dev(spec, dev, df, split, settings, beta, n_boot=2000, *, three_way
     _reset_accounting(model)
     blob = snapshot_model(model)
     seal = freeze_protocol({"spec": spec, "selected": selected, "beta": beta,
-                            "data": data_hash(df), "split": split.fingerprint(),
+                            "data": dataset_hash if dataset_hash is not None else data_hash(df), "split": split.fingerprint(),
                             "evaluation": evaluation_protocol(beta, n_boot, split.seed),
                             "scenarios": list(three_way_scenarios)},
                            {"threshold": dev.threshold, "frozen": final_frozen, "three_way": policies},

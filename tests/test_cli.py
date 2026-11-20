@@ -715,3 +715,87 @@ def test_compare_refuses_protocol_edits_after_frozen_holdout(env, tmp_path, monk
     assert error.value.code == 2
     assert 'comparison protocol' in capsys.readouterr().err
     assert all(p.read_bytes() == before for p, before in immutable.items())
+
+
+def _research_config(tmp_path, methods):
+    protocol = SMOKE.parent / "protocol.yaml"
+    version = yaml.safe_load(protocol.read_text())["protocol_version"]
+    return _config(tmp_path, methods=[{"method": name} for name in methods],
+                   protocol=str(protocol), protocol_version=version,
+                   selection_space="protocol.methods", bootstrap={})
+
+
+def test_research_dev_freezes_with_unreadable_holdout_values(env, tmp_path, monkeypatch):
+    from appeals.data.load import data_hash
+
+    class HoldoutValue:
+        def forbidden(self, *args):
+            pytest.fail("access to held-out text or label after split acquisition")
+        __int__ = __str__ = __repr__ = __eq__ = forbidden
+
+    original = cli._split
+    identities = {}
+    def guarded_split(cfg, df, path, df_hash):
+        split = original(cfg, df, path, df_hash)
+        identities.update(data=data_hash(df), split=split.fingerprint())
+        mask = df.id.isin(split.holdout_ids)
+        assert mask.any()
+        for field in ("text", "label"):
+            df[field] = df[field].astype(object)
+            df.loc[mask, field] = [HoldoutValue() for _ in range(mask.sum())]
+        return split
+    monkeypatch.setattr(cli, "_split", guarded_split)
+    out = env[1]
+    config = _research_config(tmp_path, ["all_cb"])
+    assert _run("dev", out, "--data", "synthetic", "--fake", config=config) == 0
+    run = out / "_state/runs/smoke/all_cb"
+    state = json.loads((run / "dev.json").read_text())
+    seal = json.loads((Path(state["final_state"]["directory"]) / "protocol.json").read_text())
+    assert {k: seal["config"][k] for k in identities} == identities
+    assert len(json.loads((run / "nested_cv.json").read_text())) == 15
+
+
+@pytest.mark.parametrize("failure", ["last_nested", "final"])
+def test_entire_cli_preflights_late_hybrid_few_shot_before_first_fit(
+    env, tmp_path, monkeypatch, capsys, failure,
+):
+    import pandas as pd
+    from appeals.data.split import Split
+    from appeals.eval import selection
+    from appeals.experiments import nested_cv
+    from appeals.models.llm.client import FakeLLM
+
+    idx = np.arange(120)
+    df = pd.DataFrame(dict(id=idx.astype(str), label=idx % 2, banks=idx % 4 // 2,
+                           text="synthetic", category="test", group=idx // 4))
+    monkeypatch.setattr(cli, "_load_data", lambda *args: df)
+    original = nested_cv.build_nested_folds
+    def uneven(part):
+        # Five complete validation partitions; the last train has four whole groups.
+        groups = part.group.unique()
+        vals = [[g] for g in groups[:4]] + [groups[4:]]
+        return [(np.flatnonzero(~part.group.isin(gs)), np.flatnonzero(part.group.isin(gs))) for gs in vals]
+    def build(part, *, seed):
+        graph = original(part, seed=seed)
+        if failure == "last_nested":
+            last = graph[-1]
+            last["inner_folds"] = uneven(part.iloc[last["train_idx"]])
+        return graph
+    monkeypatch.setattr(nested_cv, "build_nested_folds", build)
+    def get_split(*args):
+        final = uneven(df) if failure == "final" else [
+            (f["train_idx"], f["val_idx"]) for f in original(df, seed=42)[:5]]
+        folds = [(df.iloc[tr].id.tolist(), df.iloc[va].id.tolist()) for tr, va in final]
+        return Split([], df.id.tolist(), [folds], 42, groups=dict(zip(df.id, df.group)))
+    monkeypatch.setattr(cli, "_split", get_split)
+    hybrid = {"method": "hybrid", "cheap": {"method": "encoder_lr"},
+              "llm": {"method": "llm_few", "k_shot": 12}}
+    monkeypatch.setattr(selection, "declared_candidates", lambda name, _: [
+        hybrid if name == "hybrid" else {"method": "all_cb"}])
+    monkeypatch.setattr(registry, "build", lambda *args: pytest.fail("premature build or fit"))
+    monkeypatch.setattr(FakeLLM, "complete", lambda *args: pytest.fail("premature LLM call"))
+    config = _research_config(tmp_path, ["all_cb", "hybrid"])
+    with pytest.raises(SystemExit) as stop:
+        _run("dev", env[1], "--data", "synthetic", "--fake", config=config)
+    assert stop.value.code == 2
+    assert "research dev preflight: train: k_shot=12 requires" in capsys.readouterr().err
