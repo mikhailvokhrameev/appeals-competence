@@ -52,7 +52,7 @@ def llm_settings(settings):
 
 def make(llm_settings, tmp_path, transport, **kw):
     kw.setdefault("backoff", 0)
-    return LLMClient(llm_settings, cache_path=tmp_path / "c.sqlite", transport=transport, **kw)
+    return LLMClient(llm_settings, cache_path=tmp_path / "c.sqlite", transport=transport, synthetic_transport=True, **kw)
 
 
 def test_cache_hit_skips_second_call(llm_settings, tmp_path):

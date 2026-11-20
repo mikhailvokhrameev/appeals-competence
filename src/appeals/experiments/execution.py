@@ -69,8 +69,10 @@ def planned(suffix, operation, n, action, *args, **kwargs):
             raise BudgetError(f'unplanned {operation}: {key}')
         amount = n if operation == 'predict' else 1
         capacity = node['n_records'] if operation == 'predict' else 1
-        if used[key] + amount > capacity or n > node['n_records']:
-            raise BudgetError(f'operation exceeds {key} record or invocation limit')
+        if used[key] + amount > capacity:
+            raise BudgetError(f'{key}: usage {used[key] + amount} exceeds limit {capacity}')
+        if n > node['n_records']:
+            raise BudgetError(f'{key}: {n} records exceed limit {node["n_records"]}')
         used[key] += amount
         return action(*args, **kwargs)
 
@@ -91,8 +93,25 @@ def charge_logical_request():
         raise BudgetError("logical request outside a planned inference operation")
     balance = (node["key"], "logical_calls")
     if active[1][balance] >= node["logical_calls_bound"]:
-        raise BudgetError(f'{node["key"]}: logical request limit exhausted')
+        raise BudgetError(f'{node["key"]}: logical requests {active[1][balance] + 1} exceed '
+                          f'limit {node["logical_calls_bound"]}')
     active[1][balance] += 1
+
+
+def charge_network_attempt(attempt):
+    active = _active.get()
+    if active is None:
+        return
+    node = active_operation()
+    if node is None or node["operation"] not in {"predict", "technical_probe"}:
+        raise BudgetError("network attempt outside a planned inference operation")
+    key = (node["key"], "network_attempts")
+    limit = 5 * node["logical_calls_bound"]
+    if attempt > 5:
+        raise BudgetError(f'{node["key"]}: network attempt {attempt} exceeds per-request limit 5')
+    if active[1][key] + 1 > limit:
+        raise BudgetError(f'{node["key"]}: network attempts {active[1][key] + 1} exceed limit {limit}')
+    active[1][key] += 1
 
 
 def fit_operation(spec):

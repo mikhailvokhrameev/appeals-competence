@@ -129,6 +129,7 @@ def test_baseline_and_cascade_controls_predict_same_outer_positions(settings, mo
         return Predictor()
 
     monkeypatch.setattr(GroupedSelectionProtocol, "__call__", select)
+    settings = replace(settings, fake_backends=True)
     baseline_rows = evaluate_nested(dev, folds=folds, candidates=[baseline], settings=settings, beta=.5)
     cascade_rows = evaluate_nested(dev, folds=folds, candidates=[cascade], settings=settings, beta=.5)
     expected = [tuple(f["val_idx"]) for f in folds]

@@ -41,7 +41,7 @@ def test_instrumented_selection_with_warm_cache(tmp_path, settings, monkeypatch)
     settings = replace(settings, fake_backends=True, llm_base_url='http://unused',
                        llm_api_key='test', llm_model='test')
     transport = Transport()
-    client = LLMClient(settings, tmp_path / 'test.sqlite', transport=transport)
+    client = LLMClient(settings, tmp_path / 'test.sqlite', transport=transport, synthetic_transport=True)
     monkeypatch.setattr(registry, '_llm_client', lambda _: client)
     observed = Counter()
 
@@ -168,7 +168,7 @@ def test_direct_probe_requires_own_admission_and_context(settings, tmp_path):
     from appeals.experiments.budget import request_context
     transport = Transport()
     settings = replace(settings, llm_base_url='http://unused', llm_api_key='test', llm_model='test')
-    client = LLMClient(settings, tmp_path / 'cache.sqlite', transport=transport)
+    client = LLMClient(settings, tmp_path / 'cache.sqlite', transport=transport, synthetic_transport=True)
     with request_context(max_input_tokens=128, context_window=192, count_tokens=lambda _: 3,
                          stage='dev', calls=1):
         with pytest.raises(ValueError, match='probes:'):
@@ -209,3 +209,74 @@ def test_technical_probe_schedule_consumes_declared_requests(settings):
         run_technical_probes(config, settings=replace(settings, fake_backends=True),
                              probes=[{'requests': 3}], request=request)
     assert transport.calls == 2
+
+
+@pytest.mark.parametrize('admitted,limits,expected', [
+    (False, {'max_lr_fits': 1000, 'max_policy_optimizations': 0, 'max_logical_llm_calls': 0,
+             'max_tokens': 0, 'max_network_attempts': 0}, 'author admission'),
+    (True, {'max_lr_fits': 1, 'max_policy_optimizations': 0, 'max_logical_llm_calls': 0,
+             'max_tokens': 0, 'max_network_attempts': 0}, r'lr_fits 90 \(limit 1\)'),
+    (True, {}, 'missing.*max_lr_fits')])
+def test_direct_nested_requires_admitted_numerical_schedule(settings, monkeypatch, admitted, limits, expected):
+    from appeals.experiments.nested_cv import build_nested_folds, evaluate_nested
+    from tests.experiments.test_nested_cv import synthetic_dev
+    from appeals.models import registry
+    dev = synthetic_dev()
+    monkeypatch.setattr(registry, 'build', lambda *a: pytest.fail('premature model construction'))
+    with pytest.raises(ValueError, match=expected):
+        evaluate_nested(dev, folds=build_nested_folds(dev, seed=41),
+                        candidates=[{'method':'encoder_lr'}], settings=settings, beta=.5,
+                        protocol={'execution_admitted':admitted, 'stage_limits':{'nested':limits}})
+
+
+def test_two_method_policy_roster_preflight_precedes_any_fit_or_save(sample_df, sample_split, settings, monkeypatch):
+    from dataclasses import replace
+    from appeals.eval import harness
+    from appeals.experiments import exp3
+    settings = replace(settings, fake_backends=True)
+    names = ['tfidf_lr', 'encoder_lr']
+    limits = {'max_lr_fits':0, 'max_policy_optimizations':1, 'max_logical_llm_calls':0,
+              'max_tokens':0, 'max_network_attempts':0}
+    declared = {'three_outcomes':{'methods': names}, 'synthetic_budget':{'exp3':limits}}
+    jobs = []
+    for name in names:
+        spec = {'method':name}
+        dev = harness.run_dev(spec, sample_df, sample_split, settings)
+        harness.bind_dev_protocol(dev, {'declared_protocol':declared}, [])
+        jobs.append((spec, dev, [{'x':.9,'y_max':.1,'basis':'synthetic'}]))
+    files = {p:p.read_bytes() for p in settings.data_dir.rglob('protocol.json')}
+    monkeypatch.setattr(exp3, 'fit_three_way', lambda *a, **kw: pytest.fail('premature scenario fit'))
+    for spec, dev, cases in jobs:
+        with pytest.raises(ValueError, match='complete declared'):
+            harness.bind_three_way_policies(spec, dev, sample_df, sample_split, settings, cases,
+                                            lock_dir=settings.data_dir / 'locks')
+    with pytest.raises(ValueError, match=r'policy_optimizations 2 \(limit 1\)'):
+        harness.bind_three_way_policy_batch(jobs, sample_df, sample_split, settings,
+                                            lock_dir=settings.data_dir / 'locks')
+    assert files == {p:p.read_bytes() for p in settings.data_dir.rglob('protocol.json')}
+
+
+@pytest.mark.parametrize('synthetic_transport,expected_calls,expected_error', [
+    (True, 5, r'network attempt 6 exceeds per-request limit 5'),
+    (False, 0, r'real transport requires explicit real-stage admission')])
+def test_probe_transport_enforces_backend_and_actual_retries(settings,tmp_path,synthetic_transport,
+                                                            expected_calls, expected_error):
+    from dataclasses import replace
+    from tests.models.llm.test_client import Transport, StatusError
+    from appeals.models.llm.client import LLMClient
+    from appeals.experiments.budget import run_technical_probes
+    transport = Transport(StatusError(503))
+    settings = replace(settings, fake_backends=True, llm_base_url='http://unused',
+                       llm_api_key='test', llm_model='test')
+    limits = {'max_lr_fits':0, 'max_policy_optimizations':0, 'max_logical_llm_calls':1,
+              'max_tokens':192, 'max_network_attempts':5}
+    protocol = {'execution_admitted':False, 'synthetic_budget':{'probes':limits},
+                'search':{'budget':{'max_input_tokens_per_call':128}}}
+    client = LLMClient(settings, tmp_path/'cache.sqlite', transport=transport,
+                       synthetic_transport=synthetic_transport, max_retries=6,
+                       sleep=lambda seconds: None)
+    def request(_):
+        return client.complete([{'role':'user','content':'synthetic'}],temperature=0)
+    with pytest.raises(ValueError, match=expected_error):
+        run_technical_probes(protocol, settings=settings, probes=[{'requests':1}], request=request)
+    assert transport.calls == expected_calls

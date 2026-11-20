@@ -115,13 +115,16 @@ class LLMClient:
         timeout: float = 120,
         transport: Any = None,
         sleep: Any = time.sleep,
+        synthetic_transport: bool = False,
     ) -> None:
         base_url, api_key, self.model = settings.require_llm()
         self._cache_contract = self._implementation_identity()
         self._endpoint = base_url
         self._deployment_version = settings.llm_deployment_version
         self._host = urlsplit(base_url).netloc  # в ключе кэша: та же модель у другого провайдера — другие ответы
-        self._live_transport = transport is None
+        if synthetic_transport and transport is None:
+            raise ValueError("synthetic transport must be supplied explicitly")
+        self._live_transport = not synthetic_transport
         if transport is None:
             import openai
 
@@ -169,7 +172,9 @@ class LLMClient:
         """Ответ транспорта; None после исчерпания повторов; `_Rejected` — отказ 4xx без повторов."""
         self._attempts = 0
         self._retry_wait = 0.0
+        from appeals.experiments.budget import check_transport_attempt
         for attempt in range(self.max_retries + 1):
+            check_transport_attempt(live=self._live_transport, attempt=attempt + 1)
             self._attempts += 1
             try:
                 return self.transport.create(**kwargs)
@@ -195,7 +200,8 @@ class LLMClient:
         logprobs: bool = True,
         max_tokens: int = DEFAULT_MAX_TOKENS,
     ) -> LLMReply:
-        from appeals.experiments.budget import check_request_context
+        from appeals.experiments.budget import check_request_context, check_transport_identity
+        check_transport_identity(live=self._live_transport)
         check_request_context(messages, max_tokens)
         key = self._key(messages, temperature, run, logprobs, max_tokens)
         row = self._db.execute(
@@ -271,13 +277,13 @@ class LLMClient:
         отвергается. Прочая упавшая проба — `LLMUnavailableError`, а не False: иначе временный сбой
         молча переключил бы оценку с logprobs на голоса.
         """
+        from appeals.experiments.budget import require_probe_admission
+        require_probe_admission(live=self._live_transport)
         key = self._key(PROBE_MESSAGES, 0., 0, True, DEFAULT_MAX_TOKENS)
         row = self._db.execute('SELECT supported, status FROM capabilities WHERE key = ?', (key,)).fetchone()
         if row is not None:
             self.logprobs_probe_status = row[1]
             return bool(row[0])
-        from appeals.experiments.budget import require_probe_admission
-        require_probe_admission(live=self._live_transport)
         reply = self.complete(PROBE_MESSAGES, temperature=0.0)
         if reply.failed and not reply.rejected:
             raise LLMUnavailableError("LLM не ответил на пробу logprobs: повторите прогон позже")

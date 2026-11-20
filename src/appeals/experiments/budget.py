@@ -9,13 +9,14 @@ from appeals.experiments.execution import BudgetError, index_graph
 METRICS = ('lr_fits', 'policy_optimizations', 'logical_llm_calls', 'tokens', 'network_attempts')
 
 
+_live_admission = ContextVar("research_live_admission", default=False)
 _context = ContextVar("research_request_context", default=None)
 
 
 @contextmanager
 def request_context(*, max_input_tokens, context_window, count_tokens, stage="research", calls=None):
     """Bind a verified prompt counter to this execution, including cache hits."""
-    token = _context.set((max_input_tokens, context_window, count_tokens, stage, [calls]))
+    token = _context.set((max_input_tokens, context_window, count_tokens, stage, [calls, calls]))
     try:
         yield
     finally:
@@ -34,29 +35,49 @@ def check_request_context(messages, max_output):
         raise BudgetError(f"{stage}: missing verified context budget")
     size = counter(messages)
     if type(size) is not int or size < 0 or size > max_input or size + max_output > window:
-        raise BudgetError(f"{stage}: request exceeds context budget (input limit {max_input}, window {window})")
+        raise BudgetError(f"{stage}: request exceeds context budget: input {size} (limit {max_input}), "
+                          f"input + output {size} + {max_output} (limit {window})")
     if remaining[0] is not None:
         if remaining[0] <= 0:
-            raise BudgetError(f"{stage}: logical request limit exhausted")
+            raise BudgetError(f"{stage}: logical requests {remaining[1] + 1} exceed limit {remaining[1]}")
         remaining[0] -= 1
 
 
 def require_probe_admission(*, live):
     from appeals.experiments.execution import active_operation
     node = active_operation()
-    if live and (node is None or node["operation"] != "technical_probe"):
+    if live and (not _live_admission.get() or node is None or node["operation"] != "technical_probe"):
         raise BudgetError("probes: live transport requires an admitted probe graph")
     guard = _context.get()
     if (live or guard is not None) and (guard is None or guard[3] != "probes" or guard[4][0] is None):
         raise BudgetError("probes: explicit request budget and verified context required")
 
 
+@contextmanager
 def stage_request_context(protocol, settings, stage, calls=None):
     maximum = protocol.get("search", {}).get("budget", {}).get("max_input_tokens_per_call")
-    return request_context(
-        max_input_tokens=maximum, context_window=maximum + 64 if type(maximum) is int else None,
-        count_tokens=(lambda messages: sum(len(m["content"].split()) for m in messages))
-                     if settings.fake_backends else None, stage=stage, calls=calls)
+    admitted = _live_admission.set(not settings.fake_backends and protocol.get("execution_admitted") is True)
+    try:
+        with request_context(
+                max_input_tokens=maximum, context_window=maximum + 64 if type(maximum) is int else None,
+                count_tokens=(lambda messages: sum(len(m["content"].split()) for m in messages))
+                             if settings.fake_backends else None, stage=stage, calls=calls):
+            yield
+    finally:
+        _live_admission.reset(admitted)
+
+
+def check_transport_identity(*, live):
+    guard = _context.get()
+    if guard is not None and live and not _live_admission.get():
+        raise BudgetError(f"{guard[3]}: real transport requires explicit real-stage admission")
+
+
+def check_transport_attempt(*, live, attempt):
+    """Charge every attempted transport call, including 503 retries."""
+    from appeals.experiments.execution import charge_network_attempt
+    check_transport_identity(live=live)
+    charge_network_attempt(attempt)
 
 
 def stage_graph(protocol, folds, *, stage, settings, **inputs):
@@ -282,4 +303,4 @@ def validate_budget(estimate: dict, limits: dict) -> None:
         if type(limit) is not int or limit < 0:
             raise ValueError(f'missing or invalid budget limit: max_{metric}')
         if type(estimate.get(metric)) is not int or not 0 <= estimate[metric] <= limit:
-            raise ValueError(f'budget exceeded: {metric}')
+            raise BudgetError(f'budget exceeded: {metric} {estimate.get(metric)} (limit {limit})')

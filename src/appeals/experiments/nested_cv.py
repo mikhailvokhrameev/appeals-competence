@@ -104,17 +104,25 @@ def validate_research_graph(dev, folds, candidates, split):
                 _check_fit(train, spec)
 
 
-def evaluate_nested(dev, *, folds, candidates, settings, beta: float, jobs=None, index=None) -> pd.DataFrame:
-    """Each row describes one outer validation part of one repeat."""
+def evaluate_nested(dev, *, folds, candidates, settings, beta: float, protocol=None) -> pd.DataFrame:
+    """Admit all nested operations before any method is constructed."""
+    import yaml
+    from appeals.models.keywords import REPO_ROOT
+    from appeals.experiments.budget import stage_graph, stage_request_context, summarize_budget
+    from appeals.experiments.execution import index_graph
     specs = validate_candidates(candidates)
     _validate_graph(dev, folds, specs)
-    if jobs is None:
-        jobs = []
-        for j in range(len(folds)):
-            jobs.append(dict(operation="outer_selection", fold_index=j, resolved_spec=specs))
-            if specs[0]["method"] == "cascade" and "first_stage_spec" in specs[0]:
-                for component in ("first_stage_spec", "second_stage_spec"):
-                    jobs.append(dict(operation="outer_control", fold_index=j, component=component))
+    if protocol is None:
+        protocol = yaml.safe_load((REPO_ROOT / "experiments/configs/protocol.yaml").read_text())
+    nodes = stage_graph(protocol, folds, stage="nested", settings=settings,
+                        grids={specs[0]["method"]: specs}, synthetic_auto_scoring=settings.fake_backends)
+    with stage_request_context(protocol, settings, "nested", summarize_budget(nodes)["logical_llm_calls"]):
+        return _evaluate_nested_schedule(dev, folds=folds, settings=settings, beta=beta,
+                                         jobs=nodes, index=index_graph(nodes))
+
+
+def _evaluate_nested_schedule(dev, *, folds, settings, beta, jobs, index):
+    """Consume the preflighted nested jobs from standalone or full dev admission."""
     rows = []
     for job in jobs:
         if job["operation"] not in {"outer_selection", "outer_control"}:

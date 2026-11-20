@@ -158,7 +158,7 @@ methods:
       max_tokens: 64
       seed: 20261022
       prompt: experiments/prompts/classify_v1.md
-      parser_version: ac9d425c72cc6a0ed1fe8f52f0b2fda3858ab4488c04295309b9d8e5065aca0d
+      parser_version: 5b530767953a8065ec36a6c697c5715e02d810023777bfc6dfebc47a456f8ff8
       render_version: 2
   llm_verify:
     candidates:
@@ -183,7 +183,7 @@ methods:
       max_tokens: 64
       seed: 20261022
       prompt: experiments/prompts/verify_v1.md
-      parser_version: ac9d425c72cc6a0ed1fe8f52f0b2fda3858ab4488c04295309b9d8e5065aca0d
+      parser_version: 5b530767953a8065ec36a6c697c5715e02d810023777bfc6dfebc47a456f8ff8
       render_version: 2
   llm_few:
     candidates:
@@ -212,7 +212,7 @@ methods:
       max_tokens: 64
       seed: 20261022
       prompt: experiments/prompts/classify_v1.md
-      parser_version: ac9d425c72cc6a0ed1fe8f52f0b2fda3858ab4488c04295309b9d8e5065aca0d
+      parser_version: 5b530767953a8065ec36a6c697c5715e02d810023777bfc6dfebc47a456f8ff8
       render_version: 2
       selection_policy: seeded_equal_classes_without_replacement_train_only
   cascade:
@@ -397,6 +397,7 @@ learning_curve:
   basis: TODO_feasible_group_sizes_and_budget
   shared_outer_validation: true
 three_outcomes:
+  methods: []
   quality_X: null
   error_Y: null
   scenarios: []
@@ -429,6 +430,7 @@ synthetic_budget:
     max_logical_llm_calls: 5000000
     max_tokens: 82240000000
     max_network_attempts: 25000000
+  nested: *fake_budget
   holdout: *fake_budget
   curve: *fake_budget
   exp3: *fake_budget

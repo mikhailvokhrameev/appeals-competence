@@ -242,13 +242,13 @@ def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, *,
     from appeals.eval.selection import select_method
     selection = None
     if research is not None:
-        from appeals.experiments.nested_cv import evaluate_nested
+        from appeals.experiments.nested_cv import _evaluate_nested_schedule
         from appeals.experiments.execution import execute_job, index_graph
         folds, graph = research
         index = index_graph(graph)
         jobs = [n for n in graph if n.get("method") == spec["method"]]
         candidates = next(n["resolved_spec"] for n in jobs if n["operation"] == "final_selection")
-        outer = evaluate_nested(df, folds=folds, candidates=candidates, settings=settings, beta=beta, jobs=jobs, index=index)
+        outer = _evaluate_nested_schedule(df, folds=folds, settings=settings, beta=beta, jobs=jobs, index=index)
         from appeals.experiments.protocol import atomic_bytes
         atomic_bytes(run_dir / "nested_cv.json", outer.to_json(orient="records", force_ascii=False).encode())
         final_job = next(n for n in jobs if n["operation"] == "final_selection")

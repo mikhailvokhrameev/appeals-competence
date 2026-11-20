@@ -399,7 +399,47 @@ def finalize_dev(spec, dev, df, split, settings, beta, n_boot=2000, *, three_way
 
 
 def bind_three_way_policies(spec, dev, df, split, settings, scenarios, *, lock_dir, beta=None, n_boot=None):
-    """Train and seal the declared addition only before any holdout access."""
+    return bind_three_way_policy_batch([(spec, dev, scenarios)], df, split, settings,
+                                       lock_dir=lock_dir, beta=beta, n_boot=n_boot)[0]
+
+
+def bind_three_way_policy_batch(items, df, split, settings, *, lock_dir, beta=None, n_boot=None):
+    """Admit the entire sealed method roster before fitting any scenario."""
+    from appeals.experiments.budget import stage_graph, stage_runner
+    from appeals.experiments.execution import BudgetError
+
+    entries = []
+    for spec, dev, scenarios in items:
+        old, seal = _check_policy_binding(spec, dev, df, split, lock_dir, beta, n_boot)
+        entries.append((spec, dev, list(scenarios), old, seal))
+    if not entries:
+        raise BudgetError("exp3: empty method roster")
+    names = [spec["method"] for spec, *_ in entries]
+    if len(set(names)) != len(names):
+        raise BudgetError("exp3: repeated method")
+    declarations = [seal["config"].get("experiment", {}).get("declared_protocol")
+                    for *_, seal in entries]
+    declared = declarations[0]
+    if any(other != declared for other in declarations[1:]):
+        raise BudgetError("exp3: method protocols differ")
+    runners = {}
+    if declared is not None:
+        nodes = stage_graph(declared, [], stage="exp3", settings=settings, n_dev=len(split.dev_ids),
+                            n_holdout=len(split.holdout_ids),
+                            grids={spec["method"]: [dev.selected_spec] for spec, dev, *_ in entries},
+                            scenarios={spec["method"]: cases for spec, _, cases, *_ in entries})
+        roster = declared.get("three_outcomes", {}).get("methods")
+        if not isinstance(roster, list) or sorted(roster) != sorted(names):
+            raise BudgetError("exp3: complete declared three_outcomes.methods roster required for stage budget")
+        for name in names:
+            runners[name] = stage_runner(nodes, protocol=declared, settings=settings, stage="exp3",
+                                         root="exp3/" + name)
+    return [_bind_policy_result(spec, dev, df, split, settings, scenarios, old, seal,
+                                runners.get(spec["method"]))
+            for spec, dev, scenarios, old, seal in entries]
+
+
+def _check_policy_binding(spec, dev, df, split, lock_dir, beta, n_boot):
     name, fingerprint, dhash, key = _holdout_key(spec,dev,df,split)
     if _blocking_locks(Path(lock_dir),key,name,fingerprint,dhash):
         raise HoldoutLockedError('cannot train policies after holdout access')
@@ -411,16 +451,10 @@ def bind_three_way_policies(spec, dev, df, split, settings, scenarios, *, lock_d
     if ((beta is not None and beta!=evaluation['beta']) or
             (n_boot is not None and n_boot!=evaluation['n_boot'])):
         raise HarnessError('cannot change frozen evaluation while adding policies')
-    # Restore the already frozen binary model, retaining its exact artifact and
-    # research/search context. Adding outcomes must not refit/reselect the model.
-    declared = seal['config'].get('experiment', {}).get('declared_protocol')
-    execute = None
-    if declared is not None:
-        from appeals.experiments.budget import stage_graph, stage_runner
-        nodes = stage_graph(declared, [], stage="exp3", settings=settings,
-                    grids={spec["method"]: [dev.selected_spec]}, n_dev=len(split.dev_ids),
-                    n_holdout=len(split.holdout_ids), scenarios={spec["method"]: scenarios})
-        execute = stage_runner(nodes, protocol=declared, settings=settings, stage="exp3", root="exp3/" + spec["method"])
+    return old, seal
+
+
+def _bind_policy_result(spec, dev, df, split, settings, scenarios, old, seal, execute):
     model=_restore_final(spec,dev,df,split,settings)
     policies=_fit_three_way_policies(model,dev,df,split,scenarios,execute=execute)
     extended=freeze_protocol({**seal['config'],'scenarios':list(scenarios)},
