@@ -424,3 +424,13 @@ cv_proposal:
 comparison_controls:
   cascade_first_stage: {source: llm_zero, component: first_stage_spec}
   cascade_verify_all: {source: llm_verify, component: second_stage_spec}
+
+# In-memory fake transport only. Research stage_limits require author approval.
+synthetic_budget:
+  dev: &fake_budget
+    max_lr_fits: 50000
+    max_policy_optimizations: 20000
+    max_logical_llm_calls: 5000000
+    max_tokens: 82240000000
+    max_network_attempts: 25000000
+  holdout: *fake_budget

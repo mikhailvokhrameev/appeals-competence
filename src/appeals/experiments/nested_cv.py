@@ -104,24 +104,36 @@ def validate_research_graph(dev, folds, candidates, split):
                 _check_fit(train, spec)
 
 
-def evaluate_nested(dev, *, folds, candidates, settings, beta: float) -> pd.DataFrame:
+def evaluate_nested(dev, *, folds, candidates, settings, beta: float, jobs=None) -> pd.DataFrame:
     """Each row describes one outer validation part of one repeat."""
     specs = validate_candidates(candidates)
     _validate_graph(dev, folds, specs)
-    protocol = GroupedSelectionProtocol(specs, settings, beta=beta)
+    if jobs is None:
+        jobs = []
+        for j in range(len(folds)):
+            jobs.append(dict(operation="outer_selection", fold_index=j, resolved_spec=specs))
+            if specs[0]["method"] == "cascade" and "first_stage_spec" in specs[0]:
+                for component in ("first_stage_spec", "second_stage_spec"):
+                    jobs.append(dict(operation="outer_control", fold_index=j, component=component))
     rows = []
-    for f in folds:
+    for job in jobs:
+        if job["operation"] not in {"outer_selection", "outer_control"}:
+            continue
+        f = folds[job["fold_index"]]
         train, val = dev.iloc[f["train_idx"]], dev.iloc[f["val_idx"]]
-        predictor = protocol(train, folds=f["inner_folds"])
-        def record(name, fitted):
-            rows.append(dict(repeat=f["repeat"], fold=f["fold"], method=name,
-                             selected_spec=fitted.selected_spec, validation_size=len(val),
-                             **binary_metrics(val.label.to_numpy(), fitted.predict(val), beta)))
-        selected = predictor.selected_spec
-        record(selected["method"], predictor)
-        if selected["method"] == "cascade" and "first_stage_spec" in selected:
-            for name, component in (("cascade_first_stage", "first_stage_spec"),
-                                    ("cascade_verify_all", "second_stage_spec")):
-                control = GroupedSelectionProtocol([selected[component]], settings, beta=beta)
-                record(name, control(train, folds=f["inner_folds"]))
+        if job["operation"] == "outer_selection":
+            grid = job["resolved_spec"]
+            name = grid[0]["method"]
+        else:
+            component = job["component"]
+            grid = [selected[component]]
+            if "resolved_spec" in job and job["resolved_spec"] != grid:
+                raise ValueError("cascade control differs from budgeted component")
+            name = "cascade_first_stage" if component == "first_stage_spec" else "cascade_verify_all"
+        predictor = GroupedSelectionProtocol(grid, settings, beta=beta)(train, folds=f["inner_folds"])
+        if job["operation"] == "outer_selection":
+            selected = predictor.selected_spec
+        rows.append(dict(repeat=f["repeat"], fold=f["fold"], method=name,
+                         selected_spec=predictor.selected_spec, validation_size=len(val),
+                         **binary_metrics(val.label.to_numpy(), predictor.predict(val), beta)))
     return pd.DataFrame(rows)

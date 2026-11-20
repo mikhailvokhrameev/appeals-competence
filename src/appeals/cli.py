@@ -211,6 +211,19 @@ def _synthetic_artifacts(value):
     return value
 
 
+def _research_budget(protocol, folds, *, stage, settings, **inputs):
+    from appeals.experiments.budget import build_execution_graph, summarize_budget, validate_budget
+    limits = protocol.get("synthetic_budget" if settings.fake_backends else "stage_limits", {}).get(stage)
+    input_limit = protocol.get("search", {}).get("budget", {}).get("max_input_tokens_per_call")
+    graph = build_execution_graph({**inputs, "max_input_tokens_per_call": input_limit},
+                                  folds, stage=stage)
+    estimate = summarize_budget(graph)
+    validate_budget(estimate, limits)
+    if estimate["logical_llm_calls"] and not settings.fake_backends:
+        raise ConfigError("research LLM execution requires a verified pre-transport context token counter")
+    return graph
+
+
 def _prepare_research_dev(cfg, df, split, settings):
     from appeals.eval.selection import declared_candidates
     from appeals.experiments.nested_cv import build_nested_folds, validate_research_graph
@@ -223,9 +236,11 @@ def _prepare_research_dev(cfg, df, split, settings):
     try:
         folds = build_nested_folds(df, seed=split.seed)
         validate_research_graph(df, folds, grids.values(), split)
+        graph = _research_budget(protocol, folds, stage="dev", settings=settings, grids=grids,
+                                 final_folds=split.folds, n_dev=len(df))
     except ValueError as err:
         raise ConfigError(f"research dev preflight: {err}") from err
-    return folds, grids
+    return folds, graph
 
 
 def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, *,
@@ -234,9 +249,10 @@ def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, *,
     selection = None
     if research is not None:
         from appeals.experiments.nested_cv import evaluate_nested
-        folds, grids = research
-        candidates = grids[spec["method"]]
-        outer = evaluate_nested(df, folds=folds, candidates=candidates, settings=settings, beta=beta)
+        folds, graph = research
+        jobs = [n for n in graph if n.get("method") == spec["method"]]
+        candidates = next(n["resolved_spec"] for n in jobs if n["operation"] == "final_selection")
+        outer = evaluate_nested(df, folds=folds, candidates=candidates, settings=settings, beta=beta, jobs=jobs)
         from appeals.experiments.protocol import atomic_bytes
         atomic_bytes(run_dir / "nested_cv.json", outer.to_json(orient="records", force_ascii=False).encode())
         selection = select_method(candidates, df, split, settings, beta, dataset_hash=df_hash)
@@ -372,6 +388,22 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
         if dev.final_state.get('context') != _protocol_context(cfg):
             raise HarnessError('experiment/search protocol changed after dev; repeat --stage dev')
         items.append((spec, dev, state, run_dir, out_dir))
+    if cfg.get("selection_space"):
+        protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
+        scenarios, policy_grids = {}, {}
+        for spec, dev, *_ in items:
+            seal = json.loads((Path(dev.final_state["directory"]) / "protocol.json").read_text())
+            if seal["selection"].get("three_way"):
+                scenarios[spec["method"]] = seal["config"]["scenarios"]
+                policy_grids[spec["method"]] = [dev.selected_spec]
+        if policy_grids:
+            # The binary holdout graph already budgets stage two on all rows.
+            # The actual union route requests each missing stage score once.
+            _research_budget(protocol, [], stage="exp3", settings=settings,
+                             grids=policy_grids, n_dev=len(split.dev_ids), scenarios=scenarios)
+        _research_budget(protocol, [], stage="holdout", settings=settings,
+                         grids={spec["method"]: [dev.selected_spec] for spec, dev, *_ in items},
+                         n_holdout=len(split.holdout_ids))
     if not force:
         msgs = [m for spec, dev, *_ in items if (m := check_holdout_lock(spec, dev, df, split, lock_dir))]
         if msgs:
@@ -420,6 +452,24 @@ def _run(args: argparse.Namespace) -> None:
         protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
         if protocol.get("execution_admitted") is not True:
             raise ConfigError("research protocol requires author confirmation before real execution")
+    from contextlib import nullcontext
+    from appeals.experiments.budget import request_context
+    guard = nullcontext()
+    if cfg.get("selection_space"):
+        protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
+        input_limit = protocol.get("search", {}).get("budget", {}).get("max_input_tokens_per_call")
+        # FakeLLM reports whitespace tokens in the user message. Count every role
+        # conservatively; a real deployment needs its exact tokenizer and template.
+        guard = request_context(
+            max_input_tokens=input_limit,
+            context_window=(input_limit + 64 if type(input_limit) is int else None),
+            count_tokens=(lambda messages: sum(len(m["content"].split()) for m in messages))
+                         if settings.fake_backends else None)
+    with guard:
+        _run_config(args, cfg, settings, synthetic, results_dir)
+
+
+def _run_config(args, cfg, settings, synthetic, results_dir):
     _apply_declared_statistics(cfg)
     cfg["data_source"] = "synthetic" if synthetic else "real"
     cfg['_frozen_context'] = {k: v for k, v in cfg.items() if k not in {'name', 'data_source', 'methods'}}
