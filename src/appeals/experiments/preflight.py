@@ -9,7 +9,7 @@ from sklearn.model_selection import StratifiedGroupKFold
 
 def _validate_labels(labels: pd.Series, k_values: tuple[int, ...], *, context: str) -> None:
     counts = labels.value_counts(dropna=False)
-    if set(counts.index) != {0, 1}:
+    if set(counts[counts > 0].index) != {0, 1}:
         raise ValueError(f"{context}: both classes 0 and 1 are required")
     for k in k_values:
         for label, need in ((1, (k + 1) // 2), (0, k // 2)):
