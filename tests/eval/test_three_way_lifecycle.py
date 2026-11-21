@@ -1,5 +1,6 @@
 """Synthetic final-run integration, stage routing, immutable reservation linkage."""
 import json
+from pathlib import Path
 import numpy as np
 import pytest
 from appeals.eval import harness
@@ -279,3 +280,73 @@ def test_reservation_blocks_binding_after_open_marker_failure(sample_df, sample_
     monkeypatch.setattr(harness, "_fit_policy_inputs", lambda *args: pytest.fail("optimization after reservation"))
     with pytest.raises(harness.HoldoutLockedError, match="reservation"):
         harness.bind_three_way_policies(spec, dev, sample_df, sample_split, settings, SCENARIOS, lock_dir=locks)
+
+
+@pytest.fixture
+def legacy_policy_chain(sample_df, sample_split, settings, tmp_path):
+    from copy import deepcopy
+
+    spec = {"method": "tfidf_lr"}
+    dev = harness.run_dev(spec, sample_df, sample_split, settings, n_boot=5)
+    snapshots = [deepcopy(dev)]
+    locks = tmp_path / "locks"
+    for basis in ("synthetic policy B", "synthetic policy C"):
+        scenarios = [dict(SCENARIOS[0], basis=basis)]
+        harness.bind_three_way_policies(spec, dev, sample_df, sample_split, settings, scenarios, lock_dir=locks)
+        snapshots.append(deepcopy(dev))
+    batches = [Path(item.final_state["directory"]).parent for item in snapshots[1:]]
+    index = {batch.name: json.loads((batch / "sources.json").read_text()) for batch in batches}
+    return spec, snapshots, batches, index, locks
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_legacy_policy_chain_accepts_only_verified_terminal_snapshot(
+    legacy_policy_chain, sample_df, sample_split, settings, mixed,
+):
+    spec, snapshots, batches, index, locks = legacy_policy_chain
+    root = settings.data_dir / "frozen"
+    for batch in batches[:1] if mixed else batches:
+        (batch / "sources.json").unlink()
+    if mixed:
+        del index[batches[1].name]
+    harness.atomic_json(root / "legacy-policy-sources.json", index)
+    for stale in snapshots[:-1]:
+        with pytest.raises(harness.HarnessError, match="superseded"):
+            harness.prepare_holdout(spec, stale, sample_df, sample_split, settings, locks, n_boot=5)
+        assert not locks.exists()
+    terminal = snapshots[-1]
+    result = harness.run_holdout(spec, terminal, sample_df, sample_split, settings, locks, n_boot=5)
+    assert result.three_way_artifact.protocol_hash == terminal.final_state["protocol_hash"]
+    with pytest.raises(harness.HoldoutLockedError):
+        harness.run_holdout(spec, terminal, sample_df, sample_split, settings, locks, n_boot=5)
+
+
+@pytest.mark.parametrize("damage", ["missing", "fork", "cycle", "manifest", "seal", "absent"])
+def test_invalid_legacy_policy_lineage_fails_closed(
+    legacy_policy_chain, sample_df, sample_split, settings, monkeypatch, damage,
+):
+    spec, snapshots, batches, index, locks = legacy_policy_chain
+    root = settings.data_dir / "frozen"
+    for batch in batches:
+        (batch / "sources.json").unlink()
+    a, b, c = [item.final_state["protocol_hash"] for item in snapshots]
+    if damage == "missing":
+        del index[batches[1].name]
+    elif damage == "fork":
+        index[batches[1].name] = {a: c}
+    elif damage == "cycle":
+        index[batches[0].name] = {c: b}
+    elif damage == "manifest":
+        index[batches[0].name] = {a: c}
+    elif damage == "seal":
+        path = Path(snapshots[1].final_state["directory"]) / "protocol.json"
+        seal = json.loads(path.read_text())
+        seal["config"]["scenarios"] = []
+        harness.atomic_json(path, seal)
+    if damage != "absent":
+        harness.atomic_json(root / "legacy-policy-sources.json", index)
+    monkeypatch.setattr(harness, "_fit_policy_inputs", lambda *args: pytest.fail("unexpected optimization"))
+    message = "superseded" if damage == "absent" else "legacy policy lineage"
+    with pytest.raises(harness.HarnessError, match=message):
+        harness.prepare_holdout(spec, snapshots[-1], sample_df, sample_split, settings, locks, n_boot=5)
+    assert not locks.exists()

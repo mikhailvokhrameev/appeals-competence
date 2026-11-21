@@ -543,9 +543,99 @@ def _publish_policy_batch(prepared, runners, df, split, settings):
     return [dev for _, dev, *_ in prepared]
 
 
+def _legacy_policy_successors(root: Path) -> dict[str, Path] | None:
+    """Validate the archival directions together with the published source indexes."""
+    root = root.resolve()
+    recovery = root / "legacy-policy-sources.json"
+    if not recovery.exists() and not recovery.is_symlink():
+        return None
+
+    def read(path):
+        if path.resolve() != path:
+            raise ValueError
+        return json.loads(path.read_text())
+
+    def checked_hash(value):
+        if (not isinstance(value, str) or len(value) != 64
+                or any(char not in "0123456789abcdef" for char in value)):
+            raise ValueError
+        return value
+
+    def immutable_seal(directory, digest, method):
+        seal = read(directory / "protocol.json")
+        if (seal.pop("protocol_hash") != digest or protocol_digest(seal) != digest
+                or seal["config"]["spec"]["method"] != method):
+            raise ValueError
+        seal["config"].pop("scenarios", None)
+        seal["selection"].pop("three_way", None)
+        return seal
+
+    try:
+        indexes = read(recovery)
+        if not isinstance(indexes, dict):
+            raise ValueError
+        outputs = {}
+        batches = []
+        legacy_names = set()
+        for manifest in root.glob("policies-*/manifest.json"):
+            batch = manifest.parent
+            source_index = batch / "sources.json"
+            legacy = not source_index.exists() and not source_index.is_symlink()
+            if legacy:
+                legacy_names.add(batch.name)
+            methods = {checked_hash(value): name for name, value in read(manifest).items()}
+            for digest in methods:
+                outputs.setdefault(digest, []).append(batch / digest)
+            edges = indexes[batch.name] if legacy else read(source_index)
+            if len(edges) != len(methods) or set(edges.values()) != set(methods):
+                raise ValueError
+            batches.append((batch, legacy, methods, edges))
+        if set(indexes) != legacy_names:
+            raise ValueError
+
+        successors = {}
+        for batch, legacy, methods, edges in batches:
+            for source, output in edges.items():
+                checked_hash(source)
+                target = batch / output
+                if target.resolve() != target or not (target / "protocol.json").is_file():
+                    raise ValueError
+                # The modern writer can include an unchanged member of an atomic batch.
+                if source == output and not legacy:
+                    continue
+                if source in successors:
+                    raise ValueError
+                if legacy:
+                    candidates = list(outputs.get(source, ()))
+                    base = root / source
+                    if (base / "protocol.json").is_file():
+                        candidates.append(base)
+                    method = methods[output]
+                    if (len(candidates) != 1
+                            or immutable_seal(candidates[0], source, method) != immutable_seal(target, output, method)):
+                        raise ValueError
+                successors[source] = target
+
+        visited = set()
+        for start in successors:
+            path = set()
+            while start in successors and start not in visited:
+                if start in path:
+                    raise ValueError
+                path.add(start)
+                start = successors[start].name
+            visited.update(path)
+        return successors
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        raise HarnessError("invalid legacy policy lineage") from None
+
+
 def _published_successor(root, state):
     # The source index becomes visible in the same rename as the entire batch.
     source_hash = state["protocol_hash"]
+    verified = _legacy_policy_successors(root)
+    if verified is not None:
+        return verified.get(source_hash)
     source = None
     indexed_batch = (Path(state["directory"]).parent / "sources.json").exists()
     for manifest in root.glob("policies-*/manifest.json"):
