@@ -250,23 +250,51 @@ def test_cli_probe_results_survive_embedder_refresh(tmp_path, monkeypatch, capsy
     assert len(calls) == 12
 
 
-def test_admitted_probe_graph_checks_actual_context_window_before_transport(tmp_path):
+def test_admitted_probe_graph_checks_actual_context_window_before_transport(tmp_path, monkeypatch):
+    import sys
+    from collections import UserDict
+
     import yaml
+
     from appeals.config import Settings
-    from appeals.experiments.budget import BudgetError, VerifiedProbeContext
+    from appeals.experiments.budget import BudgetError
+    from appeals.experiments.protocol import artifact_identity
     from appeals.models.llm.client import LLMClient
-    from appeals.models.llm.preflight import check_label_scoring
+    from appeals.models.llm.preflight import check_label_scoring, load_verified_probe_context
+
+    class AutoTokenizer:
+        @classmethod
+        def from_pretrained(cls, path, **kwargs):
+            return cls()
+
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, return_dict=True):
+            input_ids = list(range(40))
+            if return_dict:
+                # Transformers 5 returns a BatchEncoding (a UserDict) with two fields by default.
+                return UserDict(input_ids=input_ids, attention_mask=[1] * len(input_ids))
+            return input_ids
 
     class Stub:
         def create(self, **kwargs):
             pytest.fail("actual context window must be checked first")
+
+    monkeypatch.setitem(sys.modules, "transformers", NS(AutoTokenizer=AutoTokenizer))
+    artifact = tmp_path / "tokenizer"
+    artifact.mkdir()
+    (artifact / "tokenizer.json").write_text("{}")
+    config = tmp_path / "context.yaml"
+    config.write_text(yaml.safe_dump({
+        "tokenizer_path": str(artifact),
+        "tokenizer_fingerprint": artifact_identity(artifact)["fingerprint"],
+        "context_window": 100,
+    }))
 
     settings = Settings(tmp_path, tmp_path, "http://test", "stub", "stub")
     client = LLMClient(settings, tmp_path / "test.sqlite", transport=Stub())
     protocol = yaml.safe_load(_write_probe_config(tmp_path).read_text())
     with pytest.raises(BudgetError, match=r"input \+ output 40 \+ 64 .*limit 100"):
         check_label_scoring(client, {}, prompt_dir=PROMPT.parent, settings=settings, protocol=protocol,
-                            probe_context=VerifiedProbeContext(100, lambda _: 40, "test-counter"))
+                            probe_context=load_verified_probe_context(config))
 
 
 def test_cli_closed_protocol_does_not_initialize_probe_transport(tmp_path, monkeypatch, capsys):
@@ -305,7 +333,7 @@ def test_probe_context_validates_local_tokenizer_fingerprint_and_chat_template(t
             assert local_files_only and not trust_remote_code
             return cls()
 
-        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, return_dict=False):
             assert messages == [{"role": "user", "content": "synthetic"}]
             assert tokenize and add_generation_prompt
             return [1, 5, 11]

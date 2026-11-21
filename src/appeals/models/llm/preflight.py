@@ -133,9 +133,14 @@ def load_verified_probe_context(path: Path) -> VerifiedProbeContext:
 
     def count_tokens(messages):
         try:
-            return len(tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True))
+            token_ids = tokenizer.apply_chat_template(
+                messages, tokenize=True, add_generation_prompt=True, return_dict=False,
+            )
         except (TypeError, ValueError, RuntimeError):
             raise ConfigError("cannot count tokens using the verified chat template") from None
+        if not isinstance(token_ids, list) or not all(type(token_id) is int for token_id in token_ids):
+            raise ConfigError("verified chat template must return a flat list of token IDs")
+        return len(token_ids)
 
     return VerifiedProbeContext(window, count_tokens, actual)
 
