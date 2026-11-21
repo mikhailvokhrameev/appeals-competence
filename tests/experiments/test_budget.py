@@ -237,7 +237,7 @@ def test_two_method_policy_roster_preflight_precedes_any_fit_or_save(sample_df, 
     names = ['tfidf_lr', 'encoder_lr']
     limits = {'max_lr_fits':0, 'max_policy_optimizations':1, 'max_logical_llm_calls':0,
               'max_tokens':0, 'max_network_attempts':0}
-    declared = {'three_outcomes':{'methods': names}, 'synthetic_budget':{'exp3':limits}}
+    declared = {'three_outcomes':{'methods': names, 'scenarios':[{'x':.9,'y_max':.1,'basis':'synthetic'}]}, 'synthetic_budget':{'exp3':limits}}
     jobs = []
     for name in names:
         spec = {'method':name}
@@ -280,3 +280,100 @@ def test_probe_transport_enforces_backend_and_actual_retries(settings,tmp_path,s
     with pytest.raises(ValueError, match=expected_error):
         run_technical_probes(protocol, settings=settings, probes=[{'requests':1}], request=request)
     assert transport.calls == expected_calls
+
+
+def test_single_method_requires_all_sealed_scenarios(sample_df, sample_split, settings, monkeypatch):
+    from dataclasses import replace
+    from appeals.eval import harness
+    from appeals.experiments import exp3
+
+    settings = replace(settings, fake_backends=True)
+    spec = {'method': 'tfidf_lr'}
+    cases = [{'x': .9, 'y_max': .1, 'basis': 'synthetic A'},
+             {'x': .8, 'y_max': .2, 'basis': 'synthetic B'}]
+    limits = {'max_lr_fits': 0, 'max_policy_optimizations': 1, 'max_logical_llm_calls': 0,
+              'max_tokens': 0, 'max_network_attempts': 0}
+    declared = {'three_outcomes': {'methods': [spec['method']], 'scenarios': cases},
+                'synthetic_budget': {'exp3': limits}}
+    dev = harness.run_dev(spec, sample_df, sample_split, settings)
+    harness.bind_dev_protocol(dev, {'declared_protocol': declared}, [])
+    files = {p: p.read_bytes() for p in settings.data_dir.rglob('protocol.json')}
+    state = dict(dev.final_state)
+    monkeypatch.setattr(exp3, 'fit_three_way', lambda *a, **kw: pytest.fail('premature scenario fit'))
+    lock_dir = settings.data_dir / 'locks'
+    for supplied in (cases[:1], cases[1:], [], [cases[0], {**cases[1], 'y_max': .3}]):
+        with pytest.raises(ValueError, match='scenarios differ'):
+            harness.bind_three_way_policies(spec, dev, sample_df, sample_split, settings,
+                                            supplied, lock_dir=lock_dir)
+    with pytest.raises(ValueError, match=r'policy_optimizations 2 \(limit 1\)'):
+        harness.bind_three_way_policies(spec, dev, sample_df, sample_split, settings,
+                                        cases, lock_dir=lock_dir)
+    assert files == {p: p.read_bytes() for p in settings.data_dir.rglob('protocol.json')}
+    assert dev.final_state == state
+
+
+@pytest.mark.parametrize('failure', ['restore', 'invalid scenario', 'optimization'])
+def test_exp3_batch_preflights_and_publishes_as_one_unit(sample_df, sample_split, settings,
+                                                       monkeypatch, failure):
+    from dataclasses import replace
+    from pathlib import Path
+    from appeals.eval import harness
+    from appeals.experiments import exp3
+
+    settings = replace(settings, fake_backends=True)
+    names = ['tfidf_lr', 'encoder_lr']
+    cases = [{'x': .9, 'y_max': .1, 'basis': 'synthetic'}]
+    limits = {'max_lr_fits': 0, 'max_policy_optimizations': 2, 'max_logical_llm_calls': 0,
+              'max_tokens': 0, 'max_network_attempts': 0}
+    scenarios = dict.fromkeys(names, cases)
+    if failure == 'invalid scenario':
+        scenarios[names[1]] = [{**cases[0], 'y_max': -1}]
+    declared = {'three_outcomes': {'methods': names, 'scenarios': scenarios},
+                'synthetic_budget': {'exp3': limits}}
+    jobs = []
+    for name in names:
+        spec = {'method': name}
+        dev = harness.run_dev(spec, sample_df, sample_split, settings)
+        harness.bind_dev_protocol(dev, {'declared_protocol': declared}, [])
+        jobs.append((spec, dev, scenarios[name]))
+    states = [dict(dev.final_state) for _, dev, _ in jobs]
+    frozen = settings.data_dir / 'frozen'
+    files = {p: p.read_bytes() for p in frozen.rglob('*') if p.is_file()}
+    original_fit = exp3.fit_three_way
+    calls = []
+
+    def tracked_fit(*args, **kwargs):
+        calls.append(kwargs['basis'])
+        if failure == 'optimization' and len(calls) == 2:
+            raise ValueError('synthetic optimization failure')
+        return original_fit(*args, **kwargs)
+
+    def bind(items):
+        return harness.bind_three_way_policy_batch(items, sample_df, sample_split, settings,
+                                                   lock_dir=settings.data_dir / 'locks')
+
+    monkeypatch.setattr(exp3, 'fit_three_way', tracked_fit)
+    if failure == 'restore':
+        model = Path(states[1]['directory']) / 'model.pkl'
+        model.write_bytes(b'corrupted synthetic snapshot')
+        try:
+            with pytest.raises(harness.HarnessError, match='frozen model integrity failure'):
+                bind(jobs)
+        finally:
+            model.write_bytes(files[model])
+    else:
+        expected = 'invalid scenario' if failure == 'invalid scenario' else 'synthetic optimization failure'
+        with pytest.raises((ValueError, harness.HarnessError), match=expected):
+            bind(jobs)
+    assert len(calls) == (2 if failure == 'optimization' else 0)
+    assert states == [dev.final_state for _, dev, _ in jobs]
+    assert files == {p: p.read_bytes() for p in frozen.rglob('*') if p.is_file()}
+
+    if failure != 'invalid scenario':
+        stale_jobs = [(spec, replace(dev, final_state=state.copy()), scenarios[name])
+                      for (spec, dev, _), name, state in zip(jobs, names, states)]
+        bind(jobs)
+        calls_after_commit = len(calls)
+        bind(stale_jobs)
+        assert len(calls) == calls_after_commit
+        assert [dev.final_state for _, dev, _ in stale_jobs] == [dev.final_state for _, dev, _ in jobs]

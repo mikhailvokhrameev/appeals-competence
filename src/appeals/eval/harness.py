@@ -7,11 +7,14 @@ an identical frozen protocol; explicit overrides retain the historical audit.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
-from dataclasses import dataclass, field
+import os
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
@@ -338,27 +341,38 @@ def _restore_accounting(model, cost):
         raise HarnessError('unsupported frozen cost accounting')
 
 
-def _fit_three_way_policies(model, dev, df, split, scenarios, *, execute=None):
-    """Train only the added policies from saved train-OOF scores."""
-    policies=[]
-    if scenarios:
-        from appeals.experiments.exp3 import fit_three_way
-        train_y=_indexed(df,split,dev_only=True).loc[split.dev_ids,'label'].to_numpy()
-        if hasattr(model,'oof_stage_scores'):
-            stage_scores=model.oof_stage_scores
-            score_kind='stage_score'
+def _policy_inputs(model, dev, df, split):
+    from appeals.experiments.exp3 import _scores
+    labels = _indexed(df, split, dev_only=True).loc[split.dev_ids, 'label'].to_numpy()
+    if hasattr(model, 'oof_stage_scores'):
+        scores = model.oof_stage_scores
+        kind = 'stage_score'
+    else:
+        scores = dev.oof.groupby('id').score.mean().loc[split.dev_ids].to_numpy()
+        kind = dev.score_kind
+    scores = _scores(scores)
+    if kind == 'decision' or len(scores) != len(labels) or not np.isin(labels, [0, 1]).all():
+        raise HarnessError('exp3 requires aligned finite stage scores and binary labels')
+    return labels, scores, kind
+
+
+def _fit_policy_inputs(inputs, scenarios, execute=None):
+    from appeals.experiments.exp3 import fit_three_way
+    from appeals.experiments.execution import planned
+    labels, scores, kind = inputs
+    policies = []
+    for j, scenario in enumerate(scenarios):
+        if execute is None:
+            policy = fit_three_way(labels, scores, score_kind=kind, **scenario)
         else:
-            stage_scores=dev.oof.groupby('id').score.mean().loc[split.dev_ids].to_numpy()
-            score_kind=dev.score_kind
-        from appeals.experiments.execution import planned
-        for j, scenario in enumerate(scenarios):
-            if execute is None:
-                policy = fit_three_way(train_y, stage_scores, score_kind=score_kind, **scenario)
-            else:
-                policy = execute(planned, str(j), "policy_optimization", len(train_y), fit_three_way,
-                                 train_y, stage_scores, score_kind=score_kind, **scenario)
-            policies.append(policy.to_dict())
+            policy = execute(planned, str(j), "policy_optimization", len(labels), fit_three_way,
+                             labels, scores, score_kind=kind, **scenario)
+        policies.append(policy.to_dict())
     return policies
+
+
+def _fit_three_way_policies(model, dev, df, split, scenarios):
+    return _fit_policy_inputs(_policy_inputs(model, dev, df, split), scenarios) if scenarios else []
 
 
 def finalize_dev(spec, dev, df, split, settings, beta, n_boot=2000, *, three_way_scenarios=(), dataset_hash=None):
@@ -424,19 +438,89 @@ def bind_three_way_policy_batch(items, df, split, settings, *, lock_dir, beta=No
         raise BudgetError("exp3: method protocols differ")
     runners = {}
     if declared is not None:
+        contract = declared.get("three_outcomes", {})
+        roster = contract.get("methods")
+        if not isinstance(roster, list) or sorted(roster) != sorted(names):
+            raise BudgetError("exp3: complete declared three_outcomes.methods roster required for stage budget")
+        sealed = contract.get("scenarios")
+        per_method = sealed if isinstance(sealed, dict) else dict.fromkeys(names, sealed)
+        if set(per_method) != set(names) or any(not isinstance(v, list) or not v for v in per_method.values()):
+            raise BudgetError("exp3: complete sealed scenarios required for stage budget")
+        supplied = {spec["method"]: cases for spec, _, cases, *_ in entries}
+        if protocol_digest(per_method) != protocol_digest(supplied):
+            raise BudgetError("exp3: supplied scenarios differ from complete sealed stage budget")
         nodes = stage_graph(declared, [], stage="exp3", settings=settings, n_dev=len(split.dev_ids),
                             n_holdout=len(split.holdout_ids),
                             grids={spec["method"]: [dev.selected_spec] for spec, dev, *_ in entries},
-                            scenarios={spec["method"]: cases for spec, _, cases, *_ in entries})
-        roster = declared.get("three_outcomes", {}).get("methods")
-        if not isinstance(roster, list) or sorted(roster) != sorted(names):
-            raise BudgetError("exp3: complete declared three_outcomes.methods roster required for stage budget")
+                            scenarios=per_method)
+        entries = [(spec, dev, per_method[spec["method"]], old, seal)
+                   for spec, dev, _, old, seal in entries]
         for name in names:
             runners[name] = stage_runner(nodes, protocol=declared, settings=settings, stage="exp3",
                                          root="exp3/" + name)
-    return [_bind_policy_result(spec, dev, df, split, settings, scenarios, old, seal,
-                                runners.get(spec["method"]))
-            for spec, dev, scenarios, old, seal in entries]
+    # Validate every scenario, snapshot and score matrix before any optimization.
+    prepared = []
+    for spec, dev, cases, old, seal in entries:
+        for case in cases:
+            if (not isinstance(case, dict) or set(case) != {"x", "y_max", "basis"}
+                    or not isinstance(case["basis"], str) or not case["basis"].strip()
+                    or any(type(case[k]) not in (float, int) or not 0 <= case[k] <= 1
+                           for k in ("x", "y_max"))):
+                raise HarnessError("exp3: invalid scenario parameters")
+        model = _restore_final(spec, dev, df, split, settings)
+        inputs = _policy_inputs(model, dev, df, split) if cases else None
+        snapshot = (old / "model.pkl").read_bytes()
+        if hashlib.sha256(snapshot).hexdigest() != seal["artifacts"]["snapshot_sha256"]:
+            raise HarnessError("frozen model integrity failure")
+        prepared.append((spec, dev, cases, snapshot, seal, inputs))
+    if all(seal["config"].get("scenarios") == cases and
+           len(seal["selection"].get("three_way", [])) == len(cases)
+           for _, _, cases, _, seal, _ in prepared):
+        return [dev for _, dev, *_ in prepared]
+    return _publish_policy_batch(prepared, runners, df, split, settings)
+
+
+def _publish_policy_batch(prepared, runners, df, split, settings):
+    """Commit all seals with one directory rename; replay a completed batch without fitting."""
+    root = settings.data_dir / "frozen"
+    key = {spec["method"]: [seal["protocol_hash"], cases]
+           for spec, _, cases, _, seal, _ in prepared}
+    target = root / ("policies-" + protocol_digest(key))
+    fd = os.open(root, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not target.exists():
+            with TemporaryDirectory(dir=root) as temp:
+                staging = Path(temp) / "batch"
+                manifest = {}
+                for spec, _, cases, snapshot, seal, inputs in prepared:
+                    name = spec["method"]
+                    policies = _fit_policy_inputs(inputs, cases, runners.get(name)) if cases else []
+                    extended = freeze_protocol({**seal["config"], "scenarios": cases},
+                                               {**seal["selection"], "three_way": policies}, seal["artifacts"])
+                    digest = extended["protocol_hash"]
+                    atomic_bytes(staging / digest / "model.pkl", snapshot)
+                    atomic_json(staging / digest / "protocol.json", extended)
+                    manifest[name] = digest
+                atomic_json(staging / "manifest.json", manifest)
+                staging.rename(target)
+        else:
+            manifest = json.loads((target / "manifest.json").read_text())
+            for spec, dev, cases, _, seal, _ in prepared:
+                digest = manifest[spec["method"]]
+                directory = target / digest
+                cached = json.loads((directory / "protocol.json").read_text())
+                if (cached["config"] != {**seal["config"], "scenarios": cases}
+                        or cached["artifacts"] != seal["artifacts"]):
+                    raise HarnessError("exp3 batch does not match source snapshot or scenarios")
+                state = {**dev.final_state, "directory": str(directory), "protocol_hash": digest}
+                _restore_final(spec, replace(dev, final_state=state), df, split, settings)
+        for spec, dev, *_ in prepared:
+            digest = manifest[spec["method"]]
+            dev.final_state.update(directory=str(target / digest), protocol_hash=digest)
+        return [dev for _, dev, *_ in prepared]
+    finally:
+        os.close(fd)
 
 
 def _check_policy_binding(spec, dev, df, split, lock_dir, beta, n_boot):
@@ -452,18 +536,6 @@ def _check_policy_binding(spec, dev, df, split, lock_dir, beta, n_boot):
             (n_boot is not None and n_boot!=evaluation['n_boot'])):
         raise HarnessError('cannot change frozen evaluation while adding policies')
     return old, seal
-
-
-def _bind_policy_result(spec, dev, df, split, settings, scenarios, old, seal, execute):
-    model=_restore_final(spec,dev,df,split,settings)
-    policies=_fit_three_way_policies(model,dev,df,split,scenarios,execute=execute)
-    extended=freeze_protocol({**seal['config'],'scenarios':list(scenarios)},
-                            {**seal['selection'],'three_way':policies},seal['artifacts'])
-    directory=old.parent/extended['protocol_hash']
-    atomic_bytes(directory/'model.pkl',(old/'model.pkl').read_bytes())
-    atomic_json(directory/'protocol.json',extended)
-    dev.final_state.update(directory=str(directory),protocol_hash=extended['protocol_hash'])
-    return dev
 
 
 def bind_dev_protocol(dev, context, selection_results):
