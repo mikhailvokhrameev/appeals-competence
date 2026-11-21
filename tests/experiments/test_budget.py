@@ -377,3 +377,80 @@ def test_exp3_batch_preflights_and_publishes_as_one_unit(sample_df, sample_split
         bind(stale_jobs)
         assert len(calls) == calls_after_commit
         assert [dev.final_state for _, dev, _ in stale_jobs] == [dev.final_state for _, dev, _ in jobs]
+
+
+@pytest.mark.parametrize('holdout_first', [True, False])
+def test_policy_freeze_and_holdout_reservation_serialize(sample_df, sample_split, settings,
+                                                         monkeypatch, holdout_first):
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from threading import Event
+    from appeals.eval import harness
+
+    spec = {'method': 'tfidf_lr'}
+    dev = harness.run_dev(spec, sample_df, sample_split, settings)
+    cases = [{'x': .9, 'y_max': .1, 'basis': 'synthetic'}]
+    locks = settings.data_dir / 'locks'
+    frozen = settings.data_dir / 'frozen'
+    first_inside, contender_blocked, release = Event(), Event(), Event()
+    fits = []
+    reserve = harness.reserve_holdout
+    fit = harness._fit_policy_inputs
+    flock = harness.fcntl.flock
+
+    def pause():
+        first_inside.set()
+        assert release.wait(10)
+
+    def observed_reserve(*args, **kwargs):
+        if holdout_first:
+            pause()
+        return reserve(*args, **kwargs)
+
+    def observed_fit(*args, **kwargs):
+        fits.append(1)
+        if not holdout_first:
+            pause()
+        return fit(*args, **kwargs)
+
+    def observed_flock(fd, operation):
+        if (first_inside.is_set() and not release.is_set()
+                and operation == harness.fcntl.LOCK_EX
+                and harness.os.fstat(fd).st_ino == frozen.stat().st_ino):
+            with pytest.raises(BlockingIOError):
+                flock(fd, operation | harness.fcntl.LOCK_NB)
+            contender_blocked.set()
+        return flock(fd, operation)
+
+    monkeypatch.setattr(harness, 'reserve_holdout', observed_reserve)
+    monkeypatch.setattr(harness, '_fit_policy_inputs', observed_fit)
+    monkeypatch.setattr(harness.fcntl, 'flock', observed_flock)
+
+    def holdout():
+        return harness.prepare_holdout(spec, dev, sample_df, sample_split, settings, locks)
+
+    def bind():
+        return harness.bind_three_way_policies(spec, dev, sample_df, sample_split, settings, cases,
+                                               lock_dir=locks)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(holdout if holdout_first else bind)
+        try:
+            assert first_inside.wait(10)
+            second = pool.submit(bind if holdout_first else holdout)
+            assert contender_blocked.wait(10)
+        finally:
+            release.set()
+        if holdout_first:
+            pending = first.result()
+            with pytest.raises(harness.HoldoutLockedError):
+                second.result()
+            assert fits == []
+            assert not list(frozen.glob('policies-*'))
+        else:
+            first.result()
+            pending = second.result()
+            assert fits == [1]
+            assert pending.three_way_artifact.protocol_hash == dev.final_state['protocol_hash']
+        assert (Path(dev.final_state['directory']) / 'holdout-opened.json').exists()
+        pending.reservation.finish('failed')
