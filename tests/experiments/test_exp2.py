@@ -244,3 +244,28 @@ def test_actual_zero_and_few_shot_share_outer_validation(settings, monkeypatch):
                                  selection_protocol=protocol, k_values=(2, 4, 8))
         assert len(out) == 8
     assert seen['llm_zero'] == seen['llm_few'] == [ids for ids in expected for _ in range(4)]
+
+
+@pytest.mark.parametrize("difference", ["validation", "training", "sizes"])
+def test_paired_curve_rejects_different_membership_before_fit(settings, monkeypatch, difference):
+    from appeals.experiments.execution import BudgetError
+    from appeals.models import registry
+
+    from dataclasses import replace
+    settings = replace(settings, fake_backends=True)
+    dev = _synthetic_llm_frame(64)
+    def prepare(method, train, val, sizes):
+        selection = exp2.GroupedSelectionProtocol([{"method": method}], settings, inner_folds=2)
+        return exp2.prepare_learning_curve(dev, outer_folds=[(train, val)], train_sizes=sizes,
+                                           selection_protocol=selection)
+    val = range(48, 64)
+    first = prepare("all_cb", range(32), val, ("all",))
+    second = prepare("keywords", range(16, 48) if difference == "training" else range(32),
+                     range(32, 48) if difference == "validation" else val,
+                     (16, "all") if difference == "sizes" else ("all",))
+    monkeypatch.setattr(registry, "build", lambda *args: pytest.fail("model built before pair check"))
+    from appeals.models.keywords import REPO_ROOT
+    import yaml
+    protocol = yaml.safe_load((REPO_ROOT / "experiments/configs/protocol.yaml").read_text())
+    with pytest.raises(BudgetError, match="paired validation"):
+        exp2.evaluate_learning_curves([first, second], protocol=protocol)

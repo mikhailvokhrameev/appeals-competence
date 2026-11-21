@@ -148,8 +148,7 @@ methods:
     - seed
     - parser_version
     - render_version
-    range_rationale: 'Design basis: one balanced pair, two pairs, four pairs; requires at least four examples
-      per class in every inner train and verified context capacity; no assumption this holds.'
+    range_rationale: 'Fixed zero-shot prompt with no demonstration examples.'
     fixed_proposal:
       scoring: votes
       n_runs: 3
@@ -173,8 +172,7 @@ methods:
     - seed
     - parser_version
     - render_version
-    range_rationale: 'Design basis: one balanced pair, two pairs, four pairs; requires at least four examples
-      per class in every inner train and verified context capacity; no assumption this holds.'
+    range_rationale: 'Fixed zero-shot prompt with no demonstration examples.'
     fixed_proposal:
       scoring: votes
       n_runs: 3

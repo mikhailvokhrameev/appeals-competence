@@ -863,3 +863,47 @@ def test_actual_research_dev_and_freeze_consume_graph(env, tmp_path, monkeypatch
         assert _run('dev', env[1], '--data', 'synthetic', '--fake', config=config) == 0
         assert built == expected
         assert list(env[1].rglob('model.pkl'))
+
+
+def test_partial_research_dev_admits_full_lr_roster(env, tmp_path, monkeypatch, capsys):
+    from appeals.eval import selection
+
+    methods = ["tfidf_lr", "encoder_lr"]
+    config = _research_config(tmp_path, methods)
+    cfg = yaml.safe_load(config.read_text())
+    protocol = yaml.safe_load(Path(cfg["protocol"]).read_text())
+    cfg["split"].update(n_folds=5, n_repeats=1)
+    protocol["synthetic_budget"]["dev"]["max_lr_fits"] = 96
+    path = tmp_path / "protocol.yaml"
+    path.write_text(yaml.safe_dump(protocol))
+    cfg["protocol"] = str(path)
+    config.write_text(yaml.safe_dump(cfg))
+    monkeypatch.setattr(selection, "declared_candidates", lambda name, _: [{"method": name}])
+    monkeypatch.setattr(registry, "build", lambda *args: pytest.fail("model built before admission"))
+    for name in methods:
+        err = _refused(capsys, "dev", env[1], "--data", "synthetic", "--fake", "--methods", name, config=config)
+        assert "lr_fits 192 (limit 96)" in err
+
+
+def test_partial_research_holdout_admits_all_frozen_methods(env, tmp_path, monkeypatch, capsys, sample_split):
+    from types import SimpleNamespace
+
+    methods = ["llm_zero", "llm_verify"]
+    config = _research_config(tmp_path, methods)
+    cfg = yaml.safe_load(config.read_text())
+    protocol = yaml.safe_load(Path(cfg["protocol"]).read_text())
+    cfg["protocol"] = str(tmp_path / "protocol.yaml")
+    config.write_text(yaml.safe_dump(cfg))
+    (tmp_path / "protocol.json").write_text('{"selection": {}}')
+    def frozen(source, spec, split, *args):
+        return SimpleNamespace(selected_spec={**spec, "scoring": "votes", "n_runs": 1},
+                               final_state={"directory": str(tmp_path), "context": {}}), {}
+    monkeypatch.setattr(cli, "_load_dev", frozen)
+    monkeypatch.setattr(cli, "_protocol_context", lambda cfg: {})
+    monkeypatch.setattr(cli, "prepare_holdout", lambda *args, **kwargs: pytest.fail("premature holdout"))
+    protocol["synthetic_budget"]["holdout"]["max_logical_llm_calls"] = len(sample_split.holdout_ids)
+    Path(cfg["protocol"]).write_text(yaml.safe_dump(protocol))
+    monkeypatch.setattr(cli, "_split", lambda *args: sample_split)
+    for name in methods:
+        err = _refused(capsys, "holdout", env[1], "--data", "synthetic", "--fake", "--methods", name, config=config)
+        assert "budget exceeded: logical_llm_calls" in err

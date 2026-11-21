@@ -363,7 +363,7 @@ def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir
     print(f"holdout {spec['method']}: {shown}{_stages_text(res.metrics)} -> {path}")
 
 
-def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, dev_sources=None) -> None:
+def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, dev_sources=None, methods=None) -> None:
     """Все методы конфига: проверка замков -> оценки -> замки -> интервалы и запись.
 
     Замки ставятся только после того, как каждый метод получил оценки: сбой метода не запирает остальные.
@@ -402,6 +402,8 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
         _research_budget(protocol, [], stage="holdout", settings=settings,
                          grids={spec["method"]: [dev.selected_spec] for spec, dev, *_ in items},
                          n_holdout=len(split.holdout_ids))
+    if methods:
+        items = [item for item in items if item[0]["method"] in methods]
     if not force:
         msgs = [m for spec, dev, *_ in items if (m := check_holdout_lock(spec, dev, df, split, lock_dir))]
         if msgs:
@@ -472,21 +474,22 @@ def _run_config(args, cfg, settings, synthetic, results_dir):
         unknown = set(args.methods) - set(names)
         if unknown:
             raise ConfigError('неизвестные методы в --methods')
-        cfg['methods'] = [s for s in cfg['methods'] if s['method'] in args.methods]
-        names = [s['method'] for s in cfg['methods']]
+        names = list(args.methods)
+    selected = [spec for spec in cfg['methods'] if spec['method'] in names]
     name, beta = cfg["name"], float(cfg.get("beta", 0.5))
     df = _load_data(cfg, settings, synthetic)
     df_hash = data_hash(df)
     raw_index = RawDataIndex.from_frame(df) if args.stage == "dev" else None
     split = _split(cfg, df, settings.data_dir / "splits" / f"{name}.json", df_hash)
     if args.stage == "holdout":
-        _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, args.force, args.dev_sources)
+        holdout_cfg = cfg if cfg.get("selection_space") else {**cfg, "methods": selected}
+        _holdout_all(holdout_cfg, df, split, settings, beta, results_dir, df_hash, args.force, args.dev_sources, names)
     else:
         dev_frame = df.set_index(df["id"].astype(str), drop=False).loc[split.dev_ids].copy()
         dev_frame["group"] = dev_frame.index.map(split.groups)
         research = _prepare_research_dev(cfg, dev_frame, split, settings) if cfg.get("selection_space") else None
         failed = []
-        for spec in cfg["methods"]:
+        for spec in selected:
             method = str(spec.get("method"))
             run_dir = settings.data_dir / "runs" / name / method
             out_dir = results_dir / name / method / "dev"
