@@ -125,21 +125,29 @@ def evaluate_learning_curves(prepared_curves, *, protocol, beta=.5):
     work = []
     settings = prepared_curves[0].protocol.settings
     paired = None
+    paired_counts = None
     for prepared in prepared_curves:
         selection = prepared.protocol
         _check_prepared(prepared, selection)
         if not isinstance(selection, GroupedSelectionProtocol) or selection.settings != settings:
             raise BudgetError("curve: shared execution settings required")
         membership = {}
+        counts = Counter()
         for base, subset, val, _ in prepared.parts:
             key = (base["repeat"], base["fold"], base["size"])
             ids = (None if subset is None else tuple(subset.id.astype(str)), tuple(val.id.astype(str)))
             if key in membership and membership[key] != ids:
                 raise BudgetError("curve: ambiguous paired prefix")
             membership[key] = ids
+            counts[key] += 1
         if paired is not None and paired != membership:
             raise BudgetError("curve: paired validation and training prefix IDs must match for every key")
-        paired = membership
+        if paired_counts is not None and paired_counts != counts:
+            raise BudgetError("curve: paired point multiplicity must match for every key")
+        paired, paired_counts = membership, counts
+
+    for prepared in prepared_curves:
+        selection = prepared.protocol
         folds = [dict(inner_folds=inner, train_idx=range(len(subset)), val_idx=range(len(val)))
                  for _, subset, val, inner in prepared.parts if subset is not None]
         name = selection.candidates[0]["method"]

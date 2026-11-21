@@ -246,7 +246,7 @@ def test_actual_zero_and_few_shot_share_outer_validation(settings, monkeypatch):
     assert seen['llm_zero'] == seen['llm_few'] == [ids for ids in expected for _ in range(4)]
 
 
-@pytest.mark.parametrize("difference", ["validation", "training", "sizes"])
+@pytest.mark.parametrize("difference", ["validation", "training", "sizes", "repeat_all", "repeat_unavailable"])
 def test_paired_curve_rejects_different_membership_before_fit(settings, monkeypatch, difference):
     from appeals.experiments.execution import BudgetError
     from appeals.models import registry
@@ -259,13 +259,42 @@ def test_paired_curve_rejects_different_membership_before_fit(settings, monkeypa
         return exp2.prepare_learning_curve(dev, outer_folds=[(train, val)], train_sizes=sizes,
                                            selection_protocol=selection)
     val = range(48, 64)
-    first = prepare("all_cb", range(32), val, ("all",))
+    sizes = (33, "all") if difference == "repeat_unavailable" else ("all",)
+    repeated = (sizes[0], *sizes) if difference.startswith("repeat_") else sizes
+    first = prepare("all_cb", range(32), val, repeated)
     second = prepare("keywords", range(16, 48) if difference == "training" else range(32),
                      range(32, 48) if difference == "validation" else val,
-                     (16, "all") if difference == "sizes" else ("all",))
+                     (16, "all") if difference == "sizes" else sizes)
     monkeypatch.setattr(registry, "build", lambda *args: pytest.fail("model built before pair check"))
     from appeals.models.keywords import REPO_ROOT
     import yaml
     protocol = yaml.safe_load((REPO_ROOT / "experiments/configs/protocol.yaml").read_text())
-    with pytest.raises(BudgetError, match="paired validation"):
-        exp2.evaluate_learning_curves([first, second], protocol=protocol)
+    from appeals.experiments import budget
+    monkeypatch.setattr(budget, "stage_graph", lambda *args, **kwargs: pytest.fail("budget built before pair check"))
+    message = "paired point multiplicity" if difference.startswith("repeat_") else "paired validation"
+    for order in ([first, second], [second, first]):
+        with pytest.raises(BudgetError, match=message):
+            exp2.evaluate_learning_curves(order, protocol=protocol)
+
+
+def test_paired_curve_keeps_shared_repetitions_and_distinct_targets(settings):
+    from dataclasses import replace
+    from appeals.models.keywords import REPO_ROOT
+    import yaml
+
+    settings = replace(settings, fake_backends=True)
+    dev = _synthetic_llm_frame(64)
+    sizes = (15, 15, 16, "all")
+    prepared = [
+        exp2.prepare_learning_curve(dev, outer_folds=[(range(32), range(48, 64))],
+                                   train_sizes=sizes,
+                                   selection_protocol=exp2.GroupedSelectionProtocol(
+                                       [{"method": method}], settings, inner_folds=2))
+        for method in ("all_cb", "keywords")
+    ]
+    for curve in prepared:
+        assert curve.parts[0][1].id.tolist() == curve.parts[2][1].id.tolist()
+    protocol = yaml.safe_load((REPO_ROOT / "experiments/configs/protocol.yaml").read_text())
+    for frame in exp2.evaluate_learning_curves(prepared, protocol=protocol):
+        assert frame["size"].tolist() == list(sizes)
+        assert frame["status"].tolist() == ["evaluated"] * 4
