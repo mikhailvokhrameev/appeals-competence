@@ -907,3 +907,124 @@ def test_partial_research_holdout_admits_all_frozen_methods(env, tmp_path, monke
     for name in methods:
         err = _refused(capsys, "holdout", env[1], "--data", "synthetic", "--fake", "--methods", name, config=config)
         assert "budget exceeded: logical_llm_calls" in err
+
+
+@pytest.fixture(scope="module")
+def shipped_research_dev(tmp_path_factory):
+    root = tmp_path_factory.mktemp("shipped-research")
+    protocol = yaml.safe_load((SMOKE.parent / "protocol.yaml").read_text())
+    for method in protocol["methods"].values():
+        method["candidates"] = method["candidates"][:1]
+    for kind in ("bootstrap", "test"):
+        protocol["statistics"][kind]["n_resamples"] = 5
+    registry_path = root / "protocol.yaml"
+    registry_path.write_text(yaml.safe_dump(protocol))
+    configs = {}
+    for name in ("exp1", "exp1_base", "exp1_llm"):
+        cfg = yaml.safe_load((SMOKE.parent / f"{name}.yaml").read_text())
+        cfg["protocol"] = str(registry_path)
+        configs[name] = root / f"{name}.yaml"
+        configs[name].write_text(yaml.safe_dump(cfg))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(root)
+        patch.delenv("APPEALS_CACHE_DIR", raising=False)
+        for name in ("exp1_base", "exp1_llm"):
+            assert _run("dev", root / "results", "--data", "synthetic", "--fake", config=configs[name]) == 0
+    return configs, root / "results/_state"
+
+
+@pytest.fixture
+def separate_research_runs(shipped_research_dev, env):
+    from shutil import copytree
+
+    configs, source_state = shipped_research_dev
+    _, results = env
+    state = results / "_state"
+    copytree(source_state / "runs", state / "runs")
+    return configs["exp1"], results, state
+
+
+def test_shipped_research_configs_reuse_separate_dev_and_compare(separate_research_runs, monkeypatch, capsys):
+    import hashlib
+    from appeals.eval.harness import ACCESS_LOG
+
+    config, results, state = separate_research_runs
+    originals = {}
+    for path in (state / "runs").rglob("dev.json"):
+        seal = Path(json.loads(path.read_text())["final_state"]["directory"]) / "protocol.json"
+        for source in (path, seal):
+            originals[source] = hashlib.sha256(source.read_bytes()).hexdigest()
+    assert len(originals) == 16
+    monkeypatch.setattr(registry, "build", lambda *a, **kw: pytest.fail("model built after dev"))
+    assert _run("holdout", results, "--data", "synthetic", "--fake", "--dev-sources", "exp1_base", "exp1_llm",
+                config=config) == 0
+    compare = ["compare", str(config), "--data", "synthetic", "--out", str(results)]
+    assert cli.main(compare) == 0
+    methods = yaml.safe_load(config.read_text())["methods"]
+    assert len(methods) == 8
+    for spec in methods:
+        assert (results / "exp1" / spec["method"] / "holdout/manifest.json").is_file()
+    assert len((state / "locks" / ACCESS_LOG).read_text().splitlines()) == len(methods)
+    assert (results / "exp1/comparison.json").is_file()
+    assert not list((state / "runs/exp1").rglob("dev.json"))
+    assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in originals.items())
+    changed_config = results / "changed-comparison.yaml"
+    changed = yaml.safe_load(config.read_text())
+    changed["beta_robustness"] = [0.2, 1.0]
+    changed_config.write_text(yaml.safe_dump(changed))
+    with pytest.raises(SystemExit) as error:
+        cli.main([compare[0], str(changed_config), *compare[2:]])
+    assert error.value.code == 2
+    assert "comparison protocol" in capsys.readouterr().err
+
+    seal = state / "runs/exp1/hybrid/holdout_protocol.json"
+    seal.write_bytes((state / "runs/exp1/all_cb/holdout_protocol.json").read_bytes())
+    with pytest.raises(SystemExit) as error:
+        cli.main(compare)
+    assert error.value.code == 2
+    assert "frozen comparison protocol integrity failure" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("damage, message", [
+    ("missing", "ровно один источник"),
+    ("duplicate", "ровно один источник"),
+    ("split_fingerprint", "устарело"),
+    ("method_spec", "устарело"),
+    ("protocol_version", "protocol changed after dev"),
+    ("declared_protocol", "protocol changed after dev"),
+    ("bootstrap", "protocol changed after dev"),
+    ("beta_robustness", "protocol changed after dev"),
+    ("hypotheses", "frozen experiment context no longer matches dev"),
+])
+def test_research_dev_sources_reject_incompatible_input_before_reservation(
+    separate_research_runs, monkeypatch, capsys, damage, message,
+):
+    from shutil import copytree
+    from appeals.eval.harness import ACCESS_LOG
+
+    config, results, state = separate_research_runs
+    late = state / "runs/exp1_llm/hybrid/dev.json"
+    raw = json.loads(late.read_text())
+    if damage == "missing":
+        late.unlink()
+    elif damage == "duplicate":
+        copytree(late.parent, state / "runs/exp1_base/hybrid")
+    elif damage == "split_fingerprint":
+        raw[damage] = "another synthetic split"
+    elif damage == "method_spec":
+        raw[damage] = {"method": "cascade"}
+    else:
+        raw["final_state"]["context"][damage] = {
+            "protocol_version": "synthetic.invalid",
+            "declared_protocol": {"synthetic": True},
+            "bootstrap": {"n_boot": 17},
+            "beta_robustness": [0.2, 1.0],
+            "hypotheses": ["Changed after the seal was written"],
+        }[damage]
+    if damage != "missing":
+        late.write_text(json.dumps(raw))
+    monkeypatch.setattr(cli, "prepare_holdout", lambda *a, **kw: pytest.fail("premature reservation"))
+    err = _refused(capsys, "holdout", results, "--data", "synthetic", "--fake", "--methods", "all_cb",
+                   "--dev-sources", "exp1_base", "exp1_llm", config=config)
+    assert message in err
+    assert not list(state.rglob(ACCESS_LOG))

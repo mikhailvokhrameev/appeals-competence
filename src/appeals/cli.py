@@ -203,6 +203,15 @@ def _protocol_context(cfg):
     return context
 
 
+def _dev_source_contract(context: dict) -> dict:
+    """Compare executable settings across dev runs with different report scopes."""
+    from appeals.experiments.protocol import comparison_protocol
+
+    settings = {key: value for key, value in context.items()
+                if key not in {'hypotheses', 'report', 'beta_robustness'}}
+    return {**settings, 'comparison': comparison_protocol(context)}
+
+
 def _synthetic_artifacts(value):
     """Copy declared candidates with an explicit fake embedder identity for smoke only."""
     if isinstance(value, dict):
@@ -343,8 +352,10 @@ def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir
     res.scores.to_csv(run_dir / "holdout_scores.csv", index=False)
     manifest = _manifest(cfg, spec, res.config_hash, df_hash, split, beta, res.cost, len(res.scores), "holdout",
                          dev.frozen)
-    from appeals.experiments.protocol import public_protocol
-    seal = json.loads((Path(dev.final_state['directory']) / 'protocol.json').read_text())
+    from appeals.experiments.protocol import atomic_bytes, public_protocol
+    seal_bytes = (Path(dev.final_state['directory']) / 'protocol.json').read_bytes()
+    seal = json.loads(seal_bytes)
+    atomic_bytes(run_dir / "holdout_protocol.json", seal_bytes)
     manifest.update(public_protocol(seal))
     manifest.update(selected_spec=dev.selected_spec, score_kind=dev.score_kind,
                     holdout_frozen=res.frozen, holdout_evaluations=res.evaluations,
@@ -372,6 +383,8 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
     n_boot = int(cfg.get("bootstrap", {}).get("n_boot", 2000))
     lock_dir = settings.data_dir / "locks"
     items = []
+    context = _protocol_context(cfg)
+    expected_context = _dev_source_contract(context) if dev_sources else context
     for spec in cfg["methods"]:
         run_dir = settings.data_dir / "runs" / name / str(spec.get("method"))
         out_dir = results_dir / name / str(spec.get("method")) / "holdout"
@@ -383,7 +396,10 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
                 raise ConfigError(f"нужен ровно один источник dev для {spec['method']}")
             source = candidates[0]
         dev, state = _load_dev(source, spec, split, df_hash, beta, settings)
-        if dev.final_state.get('context') != _protocol_context(cfg):
+        source_context = dev.final_state.get('context')
+        if dev_sources and isinstance(source_context, dict):
+            source_context = _dev_source_contract(source_context)
+        if source_context != expected_context:
             raise HarnessError('experiment/search protocol changed after dev; repeat --stage dev')
         items.append((spec, dev, state, run_dir, out_dir))
     if cfg.get("selection_space"):
@@ -402,6 +418,7 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
         _research_budget(protocol, [], stage="holdout", settings=settings,
                          grids={spec["method"]: [dev.selected_spec] for spec, dev, *_ in items},
                          n_holdout=len(split.holdout_ids))
+    source_items = items
     if methods:
         items = [item for item in items if item[0]["method"] in methods]
     if not force:
@@ -410,7 +427,7 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
             raise HoldoutLockedError("; ".join(msgs))
     # Validate every final snapshot before opening any method's holdout.
     from appeals.eval.harness import _restore_final
-    for spec, dev, *_ in items:
+    for spec, dev, *_ in (source_items if dev_sources else items):
         _restore_final(spec, dev, df, split, settings)
     pending = []
     try:
@@ -585,9 +602,11 @@ def compare_results(args: argparse.Namespace) -> int:
             if manifest.get('scores_sha256') != digest:
                 raise HarnessError('оценки не соответствуют агрегатам holdout (возможно, выполнен --force)')
             frame = pd.read_csv(scores_path, dtype={'id': str})
-            dev_state = json.loads((settings.data_dir / 'runs' / source / name / 'dev.json').read_text(encoding='utf-8'))
-            final = dev_state.get('final_state', {})
-            seal = json.loads((Path(final['directory']) / 'protocol.json').read_text(encoding='utf-8'))
+            seal_path = scores_path.with_name('holdout_protocol.json')
+            if not seal_path.exists():
+                dev_state = json.loads(scores_path.with_name('dev.json').read_text(encoding='utf-8'))
+                seal_path = Path(dev_state['final_state']['directory']) / 'protocol.json'
+            seal = json.loads(seal_path.read_text(encoding='utf-8'))
             frame.attrs.update(result_dir=directory, scores_sha256=digest, frozen_protocol=seal)
             frames[name] = frame
         compare(root / cfg['name'], frames, df, split, beta=float(cfg.get('beta', .5)),
