@@ -1,6 +1,6 @@
 # Research execution requires explicit author admission and numerical stage_limits.
-protocol_version: 2026-11-09.16D.proposal2
-status: proposal_pending_author_16L
+protocol_version: 2026-11-20.grouped-votes.1
+status: design_agreed_execution_pending
 execution_admitted: false
 seed: 20261022
 primary_metric:
@@ -25,7 +25,7 @@ selection:
   canonical_spec_order: sorted_canonical_json_utf8
   optimality_scope: declared_finite_space_only
 search:
-  strategy: exhaustive_finite_proposal
+  strategy: exhaustive_finite_grid
   budget:
     max_candidates_per_method: 30
     max_input_tokens_per_call: 16384
@@ -81,7 +81,7 @@ methods:
     - sublinear_tf
     - max_iter
     - seed
-    range_rationale: 'Executor proposal: log-scale weak-to-strong regularization, five levels; compare no class
+    range_rationale: 'Design basis: log-scale weak-to-strong regularization, five levels; compare no class
       reweighting with standard inverse-frequency weighting without assuming class counts. No claim of optimum beyond
       grid.'
     fixed_proposal:
@@ -125,7 +125,7 @@ methods:
     - max_length
     - batch_size
     - device
-    range_rationale: 'Executor proposal: log-scale weak-to-strong regularization, five levels; compare no class
+    range_rationale: 'Design basis: log-scale weak-to-strong regularization, five levels; compare no class
       reweighting with standard inverse-frequency weighting without assuming class counts. No claim of optimum beyond
       grid.'
     fixed_proposal:
@@ -148,7 +148,7 @@ methods:
     - seed
     - parser_version
     - render_version
-    range_rationale: 'Executor proposal: one balanced pair, two pairs, four pairs; requires at least four examples
+    range_rationale: 'Design basis: one balanced pair, two pairs, four pairs; requires at least four examples
       per class in every inner train and verified context capacity; no assumption this holds.'
     fixed_proposal:
       scoring: votes
@@ -158,7 +158,7 @@ methods:
       max_tokens: 64
       seed: 20261022
       prompt: experiments/prompts/classify_v1.md
-      parser_version: 5b530767953a8065ec36a6c697c5715e02d810023777bfc6dfebc47a456f8ff8
+      parser_version: 84847598c5cb91d922270ddf371620195d796d9626530b7a0c70b38058b2d3a1
       render_version: 2
   llm_verify:
     candidates:
@@ -173,7 +173,7 @@ methods:
     - seed
     - parser_version
     - render_version
-    range_rationale: 'Executor proposal: one balanced pair, two pairs, four pairs; requires at least four examples
+    range_rationale: 'Design basis: one balanced pair, two pairs, four pairs; requires at least four examples
       per class in every inner train and verified context capacity; no assumption this holds.'
     fixed_proposal:
       scoring: votes
@@ -183,7 +183,7 @@ methods:
       max_tokens: 64
       seed: 20261022
       prompt: experiments/prompts/verify_v1.md
-      parser_version: 5b530767953a8065ec36a6c697c5715e02d810023777bfc6dfebc47a456f8ff8
+      parser_version: 84847598c5cb91d922270ddf371620195d796d9626530b7a0c70b38058b2d3a1
       render_version: 2
   llm_few:
     candidates:
@@ -202,7 +202,7 @@ methods:
     - seed
     - parser_version
     - render_version
-    range_rationale: 'Executor proposal: one balanced pair, two pairs, four pairs; requires at least four examples
+    range_rationale: 'Design basis: one balanced pair, two pairs, four pairs; requires at least four examples
       per class in every inner train and verified context capacity; no assumption this holds.'
     fixed_proposal:
       scoring: votes
@@ -212,7 +212,7 @@ methods:
       max_tokens: 64
       seed: 20261022
       prompt: experiments/prompts/classify_v1.md
-      parser_version: 5b530767953a8065ec36a6c697c5715e02d810023777bfc6dfebc47a456f8ff8
+      parser_version: 84847598c5cb91d922270ddf371620195d796d9626530b7a0c70b38058b2d3a1
       render_version: 2
       selection_policy: seeded_equal_classes_without_replacement_train_only
   cascade:
@@ -225,7 +225,7 @@ methods:
     - second_stage_spec
     - routing_optimizer
     - failure_policy
-    range_rationale: Single architecture proposal, stage 1 reused from zero; stage 2 votes fixed in advance; learned
+    range_rationale: Single agreed architecture, stage 1 reused from zero; stage 2 votes fixed in advance; learned
       thresholds not a manual band.
     fixed_proposal:
       verify_prompt: experiments/prompts/verify_v1.md
@@ -331,13 +331,13 @@ methods:
     - llm_spec
     - routing_optimizer
     - failure_policy
-    range_rationale: All 10 by 3 component pairs, shared cached OOF component outputs, exact threshold optimizer;
+    range_rationale: All 10 by 3 component pairs, component training and nested routing counted in decision 0006, exact threshold optimizer;
       no extra LLM configurations.
     fixed_proposal:
       failure_policy: abort_incomplete_scores
 llm:
-  scoring_mode: votes_proposed_pending_16L
-  technical_gate: both_complete_label_probabilities_and_tokenizer_contract_or_explicit_votes
+  scoring_mode: votes
+  technical_gate: complete_three_votes_and_verified_context_before_real_transport
   max_vote_runs: 3
   max_vote_runs_basis: previously_accepted_quota_limit_not_statistical_optimum
   per_record_mode_switch: forbidden
@@ -386,15 +386,15 @@ statistics:
     - encoder_lr
   - - hybrid
     - llm_few
-  pair_family_status: fixed_by_plan_16I_step4_pending_16L_freeze
+  pair_family_status: agreed_before_search
   additional_analysis: mcnemar_if_assumptions_hold
   equivalence_margin: null
   proposal_precision: MC SE at p=.05 about .00069 before Holm; 8 pairs, 799992 random draws maximum; exact enumeration
     if 2^G <= 100000. Bootstrap precision not a coverage guarantee.
 learning_curve:
   data: dev_only_nested_group_cv
-  train_sizes: []
-  basis: TODO_feasible_group_sizes_and_budget
+  target_fractions: [0.25, 0.5, 0.75, 1.0]
+  basis: ceil_fraction_of_each_outer_train_last_all_nested_whole_groups
   shared_outer_validation: true
 three_outcomes:
   methods: []
@@ -407,14 +407,15 @@ freeze:
   code_dependencies_models_examples_policies: required
   private_artifact_location: APPEALS_DATA_DIR
   public_artifacts: bank_approved_aggregates_only
-proposal_authority: executor_proposal_not_author_decision
+proposal_authority: author_design_agreement_2026_11_20
 admission_gate: author_confirmation_and_technical_checks_in_16L
 cv_proposal:
   outer_folds: 5
-  outer_repeats: 1
+  outer_repeats: 3
   inner_folds: 5
+  inner_repeats: 1
   grouped: true
-  feasibility: Check actual groups/classes in every train; no silent fallback. Changing proposal requires new version
+  feasibility: Check actual groups/classes in every train; no silent fallback. Changing the design requires a new version
     before search.
 
 # Frozen aliases reuse whole-holdout controls only after component-spec equality checks.
