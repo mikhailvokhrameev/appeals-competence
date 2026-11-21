@@ -547,12 +547,16 @@ def _published_successor(root, state):
     # The source index becomes visible in the same rename as the entire batch.
     source_hash = state["protocol_hash"]
     source = None
+    indexed_batch = (Path(state["directory"]).parent / "sources.json").exists()
     for manifest in root.glob("policies-*/manifest.json"):
         index = manifest.parent / "sources.json"
         if index.exists():
             successor = json.loads(index.read_text()).get(source_hash)
             if successor is not None and successor != source_hash:
                 return index.parent / successor
+            continue
+        # An indexed batch was published after all legacy batches.
+        if indexed_batch:
             continue
         # Older batches recorded only output hashes. Match all immutable fields.
         if source is None:

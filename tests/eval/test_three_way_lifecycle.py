@@ -254,6 +254,11 @@ def test_old_dev_copy_cannot_open_holdout_after_policy_publication(legacy_batch,
     with pytest.raises(harness.HarnessError, match="superseded"):
         harness.prepare_holdout(spec, stale, sample_df, sample_split, settings, locks, n_boot=5)
     assert not locks.exists()
+    if legacy_batch:
+        updated = [dict(SCENARIOS[0], basis="updated synthetic scenario")]
+        harness.bind_three_way_policies(spec, dev, sample_df, sample_split, settings, updated, lock_dir=locks)
+        result = harness.run_holdout(spec, dev, sample_df, sample_split, settings, locks, n_boot=5)
+        assert result.three_way_artifact.protocol_hash == dev.final_state["protocol_hash"]
 
 
 def test_reservation_blocks_binding_after_open_marker_failure(sample_df, sample_split, settings, tmp_path, monkeypatch):
