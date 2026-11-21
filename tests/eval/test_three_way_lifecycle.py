@@ -238,3 +238,39 @@ def test_direct_refinalize_cannot_discard_bound_research_context(sample_df,sampl
     with pytest.raises(harness.HarnessError,match='context|bind_three_way'):
         harness.finalize_dev(spec,dev,sample_df,sample_split,settings,.5,n_boot=5,
                              three_way_scenarios=SCENARIOS)
+
+
+@pytest.mark.parametrize("legacy_batch", [False, True])
+def test_old_dev_copy_cannot_open_holdout_after_policy_publication(legacy_batch, sample_df, sample_split, settings, tmp_path):
+    from copy import deepcopy
+
+    spec = {"method": "tfidf_lr"}
+    dev = harness.run_dev(spec, sample_df, sample_split, settings, n_boot=5)
+    stale = deepcopy(dev)
+    locks = tmp_path / "locks"
+    harness.bind_three_way_policies(spec, dev, sample_df, sample_split, settings, SCENARIOS, lock_dir=locks)
+    if legacy_batch:
+        next((settings.data_dir / "frozen").glob("policies-*/sources.json")).unlink()
+    with pytest.raises(harness.HarnessError, match="superseded"):
+        harness.prepare_holdout(spec, stale, sample_df, sample_split, settings, locks, n_boot=5)
+    assert not locks.exists()
+
+
+def test_reservation_blocks_binding_after_open_marker_failure(sample_df, sample_split, settings, tmp_path, monkeypatch):
+    spec = {"method": "tfidf_lr"}
+    dev = harness.run_dev(spec, sample_df, sample_split, settings, n_boot=5)
+    locks = tmp_path / "locks"
+    writer = harness.atomic_json
+
+    def fail_marker(path, content):
+        if path.name == "holdout-opened.json":
+            raise OSError("marker failure")
+        writer(path, content)
+
+    monkeypatch.setattr(harness, "atomic_json", fail_marker)
+    with pytest.raises(OSError, match="marker failure"):
+        harness.prepare_holdout(spec, dev, sample_df, sample_split, settings, locks, n_boot=5)
+    assert next(locks.rglob("access.jsonl")).stat().st_size
+    monkeypatch.setattr(harness, "_fit_policy_inputs", lambda *args: pytest.fail("optimization after reservation"))
+    with pytest.raises(harness.HoldoutLockedError, match="reservation"):
+        harness.bind_three_way_policies(spec, dev, sample_df, sample_split, settings, SCENARIOS, lock_dir=locks)

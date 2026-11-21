@@ -504,6 +504,10 @@ def _publish_policy_batch(prepared, runners, df, split, settings):
     key = {spec["method"]: [seal["protocol_hash"], cases]
            for spec, _, cases, _, seal, _ in prepared}
     target = root / ("policies-" + protocol_digest(key))
+    for _, dev, _, _, seal, _ in prepared:
+        successor = _published_successor(root, dev.final_state)
+        if successor is not None and successor.parent != target:
+            raise HarnessError("exp3 source snapshot superseded by another policy batch")
     if not target.exists():
         with TemporaryDirectory(dir=root) as temp:
             staging = Path(temp) / "batch"
@@ -517,6 +521,9 @@ def _publish_policy_batch(prepared, runners, df, split, settings):
                 atomic_bytes(staging / digest / "model.pkl", snapshot)
                 atomic_json(staging / digest / "protocol.json", extended)
                 manifest[name] = digest
+            sources = {seal["protocol_hash"]: manifest[spec["method"]]
+                       for spec, _, _, _, seal, _ in prepared}
+            atomic_json(staging / "sources.json", sources)
             atomic_json(staging / "manifest.json", manifest)
             staging.rename(target)
     else:
@@ -536,12 +543,41 @@ def _publish_policy_batch(prepared, runners, df, split, settings):
     return [dev for _, dev, *_ in prepared]
 
 
+def _published_successor(root, state):
+    # The source index becomes visible in the same rename as the entire batch.
+    source_hash = state["protocol_hash"]
+    source = None
+    for manifest in root.glob("policies-*/manifest.json"):
+        index = manifest.parent / "sources.json"
+        if index.exists():
+            successor = json.loads(index.read_text()).get(source_hash)
+            if successor is not None and successor != source_hash:
+                return index.parent / successor
+            continue
+        # Older batches recorded only output hashes. Match all immutable fields.
+        if source is None:
+            source = json.loads((Path(state["directory"]) / "protocol.json").read_text())
+        name = source["config"]["spec"]["method"]
+        successor = json.loads(manifest.read_text()).get(name)
+        if successor is None or successor == source_hash:
+            continue
+        directory = manifest.parent / successor
+        candidate = json.loads((directory / "protocol.json").read_text())
+        if (candidate["artifacts"] == source["artifacts"]
+                and candidate["config"] == {**source["config"], "scenarios": candidate["config"]["scenarios"]}
+                and candidate["selection"] == {**source["selection"], "three_way": candidate["selection"]["three_way"]}):
+            return directory
+    return None
+
+
 def _check_policy_binding(spec, dev, df, split, lock_dir, beta, n_boot):
     name, fingerprint, dhash, key = _holdout_key(spec,dev,df,split)
     if _blocking_locks(Path(lock_dir),key,name,fingerprint,dhash):
         raise HoldoutLockedError('cannot train policies after holdout access')
     old=Path(dev.final_state['directory'])
-    if (old/'holdout-opened.json').exists():
+    reservation = Path(lock_dir) / "reservations" / name / protocol_digest([dhash, fingerprint])
+    if ((old/"holdout-opened.json").exists() or (reservation/"reservation.json").exists()
+            or (reservation/"access.jsonl").exists()):
         raise HoldoutLockedError('cannot train policies after holdout reservation')
     seal=json.loads((old/'protocol.json').read_text())
     evaluation=seal['config']['evaluation']
@@ -805,6 +841,8 @@ def prepare_holdout(
     reservation = None
     try:
         with _freeze_lock(settings):
+            if dev.final_state and _published_successor(settings.data_dir / "frozen", dev.final_state):
+                raise HarnessError("frozen snapshot superseded by a published policy batch")
             evaluation = validate_evaluation(dev, beta, n_boot, split.seed)
             by_id = _indexed(df, split)
             name, fingerprint, dhash, digest = _holdout_key(method_spec, dev, df, split)
