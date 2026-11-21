@@ -181,3 +181,138 @@ def test_manifest_refuses_git_workspace(tmp_path):
     (tmp_path / ".git").touch()
     with pytest.raises(ConfigError, match="outside Git"):
         save_private_manifest(Settings(tmp_path / "nested", tmp_path), {})
+
+
+def _write_probe_config(tmp_path, admitted=True):
+    import yaml
+
+    protocol = {
+        "execution_admitted": admitted,
+        "search": {"budget": {"max_input_tokens_per_call": 96}},
+        "stage_limits": {"probes": {
+            "max_lr_fits": 0,
+            "max_policy_optimizations": 0,
+            "max_logical_llm_calls": 12,
+            "max_tokens": 12 * (96 + 64),
+            "max_network_attempts": 60,
+        }},
+    }
+    config = tmp_path / "probes.yaml"
+    config.write_text(yaml.safe_dump(protocol))
+    return config
+
+
+def test_cli_probe_results_survive_embedder_refresh(tmp_path, monkeypatch, capsys):
+    import json
+    from appeals import cli
+    from appeals.experiments.budget import VerifiedProbeContext
+    from appeals.models.llm import preflight
+    from appeals.models.llm.client import LLMClient
+
+    config = _write_probe_config(tmp_path)
+    context = tmp_path / "private-context.yaml"
+    monkeypatch.setenv("APPEALS_DATA_DIR", str(tmp_path))
+    artifact = tmp_path / "synthetic-artifact"
+    monkeypatch.setenv("EMBEDDER_PATH", str(artifact))
+    monkeypatch.setenv("LLM_BASE_URL", "http://test")
+    monkeypatch.setenv("LLM_API_KEY", "stub")
+    monkeypatch.setenv("LLM_MODEL", "stub")
+    monkeypatch.delenv("APPEALS_FAKE_BACKENDS", raising=False)
+    calls = []
+
+    class Stub:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return NS(choices=[NS(message=NS(content="да"), finish_reason="stop")],
+                      usage=NS(prompt_tokens=20, completion_tokens=1),
+                      deployment_version="test-private-version")
+
+    monkeypatch.setattr(cli, "LLMClient", lambda settings, cache_path: LLMClient(
+        settings, cache_path=cache_path, transport=Stub()))
+    monkeypatch.setattr(preflight, "load_verified_probe_context",
+                        lambda path: VerifiedProbeContext(120, lambda _: 20, "test-counter"))
+    assert cli.main(["check-llm", str(config), "--probes", "--probe-context", str(context)]) == 0
+    destination = tmp_path / "model-preflight.json"
+    initial = json.loads(destination.read_text())["diagnostics"]
+    assert initial["complete"] is True
+    assert len(initial["groups"]) == 4
+    assert len(calls) == 12
+    assert "test-private-version" not in capsys.readouterr().out
+
+    artifact.write_bytes(b"synthetic artifact")
+    assert cli.main(["check-llm", str(config), "--private-manifest"]) == 0
+    updated = json.loads(destination.read_text())["diagnostics"]
+    assert updated["embedder"]["status"] == "identified"
+    assert {k: v for k, v in updated.items() if k != "embedder"} == {
+        k: v for k, v in initial.items() if k != "embedder"
+    }
+    assert updated["execution_admitted"] is False
+    assert len(calls) == 12
+
+
+def test_admitted_probe_graph_checks_actual_context_window_before_transport(tmp_path):
+    import yaml
+    from appeals.config import Settings
+    from appeals.experiments.budget import BudgetError, VerifiedProbeContext
+    from appeals.models.llm.client import LLMClient
+    from appeals.models.llm.preflight import check_label_scoring
+
+    class Stub:
+        def create(self, **kwargs):
+            pytest.fail("actual context window must be checked first")
+
+    settings = Settings(tmp_path, tmp_path, "http://test", "stub", "stub")
+    client = LLMClient(settings, tmp_path / "test.sqlite", transport=Stub())
+    protocol = yaml.safe_load(_write_probe_config(tmp_path).read_text())
+    with pytest.raises(BudgetError, match=r"input \+ output 40 \+ 64 .*limit 100"):
+        check_label_scoring(client, {}, prompt_dir=PROMPT.parent, settings=settings, protocol=protocol,
+                            probe_context=VerifiedProbeContext(100, lambda _: 40, "test-counter"))
+
+
+def test_cli_closed_protocol_does_not_initialize_probe_transport(tmp_path, monkeypatch, capsys):
+    from appeals import cli
+
+    config = _write_probe_config(tmp_path, admitted=False)
+    monkeypatch.setenv("APPEALS_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cli, "LLMClient", lambda *args, **kwargs: pytest.fail("closed admission"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["check-llm", str(config), "--probes", "--probe-context", str(tmp_path / "missing.yaml")])
+    assert exc.value.code == 2
+    assert "author admission required" in capsys.readouterr().err
+    assert not (tmp_path / "model-preflight.json").exists()
+
+
+def test_probe_context_validates_local_tokenizer_fingerprint_and_chat_template(tmp_path, monkeypatch):
+    import sys
+    import yaml
+    from appeals.config import ConfigError
+    from appeals.experiments.protocol import artifact_identity
+    from appeals.models.llm.preflight import load_verified_probe_context
+
+    artifact = tmp_path / "tokenizer"
+    artifact.mkdir()
+    (artifact / "tokenizer.json").write_text("{}")
+    params = tmp_path / "private-context.yaml"
+    config = {"tokenizer_path": str(artifact), "tokenizer_fingerprint": "wrong", "context_window": 512}
+    params.write_text(yaml.safe_dump(config))
+    with pytest.raises(ConfigError, match="fingerprint mismatch"):
+        load_verified_probe_context(params)
+
+    class AutoTokenizer:
+        @classmethod
+        def from_pretrained(cls, path, *, local_files_only, trust_remote_code):
+            assert path == artifact
+            assert local_files_only and not trust_remote_code
+            return cls()
+
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+            assert messages == [{"role": "user", "content": "synthetic"}]
+            assert tokenize and add_generation_prompt
+            return [1, 5, 11]
+
+    monkeypatch.setitem(sys.modules, "transformers", NS(AutoTokenizer=AutoTokenizer))
+    config["tokenizer_fingerprint"] = artifact_identity(artifact)["fingerprint"]
+    params.write_text(yaml.safe_dump(config))
+    context = load_verified_probe_context(params)
+    assert context.context_window == 512
+    assert context.count_tokens([{"role": "user", "content": "synthetic"}]) == 3

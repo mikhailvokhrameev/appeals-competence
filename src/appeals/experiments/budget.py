@@ -2,6 +2,8 @@
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Callable
 
 from appeals.models import registry
 from appeals.experiments.execution import BudgetError, index_graph
@@ -11,6 +13,20 @@ METRICS = ('lr_fits', 'policy_optimizations', 'logical_llm_calls', 'tokens', 'ne
 
 _live_admission = ContextVar("research_live_admission", default=False)
 _context = ContextVar("research_request_context", default=None)
+
+
+@dataclass(frozen=True)
+class VerifiedProbeContext:
+    """Author-verified deployment window and token counter, including chat framing."""
+
+    context_window: int
+    count_tokens: Callable[[list[dict]], int]
+    tokenizer_fingerprint: str
+
+    def __post_init__(self):
+        if (type(self.context_window) is not int or self.context_window <= 64
+                or not callable(self.count_tokens) or not self.tokenizer_fingerprint):
+            raise BudgetError("probes: invalid verified context parameters")
 
 
 @contextmanager
@@ -54,14 +70,18 @@ def require_probe_admission(*, live):
 
 
 @contextmanager
-def stage_request_context(protocol, settings, stage, calls=None):
+def stage_request_context(protocol, settings, stage, calls=None, *, probe_context=None):
     maximum = protocol.get("search", {}).get("budget", {}).get("max_input_tokens_per_call")
+    window = maximum + 64 if type(maximum) is int else None
+    count_tokens = None
+    if settings.fake_backends:
+        count_tokens = lambda messages: sum(len(m["content"].split()) for m in messages)
+    elif stage == "probes" and probe_context is not None:
+        window, count_tokens = probe_context.context_window, probe_context.count_tokens
     admitted = _live_admission.set(not settings.fake_backends and protocol.get("execution_admitted") is True)
     try:
-        with request_context(
-                max_input_tokens=maximum, context_window=maximum + 64 if type(maximum) is int else None,
-                count_tokens=(lambda messages: sum(len(m["content"].split()) for m in messages))
-                             if settings.fake_backends else None, stage=stage, calls=calls):
+        with request_context(max_input_tokens=maximum, context_window=window, count_tokens=count_tokens,
+                             stage=stage, calls=calls):
             yield
     finally:
         _live_admission.reset(admitted)
@@ -80,7 +100,7 @@ def check_transport_attempt(*, live, attempt):
     charge_network_attempt(attempt)
 
 
-def stage_graph(protocol, folds, *, stage, settings, **inputs):
+def stage_graph(protocol, folds, *, stage, settings, probe_context=None, **inputs):
     limits = protocol.get("synthetic_budget" if settings.fake_backends else "stage_limits", {}).get(stage)
     maximum = protocol.get("search", {}).get("budget", {}).get("max_input_tokens_per_call")
     try:
@@ -105,28 +125,33 @@ def stage_graph(protocol, folds, *, stage, settings, **inputs):
         if not settings.fake_backends:
             if protocol.get("execution_admitted") is not True:
                 raise BudgetError("author admission required")
-            if estimate["logical_llm_calls"]:
+            if estimate["logical_llm_calls"] and (
+                stage != "probes" or not isinstance(probe_context, VerifiedProbeContext)
+            ):
                 raise BudgetError("verified token counter required before real LLM calls")
     except ValueError as exc:
         raise BudgetError(f"{stage}: {exc}") from exc
     return nodes
 
 
-def stage_runner(nodes, *, protocol, settings, stage, root):
+def stage_runner(nodes, *, protocol, settings, stage, root, probe_context=None):
     """Retain per-stage request and operation balances across interleaved rows."""
     from contextvars import copy_context
     from appeals.experiments.execution import execute_job
     with execute_job(index_graph(nodes), {"key": root}), stage_request_context(
-            protocol, settings, stage, calls=summarize_budget(nodes)["logical_llm_calls"]):
+            protocol, settings, stage, calls=summarize_budget(nodes)["logical_llm_calls"],
+            probe_context=probe_context):
         context = copy_context()
     return context.run
 
 
-def run_technical_probes(protocol, *, settings, probes, request):
+def run_technical_probes(protocol, *, settings, probes, request, probe_context=None):
     """Issue the declared synthetic probe requests under a separate stage."""
     from appeals.experiments.execution import planned
-    nodes = stage_graph(protocol, [], stage="probes", settings=settings, probes=probes)
-    run = stage_runner(nodes, protocol=protocol, settings=settings, stage="probes", root="probe")
+    nodes = stage_graph(protocol, [], stage="probes", settings=settings, probes=probes,
+                        probe_context=probe_context)
+    run = stage_runner(nodes, protocol=protocol, settings=settings, stage="probes", root="probe",
+                       probe_context=probe_context)
     def repeat(spec):
         return [request(spec) for _ in range(spec["requests"])]
     return [run(planned, str(i), "technical_probe", node["n_records"], repeat, node["resolved_spec"])

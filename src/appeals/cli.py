@@ -65,7 +65,7 @@ from appeals.eval.harness import (
 )
 from appeals.eval.results import RawDataIndex, RawLeakError, git_commit, write_results
 from appeals.models.base import CostLog
-from appeals.models.llm.client import LLMConfigError, LLMUnavailableError
+from appeals.models.llm.client import LLMClient, LLMConfigError, LLMUnavailableError
 from appeals.models.registry import UnknownMethodError, uses_llm
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -612,6 +612,52 @@ def figures(args: argparse.Namespace) -> int:
     return 0
 
 
+def check_llm(args: argparse.Namespace) -> int:
+    from appeals.models.llm.preflight import (
+        check_label_scoring, load_verified_probe_context, private_manifest_path, save_private_manifest,
+    )
+
+    try:
+        cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+        if not isinstance(cfg, dict):
+            raise ConfigError("check-llm requires a YAML mapping")
+        label_spec = cfg.get("label_spec", {})
+        public = check_label_scoring(None, label_spec)
+        if args.probe_context is not None and not args.probes:
+            raise ConfigError("--probe-context requires --probes")
+        if args.probes or args.private_manifest:
+            settings = load_settings(Path(".env"))
+            private_manifest_path(settings)
+            client, protocol, probe_context = None, None, None
+            if args.probes:
+                if cfg.get("execution_admitted") is not True:
+                    raise ConfigError("probes: author admission required")
+                protocol = cfg
+                if cfg.get("protocol"):
+                    protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
+                if not isinstance(protocol, dict) or protocol.get("execution_admitted") is not True:
+                    raise ConfigError("probes: author admission required")
+                if settings.fake_backends or args.probe_context is None:
+                    raise ConfigError("probes: real transport requires an explicit verified --probe-context")
+                probe_context = load_verified_probe_context(args.probe_context)
+                client = LLMClient(settings, cache_path=settings.cache_dir / "model-preflight.sqlite")
+            result = check_label_scoring(
+                client, label_spec, settings=settings, protocol=protocol, probe_context=probe_context,
+                prompt_dir=REPO_ROOT / "experiments" / "prompts",
+            )
+            save_private_manifest(settings, result)
+            if args.probes:
+                for key in ("probe_status", "complete"):
+                    public["diagnostics"][key] = result["diagnostics"][key]
+        print(json.dumps(public, ensure_ascii=False))
+    except (ConfigError, LLMConfigError) as err:
+        _fail(str(err))
+    except (OSError, yaml.YAMLError):
+        _fail("не удалось прочитать конфиг или сохранить приватный манифест")
+    return 0
+
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="appeals.cli", description="Прогон эксперимента")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -619,6 +665,10 @@ def main(argv: list[str] | None = None) -> int:
     p_llm.add_argument("config")
     p_llm.add_argument("--private-manifest", action="store_true",
                        help="проверить локальный эмбеддер и сохранить диагностику в APPEALS_DATA_DIR")
+    p_llm.add_argument("--probes", action="store_true",
+                       help="выполнить допущенные технические пробы и сохранить приватную диагностику")
+    p_llm.add_argument("--probe-context", type=Path,
+                       help="приватный YAML с tokenizer_path, tokenizer_fingerprint и context_window")
     p_run = sub.add_parser("run", help="прогнать методы из конфига")
     p_run.add_argument("config", help="YAML-конфиг эксперимента")
     p_run.add_argument("--stage", choices=["dev", "holdout"], required=True)
@@ -647,19 +697,7 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("--data", choices=["synthetic"], help="synthetic: данные из data/synthetic-sample")
     args = parser.parse_args(argv)
     if args.command == "check-llm":
-        from appeals.models.llm.preflight import check_label_scoring, save_private_manifest
-        try:
-            cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-            label_spec = cfg.get("label_spec", {})
-            if args.private_manifest:
-                settings = load_settings(Path(".env"))
-                save_private_manifest(settings, check_label_scoring(None, label_spec, settings=settings))
-            print(json.dumps(check_label_scoring(None, label_spec), ensure_ascii=False))
-        except ConfigError as err:
-            _fail(str(err))
-        except OSError:
-            _fail("не удалось прочитать конфиг или сохранить приватный манифест")
-        return 0
+        return check_llm(args)
     if args.command == 'compare':
         return compare_results(args)
     if args.command == 'figures':
