@@ -617,6 +617,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     p_llm = sub.add_parser("check-llm", help="synthetic-only label scoring contract preflight")
     p_llm.add_argument("config")
+    p_llm.add_argument("--private-manifest", action="store_true",
+                       help="проверить локальный эмбеддер и сохранить диагностику в APPEALS_DATA_DIR")
     p_run = sub.add_parser("run", help="прогнать методы из конфига")
     p_run.add_argument("config", help="YAML-конфиг эксперимента")
     p_run.add_argument("--stage", choices=["dev", "holdout"], required=True)
@@ -645,9 +647,18 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("--data", choices=["synthetic"], help="synthetic: данные из data/synthetic-sample")
     args = parser.parse_args(argv)
     if args.command == "check-llm":
-        from appeals.models.llm.preflight import check_label_scoring
-        cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-        print(json.dumps(check_label_scoring(None, cfg.get("label_spec", {})), ensure_ascii=False))
+        from appeals.models.llm.preflight import check_label_scoring, save_private_manifest
+        try:
+            cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+            label_spec = cfg.get("label_spec", {})
+            if args.private_manifest:
+                settings = load_settings(Path(".env"))
+                save_private_manifest(settings, check_label_scoring(None, label_spec, settings=settings))
+            print(json.dumps(check_label_scoring(None, label_spec), ensure_ascii=False))
+        except ConfigError as err:
+            _fail(str(err))
+        except OSError:
+            _fail("не удалось прочитать конфиг или сохранить приватный манифест")
         return 0
     if args.command == 'compare':
         return compare_results(args)

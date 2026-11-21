@@ -54,6 +54,11 @@ class LLMReply:
     network_attempts: int = 0
     retry_wait_seconds: float = 0.0
     rejected_status: int | None = None
+    finish_reason: str | None = None
+    response_chars: int | None = None
+    completion_tokens: int | None = None
+    server_version: str | None = None
+    server_fingerprint: str | None = None
 
 
 def _failed(rejected: bool = False) -> LLMReply:
@@ -199,16 +204,20 @@ class LLMClient:
         run: int = 0,
         logprobs: bool = True,
         max_tokens: int = DEFAULT_MAX_TOKENS,
+        probe: bool = False,
     ) -> LLMReply:
-        from appeals.experiments.budget import check_request_context, check_transport_identity
+        from appeals.experiments.budget import check_request_context, check_transport_identity, require_probe_admission
+        if probe:
+            require_probe_admission(live=self._live_transport)
         check_transport_identity(live=self._live_transport)
         check_request_context(messages, max_tokens)
         key = self._key(messages, temperature, run, logprobs, max_tokens)
-        row = self._db.execute(
-            "SELECT text, p_yes, tokens_in, tokens_out, seconds FROM replies WHERE key = ?", (key,)
-        ).fetchone()
-        if row is not None:
-            return LLMReply(row[0], row[1], row[2], row[3], failed=False, cached=True, seconds=row[4])
+        if not probe:
+            row = self._db.execute(
+                "SELECT text, p_yes, tokens_in, tokens_out, seconds FROM replies WHERE key = ?", (key,)
+            ).fetchone()
+            if row is not None:
+                return LLMReply(row[0], row[1], row[2], row[3], failed=False, cached=True, seconds=row[4])
         kwargs: dict = {"model": self.model, "messages": messages, "temperature": temperature,
                         "max_tokens": max_tokens}
         if logprobs:
@@ -245,10 +254,15 @@ class LLMClient:
         try:
             usage = getattr(response, "usage", None)
             reply.tokens_in = getattr(usage, "prompt_tokens", 0) or 0
-            reply.tokens_out = getattr(usage, "completion_tokens", 0) or 0
+            reply.completion_tokens = getattr(usage, "completion_tokens", None)
+            reply.tokens_out = reply.completion_tokens or 0
+            reply.server_version = getattr(response, "deployment_version", None)
+            reply.server_fingerprint = getattr(response, "system_fingerprint", None)
             choice = response.choices[0]
+            reply.finish_reason = getattr(choice, "finish_reason", None)
             text = choice.message.content
-            if choice.finish_reason != "stop" or not isinstance(text, str):
+            reply.response_chars = len(text) if isinstance(text, str) else None
+            if reply.finish_reason != "stop" or not isinstance(text, str):
                 return reply
         except (AttributeError, IndexError, TypeError):
             return reply
@@ -257,6 +271,9 @@ class LLMClient:
             raise
         reply.text = text
         reply.failed = False
+        # Technical diagnostics require a fresh response and never populate the scoring cache.
+        if probe:
+            return reply
         # top-k does not guarantee full label scoring; p_yes stays unknown.
         try:
             self._db.execute(
