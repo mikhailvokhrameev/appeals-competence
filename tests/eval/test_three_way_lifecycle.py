@@ -321,13 +321,15 @@ def test_legacy_policy_chain_accepts_only_verified_terminal_snapshot(
         harness.run_holdout(spec, terminal, sample_df, sample_split, settings, locks, n_boot=5)
 
 
-@pytest.mark.parametrize("damage", ["missing", "fork", "cycle", "manifest", "seal", "absent"])
+@pytest.mark.parametrize("damage", ["missing", "fork", "cycle", "manifest", "seal", "absent",
+                                           "wrong_order", "duplicate_key", "modern_source", "modern_manifest"])
 def test_invalid_legacy_policy_lineage_fails_closed(
     legacy_policy_chain, sample_df, sample_split, settings, monkeypatch, damage,
 ):
     spec, snapshots, batches, index, locks = legacy_policy_chain
     root = settings.data_dir / "frozen"
-    for batch in batches:
+    modern = damage.startswith("modern_")
+    for batch in batches[:1] if modern else batches:
         (batch / "sources.json").unlink()
     a, b, c = [item.final_state["protocol_hash"] for item in snapshots]
     if damage == "missing":
@@ -343,10 +345,24 @@ def test_invalid_legacy_policy_lineage_fails_closed(
         seal = json.loads(path.read_text())
         seal["config"]["scenarios"] = []
         harness.atomic_json(path, seal)
-    if damage != "absent":
-        harness.atomic_json(root / "legacy-policy-sources.json", index)
+    elif damage == "wrong_order":
+        index[batches[0].name] = {c: b}
+        index[batches[1].name] = {a: c}
+    elif modern:
+        del index[batches[1].name]
+        if damage == "modern_source":
+            harness.atomic_json(batches[1] / "sources.json", {"0" * 64: c})
+        else:
+            (batches[1] / "manifest.json").unlink()
+    recovery = root / "legacy-policy-sources.json"
+    if damage == "duplicate_key":
+        raw = json.dumps(index)
+        recovery.write_text('{' + json.dumps(batches[0].name) + ': {}, ' + raw[1:])
+    elif damage != "absent":
+        harness.atomic_json(recovery, index)
     monkeypatch.setattr(harness, "_fit_policy_inputs", lambda *args: pytest.fail("unexpected optimization"))
     message = "superseded" if damage == "absent" else "legacy policy lineage"
     with pytest.raises(harness.HarnessError, match=message):
-        harness.prepare_holdout(spec, snapshots[-1], sample_df, sample_split, settings, locks, n_boot=5)
+        terminal = snapshots[1] if modern or damage == "wrong_order" else snapshots[-1]
+        harness.prepare_holdout(spec, terminal, sample_df, sample_split, settings, locks, n_boot=5)
     assert not locks.exists()

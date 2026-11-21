@@ -550,10 +550,16 @@ def _legacy_policy_successors(root: Path) -> dict[str, Path] | None:
     if not recovery.exists() and not recovery.is_symlink():
         return None
 
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
+
     def read(path):
         if path.resolve() != path:
             raise ValueError
-        return json.loads(path.read_text())
+        return json.loads(path.read_text(), object_pairs_hook=unique_object)
 
     def checked_hash(value):
         if (not isinstance(value, str) or len(value) != 64
@@ -561,14 +567,16 @@ def _legacy_policy_successors(root: Path) -> dict[str, Path] | None:
             raise ValueError
         return value
 
-    def immutable_seal(directory, digest, method):
+    def checked_seal(directory, digest, method):
         seal = read(directory / "protocol.json")
         if (seal.pop("protocol_hash") != digest or protocol_digest(seal) != digest
                 or seal["config"]["spec"]["method"] != method):
             raise ValueError
-        seal["config"].pop("scenarios", None)
-        seal["selection"].pop("three_way", None)
         return seal
+
+    def immutable_fields(seal):
+        return {**seal, "config": {k: v for k, v in seal["config"].items() if k != "scenarios"},
+                "selection": {k: v for k, v in seal["selection"].items() if k != "three_way"}}
 
     try:
         indexes = read(recovery)
@@ -577,13 +585,15 @@ def _legacy_policy_successors(root: Path) -> dict[str, Path] | None:
         outputs = {}
         batches = []
         legacy_names = set()
-        for manifest in root.glob("policies-*/manifest.json"):
-            batch = manifest.parent
+        for batch in root.glob("policies-*"):
             source_index = batch / "sources.json"
             legacy = not source_index.exists() and not source_index.is_symlink()
             if legacy:
                 legacy_names.add(batch.name)
-            methods = {checked_hash(value): name for name, value in read(manifest).items()}
+            manifest = read(batch / "manifest.json")
+            methods = {checked_hash(value): name for name, value in manifest.items()}
+            if not methods or len(methods) != len(manifest):
+                raise ValueError
             for digest in methods:
                 outputs.setdefault(digest, []).append(batch / digest)
             edges = indexes[batch.name] if legacy else read(source_index)
@@ -595,26 +605,32 @@ def _legacy_policy_successors(root: Path) -> dict[str, Path] | None:
 
         successors = {}
         for batch, legacy, methods, edges in batches:
+            publication = {}
             for source, output in edges.items():
                 checked_hash(source)
                 target = batch / output
-                if target.resolve() != target or not (target / "protocol.json").is_file():
+                method = methods[output]
+                target_seal = checked_seal(target, output, method)
+                publication[method] = [source, target_seal["config"]["scenarios"]]
+
+                candidates = [directory for directory in outputs.get(source, ()) if directory != target]
+                base = root / source
+                if (base / "protocol.json").is_file():
+                    candidates.append(base)
+                if not candidates or (legacy and len(candidates) != 1):
                     raise ValueError
-                # The modern writer can include an unchanged member of an atomic batch.
-                if source == output and not legacy:
-                    continue
-                if source in successors:
+                expected = immutable_fields(target_seal)
+                if any(immutable_fields(checked_seal(directory, source, method)) != expected
+                       for directory in candidates):
                     raise ValueError
-                if legacy:
-                    candidates = list(outputs.get(source, ()))
-                    base = root / source
-                    if (base / "protocol.json").is_file():
-                        candidates.append(base)
-                    method = methods[output]
-                    if (len(candidates) != 1
-                            or immutable_seal(candidates[0], source, method) != immutable_seal(target, output, method)):
+
+                # An atomic batch may also carry an unchanged member forward.
+                if source != output:
+                    if source in successors:
                         raise ValueError
-                successors[source] = target
+                    successors[source] = target
+            if batch.name != "policies-" + protocol_digest(publication):
+                raise ValueError
 
         visited = set()
         for start in successors:
@@ -921,6 +937,20 @@ def check_holdout_lock(method_spec: dict, dev: DevResult, df: pd.DataFrame, spli
     return _locked_message(name, locks) if locks and not resumable else None
 
 
+def _validate_holdout_protocol(dev, split, settings, beta, n_boot):
+    if dev.final_state and _published_successor(settings.data_dir / "frozen", dev.final_state):
+        raise HarnessError("frozen snapshot superseded by a published policy batch")
+    return validate_evaluation(dev, beta, n_boot, split.seed)
+
+
+def preflight_holdout_sources(sources, df, split, settings, *, beta, n_boot):
+    """Check the full source roster under the publication lock before any access."""
+    with _freeze_lock(settings):
+        for spec, dev in sources:
+            _restore_final(spec, dev, df, split, settings)
+            _validate_holdout_protocol(dev, split, settings, beta, n_boot)
+
+
 def prepare_holdout(
     method_spec: dict,
     dev: DevResult,
@@ -935,9 +965,7 @@ def prepare_holdout(
     reservation = None
     try:
         with _freeze_lock(settings):
-            if dev.final_state and _published_successor(settings.data_dir / "frozen", dev.final_state):
-                raise HarnessError("frozen snapshot superseded by a published policy batch")
-            evaluation = validate_evaluation(dev, beta, n_boot, split.seed)
+            evaluation = _validate_holdout_protocol(dev, split, settings, beta, n_boot)
             by_id = _indexed(df, split)
             name, fingerprint, dhash, digest = _holdout_key(method_spec, dev, df, split)
             locks = _blocking_locks(Path(lock_dir), digest, name, fingerprint, dhash)

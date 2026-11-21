@@ -995,6 +995,9 @@ def test_shipped_research_configs_reuse_separate_dev_and_compare(separate_resear
     ("bootstrap", "protocol changed after dev"),
     ("beta_robustness", "protocol changed after dev"),
     ("hypotheses", "frozen experiment context no longer matches dev"),
+    ("comparison", "protocol changed after dev"),
+    ("evaluation", "evaluation protocol changed after dev"),
+    ("superseded", "snapshot superseded"),
 ])
 def test_research_dev_sources_reject_incompatible_input_before_reservation(
     separate_research_runs, monkeypatch, capsys, damage, message,
@@ -1013,6 +1016,32 @@ def test_research_dev_sources_reject_incompatible_input_before_reservation(
         raw[damage] = "another synthetic split"
     elif damage == "method_spec":
         raw[damage] = {"method": "cascade"}
+    elif damage in {"evaluation", "superseded"}:
+        from appeals.experiments.protocol import atomic_json, digest, freeze_protocol
+
+        final = raw["final_state"]
+        old_dir = Path(final["directory"])
+        old = json.loads((old_dir / "protocol.json").read_text())
+        new_config = old["config"]
+        root = state / "frozen"
+        if damage == "evaluation":
+            new_config["evaluation"]["n_boot"] += 1
+        else:
+            new_config["scenarios"] = [{"basis": "synthetic successor"}]
+        new = freeze_protocol(new_config, old["selection"], old["artifacts"])
+        new_hash = new["protocol_hash"]
+        if damage == "evaluation":
+            destination = root / new_hash
+            atomic_json(destination / "protocol.json", new)
+            (destination / "model.pkl").write_bytes((old_dir / "model.pkl").read_bytes())
+            final.update(protocol_hash=new_hash, directory=str(destination))
+        else:
+            source = old["protocol_hash"]
+            key = {"hybrid": [source, new_config["scenarios"]]}
+            batch = root / ("policies-" + digest(key))
+            atomic_json(batch / "manifest.json", {"hybrid": new_hash})
+            atomic_json(batch / "sources.json", {source: new_hash})
+            atomic_json(batch / new_hash / "protocol.json", new)
     else:
         raw["final_state"]["context"][damage] = {
             "protocol_version": "synthetic.invalid",
@@ -1020,6 +1049,7 @@ def test_research_dev_sources_reject_incompatible_input_before_reservation(
             "bootstrap": {"n_boot": 17},
             "beta_robustness": [0.2, 1.0],
             "hypotheses": ["Changed after the seal was written"],
+            "comparison": {"unexpected": True},
         }[damage]
     if damage != "missing":
         late.write_text(json.dumps(raw))

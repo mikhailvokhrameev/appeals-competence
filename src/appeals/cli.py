@@ -209,7 +209,7 @@ def _dev_source_contract(context: dict) -> dict:
 
     settings = {key: value for key, value in context.items()
                 if key not in {'hypotheses', 'report', 'beta_robustness'}}
-    return {**settings, 'comparison': comparison_protocol(context)}
+    return {'context': settings, 'comparison': comparison_protocol(context)}
 
 
 def _synthetic_artifacts(value):
@@ -426,9 +426,10 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
         if msgs:
             raise HoldoutLockedError("; ".join(msgs))
     # Validate every final snapshot before opening any method's holdout.
-    from appeals.eval.harness import _restore_final
-    for spec, dev, *_ in (source_items if dev_sources else items):
-        _restore_final(spec, dev, df, split, settings)
+    from appeals.eval.harness import preflight_holdout_sources
+    checked_items = source_items if dev_sources or cfg.get("selection_space") else items
+    preflight_holdout_sources(((spec, dev) for spec, dev, *_ in checked_items),
+                              df, split, settings, beta=beta, n_boot=n_boot)
     pending = []
     try:
         for spec, dev, *_ in items:
