@@ -526,6 +526,26 @@ def _run_config(args, cfg, settings, synthetic, results_dir):
               "зафиксируйте это и причину в docs/journal")
 
 
+def curve(args: argparse.Namespace) -> int:
+    from appeals.experiments.curve_run import CurveEligibilityError, execute
+
+    try:
+        synthetic = args.data == 'synthetic'
+        root = Path(args.results_dir or SMOKE_RESULTS_DIR)
+        settings = load_settings(Path('.env'), state_dir=root / '_state' if synthetic else None)
+        if args.fake:
+            settings = dataclasses.replace(settings, fake_backends=True)
+        if settings.fake_backends and not synthetic:
+            raise ConfigError('fake backends require synthetic data')
+        execute(Path(args.config), settings, synthetic=synthetic)
+        print('Кривая обучения dev сохранена в каталоге состояния')
+    except CurveEligibilityError as err:
+        _fail(str(err))
+    except (*CLEAN_ERRORS, OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        _fail('не удалось выполнить кривую обучения: проверьте конфиг, данные и допуск протокола')
+    return 0
+
+
 def check_data(args: argparse.Namespace) -> int:
     try:
         _check_data(args)
@@ -758,6 +778,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--fake", action="store_true", help="подделки вместо эмбеддера (и LLM) — для дымового прогона")
     p_run.add_argument('--methods', nargs='+', help='выбрать методы из конфига (продолжить частичный holdout)')
     p_run.add_argument('--dev-sources', nargs='+', help='имена прежних dev-прогонов; состав и fingerprints проверяются')
+    p_curve = sub.add_parser('curve', help='кривая обучения на dev во вложенной групповой CV')
+    p_curve.add_argument('config')
+    p_curve.add_argument('--data', choices=['synthetic'])
+    p_curve.add_argument('--fake', action='store_true')
+    p_curve.add_argument('--out', dest='results_dir')
     p_compare = sub.add_parser('compare', help='парные сравнения по сохранённым оценкам holdout')
     p_compare.add_argument('experiment', help='имя эксперимента или путь к YAML')
     p_compare.add_argument('--data', choices=['synthetic'])
@@ -780,6 +805,8 @@ def main(argv: list[str] | None = None) -> int:
         return compare_results(args)
     if args.command == 'figures':
         return figures(args)
+    if args.command == 'curve':
+        return curve(args)
     return check_data(args) if args.command == "check-data" else run(args)
 
 
