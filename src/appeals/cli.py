@@ -681,9 +681,62 @@ def check_llm(args: argparse.Namespace) -> int:
 
 
 
+def onejev_pilot(args: argparse.Namespace) -> int:
+    """Run only fixed synthetic examples; no real-data or holdout access."""
+    import time
+    from appeals.models.onejev import OneJev, OneJevError
+
+    cases = [
+        "Банк не ответил на моё обращение о платеже. Прошу проверить соблюдение правил.",
+        "Прошу разъяснить порядок рассмотрения жалобы на кредитную организацию. " * 12,
+        "Прошу проверить действия банка при рассмотрении заявления о переводе денежных средств. " * 35,
+    ]
+    path = Path(args.out)
+    if path.exists():
+        _fail('файл результата уже существует')
+    if args.context_limit <= 0 or not args.model_revision.strip() or not args.engine_revision.strip():
+        _fail('укажите ревизии и положительный предел контекста')
+    try:
+        model = OneJev(port=args.port, max_chars=args.max_chars)
+    except ValueError:
+        _fail('некорректный порт или предел длины')
+    result = {'status': 'started', 'model_revision': args.model_revision,
+              'engine_revision': args.engine_revision, 'declared_quantization': args.quantization,
+              'context_limit_tokens': args.context_limit, 'input_contract': model.frozen_state(),
+              'batch_size': 1, 'warmup': 0, 'cases': [], 'started_unix': time.time()}
+    try:
+        for index, text in enumerate(cases):
+            start = time.monotonic()
+            score = float(model.predict_proba([text], None)[0])
+            result['cases'].append({'case': index + 1, 'characters': len(text),
+                                    'score': score, 'seconds': time.monotonic() - start})
+        result['status'] = 'completed'
+    except OneJevError:
+        result['status'] = 'failed'
+        result['error'] = 'local backend failure or invalid input'
+    result['finished_unix'] = time.time()
+    try:
+        with path.open('x', encoding='utf-8') as output:
+            json.dump(result, output, ensure_ascii=False, indent=2)
+    except OSError:
+        _fail('не удалось сохранить результат пилота')
+    if result['status'] != 'completed':
+        _fail('пилот OneJev не завершён; проверьте локальный сервер')
+    print('Пилот OneJev завершён; синтетические оценки записаны')
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="appeals.cli", description="Прогон эксперимента")
     sub = parser.add_subparsers(dest="command", required=True)
+    p_pilot = sub.add_parser('onejev-pilot', help='локальный пилот OneJev на фиксированной синтетике')
+    p_pilot.add_argument('--out', required=True, help='новый JSON-файл результата вне репозитория')
+    p_pilot.add_argument('--model-revision', required=True)
+    p_pilot.add_argument('--engine-revision', required=True)
+    p_pilot.add_argument('--quantization', required=True, choices=['Q4_K_M'])
+    p_pilot.add_argument('--context-limit', type=int, required=True, help='предел контекста сервера в токенах')
+    p_pilot.add_argument('--max-chars', type=int, default=4096)
+    p_pilot.add_argument('--port', type=int, default=8000)
     p_llm = sub.add_parser("check-llm", help="synthetic-only label scoring contract preflight")
     p_llm.add_argument("config")
     p_llm.add_argument("--private-manifest", action="store_true",
@@ -719,6 +772,8 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("config", help="YAML-конфиг эксперимента")
     p_check.add_argument("--data", choices=["synthetic"], help="synthetic: данные из data/synthetic-sample")
     args = parser.parse_args(argv)
+    if args.command == "onejev-pilot":
+        return onejev_pilot(args)
     if args.command == "check-llm":
         return check_llm(args)
     if args.command == 'compare':

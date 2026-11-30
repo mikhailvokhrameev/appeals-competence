@@ -1,0 +1,69 @@
+"""OneJev System One client for a local, explicitly started pilot server."""
+from __future__ import annotations
+
+import http.client
+import json
+import math
+import time
+
+import numpy as np
+
+from appeals.models.base import CostLog
+
+QUESTION = 'Относится ли рассмотрение обращения к компетенции Банка России?'
+CRITERIA = {'cb': 'Да, относится к компетенции Банка России', 'other': 'Нет, не относится'}
+
+
+class OneJevError(RuntimeError):
+    """The local server failed or returned an invalid response."""
+
+
+class OneJev:
+    name = 'onejev'
+
+    def __init__(self, port: int = 8000, timeout: float = 120, max_chars: int = 4096):
+        if not 1 <= port <= 65535 or timeout <= 0 or max_chars <= 0:
+            raise ValueError('invalid OneJev local connection or input limit')
+        self.port, self.timeout, self.max_chars = port, timeout, max_chars
+        self.cost = CostLog()
+
+    def fit(self, texts, labels, meta):
+        return self
+
+    def frozen_state(self):
+        return {'question': QUESTION, 'criteria': CRITERIA, 'max_chars': self.max_chars,
+                'overflow': 'reject', 'score': 'choice.cb'}
+
+    def predict_proba(self, texts, meta):
+        scores = []
+        for text in texts:
+            if not isinstance(text, str) or len(text) > self.max_chars:
+                raise OneJevError('input exceeds character limit or is not text')
+            payload = {'state': {'appeal': text}, 'questions': {'competence': {
+                'type': 'choice', 'instructions': QUESTION, 'criteria': CRITERIA}}}
+            connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=self.timeout)
+            started = time.monotonic()
+            try:
+                self.cost.llm_calls += 1
+                self.cost.network_attempts += 1
+                connection.request('POST', '/v1/systemone', json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+                                   {'Content-Type': 'application/json'})
+                response = connection.getresponse()
+                raw = response.read(1048577)
+                if response.status != 200 or len(raw) > 1048576:
+                    raise OneJevError('local backend returned an error or oversized response')
+                values = json.loads(raw)['answers']['competence']['probabilities']
+                cb, other = float(values['cb']), float(values['other'])
+                if not all(math.isfinite(x) and 0 <= x <= 1 for x in (cb, other)) or not math.isclose(cb + other, 1, abs_tol=1e-3):
+                    raise OneJevError('invalid choice probabilities')
+                scores.append(cb)
+            except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as err:
+                self.cost.failures += 1
+                raise OneJevError('local backend unavailable or invalid response') from err
+            except OneJevError:
+                self.cost.failures += 1
+                raise
+            finally:
+                self.cost.seconds += time.monotonic() - started
+                connection.close()
+        return np.asarray(scores, dtype=float)
