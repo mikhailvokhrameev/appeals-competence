@@ -746,9 +746,38 @@ def onejev_pilot(args: argparse.Namespace) -> int:
     return 0
 
 
+def exp3_smoke(args: argparse.Namespace) -> int:
+    """Exercise the frozen three-outcome lifecycle on the bundled synthetic corpus."""
+    from appeals.eval.harness import finalize_dev, run_holdout
+    from appeals.experiments.exp3 import operating_points
+
+    root = Path(args.out)
+    try:
+        root.mkdir(parents=True, exist_ok=False)
+        settings = Settings(data_dir=root / '_state', cache_dir=root / '_state' / 'cache', fake_backends=True)
+        df = _load_data({}, settings, synthetic=True)
+        groups = near_duplicate_groups(df['text'].tolist())
+        split = make_split(df, groups, holdout_frac=.5, n_folds=3, n_repeats=2)
+        spec = {'method': 'tfidf_lr'}
+        scenarios = [{'x': .9, 'y_max': .1, 'basis': 'synthetic technical scenario; not deployment requirements'}]
+        dev = run_dev(spec, df, split, settings, freeze_final=False)
+        finalize_dev(spec, dev, df, split, settings, .5, n_boot=20, three_way_scenarios=scenarios)
+        result = run_holdout(spec, dev, df, split, settings, settings.data_dir / 'locks', n_boot=20)
+        points = json.loads(operating_points(result.three_way_artifact).to_json(orient='records'))
+        summary = {'data_source': 'synthetic', 'deployment_point_admitted': False,
+                   'protocol_hash': result.three_way_artifact.protocol_hash, 'scenarios': points}
+        (root / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
+    except (OSError, ValueError, *CLEAN_ERRORS):
+        _fail('синтетический эксперимент 3 не завершён; укажите новый каталог и проверьте состояние')
+    print('Синтетический эксперимент 3 завершён; эксплуатационная точка не назначена')
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="appeals.cli", description="Прогон эксперимента")
     sub = parser.add_subparsers(dest="command", required=True)
+    p_exp3 = sub.add_parser('exp3-smoke', help='полный сценарий эксперимента 3 на синтетике')
+    p_exp3.add_argument('--out', required=True, help='новый каталог для синтетического состояния')
     p_pilot = sub.add_parser('onejev-pilot', help='локальный пилот OneJev на фиксированной синтетике')
     p_pilot.add_argument('--out', required=True, help='новый JSON-файл результата вне репозитория')
     p_pilot.add_argument('--model-revision', required=True)
@@ -797,6 +826,8 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("config", help="YAML-конфиг эксперимента")
     p_check.add_argument("--data", choices=["synthetic"], help="synthetic: данные из data/synthetic-sample")
     args = parser.parse_args(argv)
+    if args.command == 'exp3-smoke':
+        return exp3_smoke(args)
     if args.command == "onejev-pilot":
         return onejev_pilot(args)
     if args.command == "check-llm":
