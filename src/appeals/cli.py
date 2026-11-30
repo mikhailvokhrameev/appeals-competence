@@ -783,6 +783,8 @@ def exp3_smoke(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="appeals.cli", description="Прогон эксперимента")
     sub = parser.add_subparsers(dest="command", required=True)
+    p_onejev_compare = sub.add_parser('onejev-compare-smoke', help='синтетическое сравнение OneJev и LLM')
+    p_onejev_compare.add_argument('--out', required=True, help='новый каталог результата')
     p_exp3 = sub.add_parser('exp3-smoke', help='полный сценарий эксперимента 3 на синтетике')
     p_exp3.add_argument('--out', required=True, help='новый каталог для синтетического состояния')
     p_pilot = sub.add_parser('onejev-pilot', help='локальный пилот OneJev на фиксированной синтетике')
@@ -833,6 +835,16 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("config", help="YAML-конфиг эксперимента")
     p_check.add_argument("--data", choices=["synthetic"], help="synthetic: данные из data/synthetic-sample")
     args = parser.parse_args(argv)
+    if args.command == 'onejev-compare-smoke':
+        from appeals.experiments.onejev_smoke import execute
+        try:
+            execute(Path(args.out))
+        except FileExistsError:
+            _fail('укажите новый каталог результата')
+        except Exception:
+            _fail('синтетическое сравнение не завершено; проверьте summary.json')
+        print('Синтетическое сравнение завершено')
+        return 0
     if args.command == 'exp3-smoke':
         return exp3_smoke(args)
     if args.command == "onejev-pilot":

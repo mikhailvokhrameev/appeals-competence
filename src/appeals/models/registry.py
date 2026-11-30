@@ -7,11 +7,13 @@ from pathlib import Path
 from contextlib import contextmanager
 
 from appeals.config import Settings
+from appeals.experiments.execution import planned
 from appeals.models.base import Method
 from appeals.models.embeddings import Embedder, FakeEmbedder
 from appeals.models.encoder import EncoderLR
 from appeals.models.hybrid import Hybrid
 from appeals.models.keywords import REPO_ROOT, Keywords
+from appeals.models.onejev import synthetic_onejev
 from appeals.models.llm.cascade import Cascade
 from appeals.models.llm.client import FakeLLM, LLMClient
 from appeals.models.llm.prompting import LLMPrompt
@@ -129,7 +131,8 @@ def _cascade(
                 or second.get("scoring", second.get("scoring_mode")) not in {"votes", "label_logprobs"}
                 or (REPO_ROOT / second.get("prompt", second_default)).resolve() != (REPO_ROOT / verify_prompt).resolve()):
             raise ValueError("cascade second stage requires the declared verification prompt and scoring mode")
-        method = Hybrid(build(first, settings), build(second, settings),
+        method = Hybrid(planned("0", "build", 0, build, first, settings),
+                        planned("1", "build", 0, build, second, settings),
                         cheap_factory=lambda: build(first, settings), llm_factory=lambda: build(second, settings))
         method.name = "cascade"
         return method
@@ -140,12 +143,14 @@ def _hybrid(settings: Settings, cheap: dict, llm: dict, n_splits: int = 3,
             seed: int = 20261022, beta: float = .5) -> Method:
     if cheap.get("method") != "encoder_lr" or llm.get("method") != "llm_few":
         raise ValueError("hybrid requires encoder_lr and llm_few")
-    return Hybrid(build(cheap, settings), build(llm, settings), n_splits=n_splits,
+    return Hybrid(planned("0", "build", 0, build, cheap, settings),
+                  planned("1", "build", 0, build, llm, settings), n_splits=n_splits,
                   seed=seed, beta=beta, cheap_factory=lambda: build(cheap, settings),
                   llm_factory=lambda: build(llm, settings))
 
 
 _METHODS: dict[str, Callable[..., Method]] = {
+    "onejev": synthetic_onejev,
     "all_cb": AllCB,
     "keywords": Keywords,
     "tfidf_lr": TfidfLR,

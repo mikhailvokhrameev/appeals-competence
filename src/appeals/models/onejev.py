@@ -21,11 +21,12 @@ class OneJevError(RuntimeError):
 class OneJev:
     name = 'onejev'
 
-    def __init__(self, port: int = 8000, timeout: float = 120, max_chars: int = 4096):
+    def __init__(self, port: int = 8000, timeout: float = 120, max_chars: int = 4096, *, connection_factory=None):
         if not 1 <= port <= 65535 or timeout <= 0 or max_chars <= 0:
             raise ValueError('invalid OneJev local connection or input limit')
         self.port, self.timeout, self.max_chars = port, timeout, max_chars
         self.cost = CostLog()
+        self.connection_factory = connection_factory or http.client.HTTPConnection
 
     def fit(self, texts, labels, meta):
         return self
@@ -41,7 +42,7 @@ class OneJev:
                 raise OneJevError('input exceeds character limit or is not text')
             payload = {'state': {'appeal': text}, 'questions': {'competence': {
                 'type': 'choice', 'instructions': QUESTION, 'criteria': CRITERIA}}}
-            connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=self.timeout)
+            connection = self.connection_factory('127.0.0.1', self.port, timeout=self.timeout)
             started = time.monotonic()
             try:
                 self.cost.llm_calls += 1
@@ -67,3 +68,31 @@ class OneJev:
                 self.cost.seconds += time.monotonic() - started
                 connection.close()
         return np.asarray(scores, dtype=float)
+
+
+class _SyntheticResponse:
+    status = 200
+
+    def read(self, limit):
+        return json.dumps({'answers': {'competence': {'probabilities': {'cb': .7, 'other': .3}}}}).encode()
+
+
+class _SyntheticConnection:
+    def __init__(self, host, port, timeout):
+        pass
+
+    def request(self, *args):
+        pass
+
+    def getresponse(self):
+        return _SyntheticResponse()
+
+    def close(self):
+        pass
+
+
+def synthetic_onejev(settings):
+    """Provide only a fake backend until a real dev run is separately admitted."""
+    if not settings.fake_backends:
+        raise ValueError('OneJev comparison requires synthetic fake backends')
+    return OneJev(connection_factory=_SyntheticConnection)
