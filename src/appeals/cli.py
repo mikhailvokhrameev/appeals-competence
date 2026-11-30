@@ -748,7 +748,7 @@ def onejev_pilot(args: argparse.Namespace) -> int:
 
 def exp3_smoke(args: argparse.Namespace) -> int:
     """Exercise the frozen three-outcome lifecycle on the bundled synthetic corpus."""
-    from appeals.eval.harness import finalize_dev, run_holdout
+    from appeals.eval.harness import bind_dev_protocol, bind_three_way_policies, run_holdout
     from appeals.experiments.exp3 import operating_points
 
     root = Path(args.out)
@@ -759,12 +759,19 @@ def exp3_smoke(args: argparse.Namespace) -> int:
         groups = near_duplicate_groups(df['text'].tolist())
         split = make_split(df, groups, holdout_frac=.5, n_folds=3, n_repeats=2)
         spec = {'method': 'tfidf_lr'}
-        scenarios = [{'x': .9, 'y_max': .1, 'basis': 'synthetic technical scenario; not deployment requirements'}]
-        dev = run_dev(spec, df, split, settings, freeze_final=False)
-        finalize_dev(spec, dev, df, split, settings, .5, n_boot=20, three_way_scenarios=scenarios)
+        scenarios = [{'x': 1., 'y_max': 0., 'basis': 'synthetic technical scenario; not deployment requirements'}]
+        dev = run_dev(spec, df, split, settings, n_boot=20)
+        protocol = yaml.safe_load((REPO_ROOT / 'experiments/configs/protocol.yaml').read_text(encoding='utf-8'))
+        protocol['three_outcomes'] = {**protocol['three_outcomes'], 'methods': [spec['method']],
+                                      'scenarios': scenarios}
+        bind_dev_protocol(dev, {'declared_protocol': protocol, 'bootstrap': {'n_boot': 20}}, [])
+        source_hash = dev.final_state['protocol_hash']
+        bind_three_way_policies(spec, dev, df, split, settings, scenarios,
+                                lock_dir=settings.data_dir / 'locks', n_boot=20)
         result = run_holdout(spec, dev, df, split, settings, settings.data_dir / 'locks', n_boot=20)
         points = json.loads(operating_points(result.three_way_artifact).to_json(orient='records'))
         summary = {'data_source': 'synthetic', 'deployment_point_admitted': False,
+                   'source_protocol_hash': source_hash,
                    'protocol_hash': result.three_way_artifact.protocol_hash, 'scenarios': points}
         (root / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
     except (OSError, ValueError, *CLEAN_ERRORS):

@@ -13,7 +13,9 @@ def test_synthetic_experiment_three_runs_once_and_reports_quality(tmp_path):
     assert result['deployment_point_admitted'] is False
     point = result['scenarios'][0]
     assert point['keep_share'] + point['cut_share'] + point['review_share'] == pytest.approx(1)
+    assert all(point[name] > 0 for name in ('keep_share', 'cut_share', 'review_share'))
     assert 'precision_keep' in point and 'cb_share_cut' in point
     assert result['protocol_hash']
+    assert result['source_protocol_hash'] != result['protocol_hash']
     with pytest.raises(SystemExit):
         cli.main(['exp3-smoke', '--out', str(output)])
