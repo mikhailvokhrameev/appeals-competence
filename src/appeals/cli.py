@@ -63,9 +63,9 @@ from appeals.eval.harness import (
     score_holdout,
     set_lock_status,
 )
-from appeals.eval.results import RawLeakError, git_commit, write_results
+from appeals.eval.results import RawDataIndex, RawLeakError, git_commit, write_results
 from appeals.models.base import CostLog
-from appeals.models.llm.client import LLMConfigError, LLMUnavailableError
+from appeals.models.llm.client import LLMClient, LLMConfigError, LLMUnavailableError
 from appeals.models.registry import UnknownMethodError, uses_llm
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -77,6 +77,8 @@ SPLIT_KEYS = ("holdout_frac", "holdout_n_splits", "n_folds", "n_repeats", "near_
 # Ошибки, о которых достаточно одной строки: сообщения не содержат ID и текстов.
 # LLM-ошибки — только код статуса, без тела ответа провайдера (вывод прогона попадает в журнал в git).
 from appeals.experiments.protocol import ProtocolError
+
+from appeals.experiments.execution import BudgetError
 
 CLEAN_ERRORS = (ProtocolError, ConfigError, DataValidationError, SplitError, HarnessError, RawLeakError, UnknownMethodError,
                 LLMConfigError, LLMUnavailableError)
@@ -201,6 +203,15 @@ def _protocol_context(cfg):
     return context
 
 
+def _dev_source_contract(context: dict) -> dict:
+    """Compare executable settings across dev runs with different report scopes."""
+    from appeals.experiments.protocol import comparison_protocol
+
+    settings = {key: value for key, value in context.items()
+                if key not in {'hypotheses', 'report', 'beta_robustness'}}
+    return {'context': settings, 'comparison': comparison_protocol(context)}
+
+
 def _synthetic_artifacts(value):
     """Copy declared candidates with an explicit fake embedder identity for smoke only."""
     if isinstance(value, dict):
@@ -211,26 +222,55 @@ def _synthetic_artifacts(value):
     return value
 
 
-def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash) -> None:
+def _research_budget(protocol, folds, *, stage, settings, **inputs):
+    from appeals.experiments.budget import stage_graph
+    return stage_graph(protocol, folds, stage=stage, settings=settings, **inputs)
+
+
+def _prepare_research_dev(cfg, df, split, settings):
+    from appeals.eval.selection import declared_candidates
+    from appeals.experiments.nested_cv import build_nested_folds, validate_research_graph
+    protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
+    if cfg.get("protocol_version") != protocol.get("protocol_version"):
+        raise ConfigError("research protocol version mismatch")
+    grids = {spec["method"]: declared_candidates(spec["method"], protocol) for spec in cfg["methods"]}
+    if settings.fake_backends and cfg.get("data_source") == "synthetic":
+        grids = _synthetic_artifacts(grids)
+    try:
+        folds = build_nested_folds(df, seed=split.seed)
+        validate_research_graph(df, folds, grids.values(), split)
+        graph = _research_budget(protocol, folds, stage="dev", settings=settings, grids=grids,
+                                 final_folds=split.folds, n_dev=len(df))
+    except ValueError as err:
+        raise ConfigError(f"research dev preflight: {err}") from err
+    return folds, graph
+
+
+def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, *,
+         raw_index, research=None) -> None:
     from appeals.eval.selection import select_method
     selection = None
-    if cfg.get("selection_space"):
-        from appeals.eval.selection import declared_candidates
-        protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
-        if cfg.get("protocol_version") != protocol.get("protocol_version"):
-            raise ConfigError("research protocol version mismatch")
-        candidates = declared_candidates(spec["method"], protocol)
-        if settings.fake_backends and cfg.get("data_source") == "synthetic":
-            candidates = _synthetic_artifacts(candidates)
-        selection = select_method(candidates, df, split, settings, beta)
+    if research is not None:
+        from appeals.experiments.nested_cv import _evaluate_nested_schedule
+        from appeals.experiments.execution import execute_job, index_graph
+        folds, graph = research
+        index = index_graph(graph)
+        jobs = [n for n in graph if n.get("method") == spec["method"]]
+        candidates = next(n["resolved_spec"] for n in jobs if n["operation"] == "final_selection")
+        outer = _evaluate_nested_schedule(df, folds=folds, settings=settings, beta=beta, jobs=jobs, index=index)
+        from appeals.experiments.protocol import atomic_bytes
+        atomic_bytes(run_dir / "nested_cv.json", outer.to_json(orient="records", force_ascii=False).encode())
+        final_job = next(n for n in jobs if n["operation"] == "final_selection")
+        with execute_job(index, final_job):
+            selection = select_method(candidates, df, split, settings, beta, dataset_hash=df_hash)
         dev = selection.dev
     elif "candidates" in spec:
         base = {k: v for k, v in spec.items() if k != "candidates"}
         selection = select_method([{**base, **candidate} for candidate in spec["candidates"]],
-                                  df, split, settings, beta)
+                                  df, split, settings, beta, dataset_hash=df_hash)
         dev = selection.dev
     else:
-        dev = run_dev(spec, df, split, settings, beta)
+        dev = run_dev(spec, df, split, settings, beta, dataset_hash=df_hash)
     from appeals.eval.harness import bind_dev_protocol
     from appeals.experiments.protocol import public_protocol, atomic_json
     seal = bind_dev_protocol(dev, _protocol_context(cfg),
@@ -259,7 +299,7 @@ def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash) -> Non
     payload["manifest"].update(public_protocol(seal))
     payload["manifest"]["selected_spec"] = dev.selected_spec
     payload["manifest"]["selection_cost"] = vars(selection.cost) if selection else vars(dev.cost)
-    path = write_results(out_dir, payload, df)
+    path = write_results(out_dir, payload, raw_index)
     # вложенные ключи (stages, band_candidates) печатаются отдельно
     shown = ", ".join(f"{k}={v:.3f}" for k, v in dev.dev_metrics.items() if isinstance(v, (int, float)))
     band = f"; полоса {dev.frozen['band']}" if "band_candidates" in dev.dev_metrics else ""
@@ -312,8 +352,10 @@ def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir
     res.scores.to_csv(run_dir / "holdout_scores.csv", index=False)
     manifest = _manifest(cfg, spec, res.config_hash, df_hash, split, beta, res.cost, len(res.scores), "holdout",
                          dev.frozen)
-    from appeals.experiments.protocol import public_protocol
-    seal = json.loads((Path(dev.final_state['directory']) / 'protocol.json').read_text())
+    from appeals.experiments.protocol import atomic_bytes, public_protocol
+    seal_bytes = (Path(dev.final_state['directory']) / 'protocol.json').read_bytes()
+    seal = json.loads(seal_bytes)
+    atomic_bytes(run_dir / "holdout_protocol.json", seal_bytes)
     manifest.update(public_protocol(seal))
     manifest.update(selected_spec=dev.selected_spec, score_kind=dev.score_kind,
                     holdout_frozen=res.frozen, holdout_evaluations=res.evaluations,
@@ -332,15 +374,17 @@ def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir
     print(f"holdout {spec['method']}: {shown}{_stages_text(res.metrics)} -> {path}")
 
 
-def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, dev_sources=None) -> None:
-    """Все методы конфига: проверка замков -> оценки -> замки -> интервалы и запись.
+def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, dev_sources=None, methods=None) -> None:
+    """Проверяет источники dev и резервирует holdout перед предсказаниями.
 
-    Замки ставятся только после того, как каждый метод получил оценки: сбой метода не запирает остальные.
+    Каждый выбранный метод сохраняет прогнозы и агрегаты в рамках своей резервации.
     """
     name = cfg["name"]
     n_boot = int(cfg.get("bootstrap", {}).get("n_boot", 2000))
     lock_dir = settings.data_dir / "locks"
     items = []
+    context = _protocol_context(cfg)
+    expected_context = _dev_source_contract(context) if dev_sources else context
     for spec in cfg["methods"]:
         run_dir = settings.data_dir / "runs" / name / str(spec.get("method"))
         out_dir = results_dir / name / str(spec.get("method")) / "holdout"
@@ -352,17 +396,40 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
                 raise ConfigError(f"нужен ровно один источник dev для {spec['method']}")
             source = candidates[0]
         dev, state = _load_dev(source, spec, split, df_hash, beta, settings)
-        if dev.final_state.get('context') != _protocol_context(cfg):
+        source_context = dev.final_state.get('context')
+        if dev_sources and isinstance(source_context, dict):
+            source_context = _dev_source_contract(source_context)
+        if source_context != expected_context:
             raise HarnessError('experiment/search protocol changed after dev; repeat --stage dev')
         items.append((spec, dev, state, run_dir, out_dir))
+    if cfg.get("selection_space"):
+        protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
+        scenarios, policy_grids = {}, {}
+        for spec, dev, *_ in items:
+            seal = json.loads((Path(dev.final_state["directory"]) / "protocol.json").read_text())
+            if seal["selection"].get("three_way"):
+                scenarios[spec["method"]] = seal["config"]["scenarios"]
+                policy_grids[spec["method"]] = [dev.selected_spec]
+        if policy_grids:
+            # The binary holdout graph already budgets stage two on all rows.
+            # The actual union route requests each missing stage score once.
+            _research_budget(protocol, [], stage="exp3", settings=settings,
+                             grids=policy_grids, n_dev=len(split.dev_ids), n_holdout=len(split.holdout_ids), scenarios=scenarios)
+        _research_budget(protocol, [], stage="holdout", settings=settings,
+                         grids={spec["method"]: [dev.selected_spec] for spec, dev, *_ in items},
+                         n_holdout=len(split.holdout_ids))
+    source_items = items
+    if methods:
+        items = [item for item in items if item[0]["method"] in methods]
     if not force:
         msgs = [m for spec, dev, *_ in items if (m := check_holdout_lock(spec, dev, df, split, lock_dir))]
         if msgs:
             raise HoldoutLockedError("; ".join(msgs))
     # Validate every final snapshot before opening any method's holdout.
-    from appeals.eval.harness import _restore_final
-    for spec, dev, *_ in items:
-        _restore_final(spec, dev, df, split, settings)
+    from appeals.eval.harness import preflight_holdout_sources
+    checked_items = source_items if dev_sources or cfg.get("selection_space") else items
+    preflight_holdout_sources(((spec, dev) for spec, dev, *_ in checked_items),
+                              df, split, settings, beta=beta, n_boot=n_boot)
     pending = []
     try:
         for spec, dev, *_ in items:
@@ -403,6 +470,17 @@ def _run(args: argparse.Namespace) -> None:
         protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
         if protocol.get("execution_admitted") is not True:
             raise ConfigError("research protocol requires author confirmation before real execution")
+    from contextlib import nullcontext
+    from appeals.experiments.budget import stage_request_context
+    guard = nullcontext()
+    if cfg.get("selection_space"):
+        protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
+        guard = stage_request_context(protocol, settings, args.stage)
+    with guard:
+        _run_config(args, cfg, settings, synthetic, results_dir)
+
+
+def _run_config(args, cfg, settings, synthetic, results_dir):
     _apply_declared_statistics(cfg)
     cfg["data_source"] = "synthetic" if synthetic else "real"
     cfg['_frozen_context'] = {k: v for k, v in cfg.items() if k not in {'name', 'data_source', 'methods'}}
@@ -414,22 +492,30 @@ def _run(args: argparse.Namespace) -> None:
         unknown = set(args.methods) - set(names)
         if unknown:
             raise ConfigError('неизвестные методы в --methods')
-        cfg['methods'] = [s for s in cfg['methods'] if s['method'] in args.methods]
-        names = [s['method'] for s in cfg['methods']]
+        names = list(args.methods)
+    selected = [spec for spec in cfg['methods'] if spec['method'] in names]
     name, beta = cfg["name"], float(cfg.get("beta", 0.5))
     df = _load_data(cfg, settings, synthetic)
     df_hash = data_hash(df)
+    raw_index = RawDataIndex.from_frame(df) if args.stage == "dev" else None
     split = _split(cfg, df, settings.data_dir / "splits" / f"{name}.json", df_hash)
     if args.stage == "holdout":
-        _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, args.force, args.dev_sources)
+        holdout_cfg = cfg if cfg.get("selection_space") else {**cfg, "methods": selected}
+        _holdout_all(holdout_cfg, df, split, settings, beta, results_dir, df_hash, args.force, args.dev_sources, names)
     else:
+        dev_frame = df.set_index(df["id"].astype(str), drop=False).loc[split.dev_ids].copy()
+        dev_frame["group"] = dev_frame.index.map(split.groups)
+        research = _prepare_research_dev(cfg, dev_frame, split, settings) if cfg.get("selection_space") else None
         failed = []
-        for spec in cfg["methods"]:
+        for spec in selected:
             method = str(spec.get("method"))
             run_dir = settings.data_dir / "runs" / name / method
             out_dir = results_dir / name / method / "dev"
             try:
-                _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash)
+                _dev(cfg, spec, dev_frame, split, settings, beta, run_dir, out_dir, df_hash,
+                     raw_index=raw_index, research=research)
+            except BudgetError:
+                raise
             except CLEAN_ERRORS as err:  # остальные методы прогоняются; сообщения без ID и текстов
                 print(f"dev {method}: не завершён — {err}", file=sys.stderr)
                 failed.append(method)
@@ -517,9 +603,11 @@ def compare_results(args: argparse.Namespace) -> int:
             if manifest.get('scores_sha256') != digest:
                 raise HarnessError('оценки не соответствуют агрегатам holdout (возможно, выполнен --force)')
             frame = pd.read_csv(scores_path, dtype={'id': str})
-            dev_state = json.loads((settings.data_dir / 'runs' / source / name / 'dev.json').read_text(encoding='utf-8'))
-            final = dev_state.get('final_state', {})
-            seal = json.loads((Path(final['directory']) / 'protocol.json').read_text(encoding='utf-8'))
+            seal_path = scores_path.with_name('holdout_protocol.json')
+            if not seal_path.exists():
+                dev_state = json.loads(scores_path.with_name('dev.json').read_text(encoding='utf-8'))
+                seal_path = Path(dev_state['final_state']['directory']) / 'protocol.json'
+            seal = json.loads(seal_path.read_text(encoding='utf-8'))
             frame.attrs.update(result_dir=directory, scores_sha256=digest, frozen_protocol=seal)
             frames[name] = frame
         compare(root / cfg['name'], frames, df, split, beta=float(cfg.get('beta', .5)),
@@ -547,11 +635,63 @@ def figures(args: argparse.Namespace) -> int:
     return 0
 
 
+def check_llm(args: argparse.Namespace) -> int:
+    from appeals.models.llm.preflight import (
+        check_label_scoring, load_verified_probe_context, private_manifest_path, save_private_manifest,
+    )
+
+    try:
+        cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+        if not isinstance(cfg, dict):
+            raise ConfigError("check-llm requires a YAML mapping")
+        label_spec = cfg.get("label_spec", {})
+        public = check_label_scoring(None, label_spec)
+        if args.probe_context is not None and not args.probes:
+            raise ConfigError("--probe-context requires --probes")
+        if args.probes or args.private_manifest:
+            settings = load_settings(Path(".env"))
+            private_manifest_path(settings)
+            client, protocol, probe_context = None, None, None
+            if args.probes:
+                if cfg.get("execution_admitted") is not True:
+                    raise ConfigError("probes: author admission required")
+                protocol = cfg
+                if cfg.get("protocol"):
+                    protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
+                if not isinstance(protocol, dict) or protocol.get("execution_admitted") is not True:
+                    raise ConfigError("probes: author admission required")
+                if settings.fake_backends or args.probe_context is None:
+                    raise ConfigError("probes: real transport requires an explicit verified --probe-context")
+                probe_context = load_verified_probe_context(args.probe_context)
+                client = LLMClient(settings, cache_path=settings.cache_dir / "model-preflight.sqlite")
+            result = check_label_scoring(
+                client, label_spec, settings=settings, protocol=protocol, probe_context=probe_context,
+                prompt_dir=REPO_ROOT / "experiments" / "prompts",
+            )
+            save_private_manifest(settings, result)
+            if args.probes:
+                for key in ("probe_status", "complete"):
+                    public["diagnostics"][key] = result["diagnostics"][key]
+        print(json.dumps(public, ensure_ascii=False))
+    except (ConfigError, LLMConfigError) as err:
+        _fail(str(err))
+    except (OSError, yaml.YAMLError):
+        _fail("не удалось прочитать конфиг или сохранить приватный манифест")
+    return 0
+
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="appeals.cli", description="Прогон эксперимента")
     sub = parser.add_subparsers(dest="command", required=True)
     p_llm = sub.add_parser("check-llm", help="synthetic-only label scoring contract preflight")
     p_llm.add_argument("config")
+    p_llm.add_argument("--private-manifest", action="store_true",
+                       help="проверить локальный эмбеддер и сохранить диагностику в APPEALS_DATA_DIR")
+    p_llm.add_argument("--probes", action="store_true",
+                       help="выполнить допущенные технические пробы и сохранить приватную диагностику")
+    p_llm.add_argument("--probe-context", type=Path,
+                       help="приватный YAML с tokenizer_path, tokenizer_fingerprint и context_window")
     p_run = sub.add_parser("run", help="прогнать методы из конфига")
     p_run.add_argument("config", help="YAML-конфиг эксперимента")
     p_run.add_argument("--stage", choices=["dev", "holdout"], required=True)
@@ -580,10 +720,7 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("--data", choices=["synthetic"], help="synthetic: данные из data/synthetic-sample")
     args = parser.parse_args(argv)
     if args.command == "check-llm":
-        from appeals.models.llm.preflight import check_label_scoring
-        cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-        print(json.dumps(check_label_scoring(None, cfg.get("label_spec", {})), ensure_ascii=False))
-        return 0
+        return check_llm(args)
     if args.command == 'compare':
         return compare_results(args)
     if args.command == 'figures':
