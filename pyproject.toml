@@ -30,4 +30,4 @@ packages = ["src/appeals"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src", "scripts"]
+pythonpath = [".", "src", "scripts"]
