@@ -544,12 +544,18 @@ def test_compare_and_figures_cli(env, tmp_path):
     assert len(list((tmp_path / 'figures').glob('*.png'))) == 2
 
 
-def test_holdout_can_reuse_separate_dev_runs(env, tmp_path):
+@pytest.mark.parametrize("shared", [False, True])
+def test_holdout_can_reuse_separate_dev_runs(env, tmp_path, shared):
     _, results = env
     base = _config(tmp_path, name='base', methods=[{'method': 'all_cb'}])
-    _run('dev', results, config=base)
+    base = base.rename(tmp_path / 'base.yaml')
     llm = _config(tmp_path, name='llm', methods=[{'method': 'keywords'}])
-    _run('dev', results, config=llm)
+    for config in (base, llm):
+        if shared:
+            config.write_text(yaml.safe_dump({**yaml.safe_load(config.read_text()), 'split_name': 'exp1'}))
+        _run('dev', results, config=config)
+    if shared:
+        assert {path.name for path in (env[0] / 'splits').glob('*.json')} == {'exp1.json'}
     complete = _config(tmp_path, name='exp1', methods=[{'method': 'all_cb'}, {'method': 'keywords'}])
     assert _run('holdout', results, '--dev-sources', 'base', 'llm', config=complete) == 0
     assert (results / 'exp1/all_cb/holdout/metrics.json').is_file()
@@ -715,3 +721,346 @@ def test_compare_refuses_protocol_edits_after_frozen_holdout(env, tmp_path, monk
     assert error.value.code == 2
     assert 'comparison protocol' in capsys.readouterr().err
     assert all(p.read_bytes() == before for p, before in immutable.items())
+
+
+def _research_config(tmp_path, methods):
+    protocol = SMOKE.parent / "protocol.yaml"
+    version = yaml.safe_load(protocol.read_text())["protocol_version"]
+    return _config(tmp_path, methods=[{"method": name} for name in methods],
+                   protocol=str(protocol), protocol_version=version,
+                   selection_space="protocol.methods", bootstrap={})
+
+
+def test_research_dev_freezes_with_unreadable_holdout_values(env, tmp_path, monkeypatch):
+    from appeals.data.load import data_hash
+
+    class HoldoutValue:
+        def forbidden(self, *args):
+            pytest.fail("access to held-out text or label after split acquisition")
+        __int__ = __str__ = __repr__ = __eq__ = forbidden
+
+    original = cli._split
+    identities = {}
+    def guarded_split(cfg, df, path, df_hash):
+        split = original(cfg, df, path, df_hash)
+        identities.update(data=data_hash(df), split=split.fingerprint())
+        mask = df.id.isin(split.holdout_ids)
+        assert mask.any()
+        for field in ("text", "label"):
+            df[field] = df[field].astype(object)
+            df.loc[mask, field] = [HoldoutValue() for _ in range(mask.sum())]
+        return split
+    monkeypatch.setattr(cli, "_split", guarded_split)
+    out = env[1]
+    config = _research_config(tmp_path, ["all_cb"])
+    assert _run("dev", out, "--data", "synthetic", "--fake", config=config) == 0
+    run = out / "_state/runs/smoke/all_cb"
+    state = json.loads((run / "dev.json").read_text())
+    seal = json.loads((Path(state["final_state"]["directory"]) / "protocol.json").read_text())
+    assert {k: seal["config"][k] for k in identities} == identities
+    assert len(json.loads((run / "nested_cv.json").read_text())) == 15
+
+
+@pytest.mark.parametrize("failure", ["last_nested", "final"])
+def test_entire_cli_preflights_late_hybrid_few_shot_before_first_fit(
+    env, tmp_path, monkeypatch, capsys, failure,
+):
+    import pandas as pd
+    from appeals.data.split import Split
+    from appeals.eval import selection
+    from appeals.experiments import nested_cv
+    from appeals.models.llm.client import FakeLLM
+
+    idx = np.arange(120)
+    df = pd.DataFrame(dict(id=idx.astype(str), label=idx % 2, banks=idx % 4 // 2,
+                           text="synthetic", category="test", group=idx // 4))
+    monkeypatch.setattr(cli, "_load_data", lambda *args: df)
+    original = nested_cv.build_nested_folds
+    def uneven(part):
+        # Five complete validation partitions; the last train has four whole groups.
+        groups = part.group.unique()
+        vals = [[g] for g in groups[:4]] + [groups[4:]]
+        return [(np.flatnonzero(~part.group.isin(gs)), np.flatnonzero(part.group.isin(gs))) for gs in vals]
+    def build(part, *, seed):
+        graph = original(part, seed=seed)
+        if failure == "last_nested":
+            last = graph[-1]
+            last["inner_folds"] = uneven(part.iloc[last["train_idx"]])
+        return graph
+    monkeypatch.setattr(nested_cv, "build_nested_folds", build)
+    def get_split(*args):
+        final = uneven(df) if failure == "final" else [
+            (f["train_idx"], f["val_idx"]) for f in original(df, seed=42)[:5]]
+        folds = [(df.iloc[tr].id.tolist(), df.iloc[va].id.tolist()) for tr, va in final]
+        return Split([], df.id.tolist(), [folds], 42, groups=dict(zip(df.id, df.group)))
+    monkeypatch.setattr(cli, "_split", get_split)
+    hybrid = {"method": "hybrid", "cheap": {"method": "encoder_lr"},
+              "llm": {"method": "llm_few", "k_shot": 12}}
+    monkeypatch.setattr(selection, "declared_candidates", lambda name, _: [
+        hybrid if name == "hybrid" else {"method": "all_cb"}])
+    monkeypatch.setattr(registry, "build", lambda *args: pytest.fail("premature build or fit"))
+    monkeypatch.setattr(FakeLLM, "complete", lambda *args: pytest.fail("premature LLM call"))
+    config = _research_config(tmp_path, ["all_cb", "hybrid"])
+    with pytest.raises(SystemExit) as stop:
+        _run("dev", env[1], "--data", "synthetic", "--fake", config=config)
+    assert stop.value.code == 2
+    assert "research dev preflight: train: k_shot=12 requires" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("leak", ["id", "text"])
+def test_dev_results_reject_raw_holdout_hypothesis(
+    env, tmp_path, monkeypatch, capsys, sample_df, sample_split, leak,
+):
+    from appeals.eval.results import WINDOW
+
+    monkeypatch.setattr(cli, "_split", lambda *args: sample_split)
+    holdout = sample_df.loc[sample_df.id.isin(sample_split.holdout_ids)]
+    if leak == "id":
+        raw = holdout.id.iloc[0]
+    else:
+        dev_texts = sample_df.loc[sample_df.id.isin(sample_split.dev_ids), "text"]
+        fragments = (text[start:start + WINDOW] for text in holdout.text
+                     for start in range(1, len(text) - WINDOW))
+        raw = next(fragment for fragment in fragments if all(fragment not in dev for dev in dev_texts))
+    cfg = _config(tmp_path, hypotheses=[f"Проверка гипотезы: {raw}"])
+    results = env[1]
+    errors = "\n".join(_dev_failed(capsys, results, cfg))
+    assert "в результатах сырые данные" in errors
+    assert raw not in errors
+    dev_results = results / "smoke" / "all_cb" / "dev"
+    assert not (dev_results / "metrics.json").exists()
+    assert not (dev_results / "manifest.json").exists()
+
+
+@pytest.mark.parametrize('damage', [False, True])
+def test_actual_research_dev_and_freeze_consume_graph(env, tmp_path, monkeypatch, damage):
+    from collections import Counter
+    from appeals.experiments import budget
+    built = Counter()
+    expected = Counter()
+    original = budget.build_execution_graph
+    def graph(*args, **kwargs):
+        nodes = original(*args, **kwargs)
+        expected['build'] = sum(n['operation'] == 'build' for n in nodes)
+        expected['fit'] = sum(n['operation'] == 'fit' for n in nodes)
+        expected['predict'] = sum(n['operation'] == 'predict' for n in nodes)
+        if damage:
+            # Detached final refit: dependencies remain a valid DAG, so only
+            # actual graph dispatch can prohibit training this missing operation.
+            missing = 'dev/all_cb/freeze/winner-0/refit'
+            nodes = [n for n in nodes if n['key'] != missing]
+            for n in nodes:
+                n['dependencies'] = [d for d in n['dependencies'] if d != missing]
+        return nodes
+    monkeypatch.setattr(budget, 'build_execution_graph', graph)
+    for obj, name, key in [(registry,'build','build'), (AllCB,'fit','fit'), (AllCB,'predict_proba','predict')]:
+        fn = getattr(obj, name)
+        def counted(*args, _fn=fn, _key=key, **kwargs):
+            built[_key] += 1
+            return _fn(*args, **kwargs)
+        monkeypatch.setattr(obj, name, counted)
+    config = _research_config(tmp_path, ['all_cb'])
+    if damage:
+        with pytest.raises(SystemExit):
+            _run('dev', env[1], '--data', 'synthetic', '--fake', config=config)
+        assert built['fit'] == expected['fit'] - 1
+        assert not list(env[1].rglob('model.pkl'))
+    else:
+        assert _run('dev', env[1], '--data', 'synthetic', '--fake', config=config) == 0
+        assert built == expected
+        assert list(env[1].rglob('model.pkl'))
+
+
+def test_partial_research_dev_admits_full_lr_roster(env, tmp_path, monkeypatch, capsys):
+    from appeals.eval import selection
+
+    methods = ["tfidf_lr", "encoder_lr"]
+    config = _research_config(tmp_path, methods)
+    cfg = yaml.safe_load(config.read_text())
+    protocol = yaml.safe_load(Path(cfg["protocol"]).read_text())
+    cfg["split"].update(n_folds=5, n_repeats=1)
+    protocol["synthetic_budget"]["dev"]["max_lr_fits"] = 96
+    path = tmp_path / "protocol.yaml"
+    path.write_text(yaml.safe_dump(protocol))
+    cfg["protocol"] = str(path)
+    config.write_text(yaml.safe_dump(cfg))
+    monkeypatch.setattr(selection, "declared_candidates", lambda name, _: [{"method": name}])
+    monkeypatch.setattr(registry, "build", lambda *args: pytest.fail("model built before admission"))
+    for name in methods:
+        err = _refused(capsys, "dev", env[1], "--data", "synthetic", "--fake", "--methods", name, config=config)
+        assert "lr_fits 192 (limit 96)" in err
+
+
+def test_partial_research_holdout_admits_all_frozen_methods(env, tmp_path, monkeypatch, capsys, sample_split):
+    from types import SimpleNamespace
+
+    methods = ["llm_zero", "llm_verify"]
+    config = _research_config(tmp_path, methods)
+    cfg = yaml.safe_load(config.read_text())
+    protocol = yaml.safe_load(Path(cfg["protocol"]).read_text())
+    cfg["protocol"] = str(tmp_path / "protocol.yaml")
+    config.write_text(yaml.safe_dump(cfg))
+    (tmp_path / "protocol.json").write_text('{"selection": {}}')
+    def frozen(source, spec, split, *args):
+        return SimpleNamespace(selected_spec={**spec, "scoring": "votes", "n_runs": 1},
+                               final_state={"directory": str(tmp_path), "context": {}}), {}
+    monkeypatch.setattr(cli, "_load_dev", frozen)
+    monkeypatch.setattr(cli, "_protocol_context", lambda cfg: {})
+    monkeypatch.setattr(cli, "prepare_holdout", lambda *args, **kwargs: pytest.fail("premature holdout"))
+    protocol["synthetic_budget"]["holdout"]["max_logical_llm_calls"] = len(sample_split.holdout_ids)
+    Path(cfg["protocol"]).write_text(yaml.safe_dump(protocol))
+    monkeypatch.setattr(cli, "_split", lambda *args: sample_split)
+    for name in methods:
+        err = _refused(capsys, "holdout", env[1], "--data", "synthetic", "--fake", "--methods", name, config=config)
+        assert "budget exceeded: logical_llm_calls" in err
+
+
+@pytest.fixture(scope="module")
+def shipped_research_dev(tmp_path_factory):
+    root = tmp_path_factory.mktemp("shipped-research")
+    protocol = yaml.safe_load((SMOKE.parent / "protocol.yaml").read_text())
+    for method in protocol["methods"].values():
+        method["candidates"] = method["candidates"][:1]
+    for kind in ("bootstrap", "test"):
+        protocol["statistics"][kind]["n_resamples"] = 5
+    registry_path = root / "protocol.yaml"
+    registry_path.write_text(yaml.safe_dump(protocol))
+    configs = {}
+    for name in ("exp1", "exp1_base", "exp1_llm"):
+        cfg = yaml.safe_load((SMOKE.parent / f"{name}.yaml").read_text())
+        cfg["protocol"] = str(registry_path)
+        configs[name] = root / f"{name}.yaml"
+        configs[name].write_text(yaml.safe_dump(cfg))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(root)
+        patch.delenv("APPEALS_CACHE_DIR", raising=False)
+        for name in ("exp1_base", "exp1_llm"):
+            assert _run("dev", root / "results", "--data", "synthetic", "--fake", config=configs[name]) == 0
+    return configs, root / "results/_state"
+
+
+@pytest.fixture
+def separate_research_runs(shipped_research_dev, env):
+    from shutil import copytree
+
+    configs, source_state = shipped_research_dev
+    _, results = env
+    state = results / "_state"
+    copytree(source_state / "runs", state / "runs")
+    return configs["exp1"], results, state
+
+
+def test_shipped_research_configs_reuse_separate_dev_and_compare(separate_research_runs, monkeypatch, capsys):
+    import hashlib
+    from appeals.eval.harness import ACCESS_LOG
+
+    config, results, state = separate_research_runs
+    originals = {}
+    for path in (state / "runs").rglob("dev.json"):
+        seal = Path(json.loads(path.read_text())["final_state"]["directory"]) / "protocol.json"
+        for source in (path, seal):
+            originals[source] = hashlib.sha256(source.read_bytes()).hexdigest()
+    assert len(originals) == 16
+    monkeypatch.setattr(registry, "build", lambda *a, **kw: pytest.fail("model built after dev"))
+    assert _run("holdout", results, "--data", "synthetic", "--fake", "--dev-sources", "exp1_base", "exp1_llm",
+                config=config) == 0
+    compare = ["compare", str(config), "--data", "synthetic", "--out", str(results)]
+    assert cli.main(compare) == 0
+    methods = yaml.safe_load(config.read_text())["methods"]
+    assert len(methods) == 8
+    for spec in methods:
+        assert (results / "exp1" / spec["method"] / "holdout/manifest.json").is_file()
+    assert len((state / "locks" / ACCESS_LOG).read_text().splitlines()) == len(methods)
+    assert (results / "exp1/comparison.json").is_file()
+    assert not list((state / "runs/exp1").rglob("dev.json"))
+    assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in originals.items())
+    changed_config = results / "changed-comparison.yaml"
+    changed = yaml.safe_load(config.read_text())
+    changed["beta_robustness"] = [0.2, 1.0]
+    changed_config.write_text(yaml.safe_dump(changed))
+    with pytest.raises(SystemExit) as error:
+        cli.main([compare[0], str(changed_config), *compare[2:]])
+    assert error.value.code == 2
+    assert "comparison protocol" in capsys.readouterr().err
+
+    seal = state / "runs/exp1/hybrid/holdout_protocol.json"
+    seal.write_bytes((state / "runs/exp1/all_cb/holdout_protocol.json").read_bytes())
+    with pytest.raises(SystemExit) as error:
+        cli.main(compare)
+    assert error.value.code == 2
+    assert "frozen comparison protocol integrity failure" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("damage, message", [
+    ("missing", "ровно один источник"),
+    ("duplicate", "ровно один источник"),
+    ("split_fingerprint", "устарело"),
+    ("method_spec", "устарело"),
+    ("protocol_version", "protocol changed after dev"),
+    ("declared_protocol", "protocol changed after dev"),
+    ("bootstrap", "protocol changed after dev"),
+    ("beta_robustness", "protocol changed after dev"),
+    ("hypotheses", "frozen experiment context no longer matches dev"),
+    ("comparison", "protocol changed after dev"),
+    ("evaluation", "evaluation protocol changed after dev"),
+    ("superseded", "snapshot superseded"),
+])
+def test_research_dev_sources_reject_incompatible_input_before_reservation(
+    separate_research_runs, monkeypatch, capsys, damage, message,
+):
+    from shutil import copytree
+    from appeals.eval.harness import ACCESS_LOG
+
+    config, results, state = separate_research_runs
+    late = state / "runs/exp1_llm/hybrid/dev.json"
+    raw = json.loads(late.read_text())
+    if damage == "missing":
+        late.unlink()
+    elif damage == "duplicate":
+        copytree(late.parent, state / "runs/exp1_base/hybrid")
+    elif damage == "split_fingerprint":
+        raw[damage] = "another synthetic split"
+    elif damage == "method_spec":
+        raw[damage] = {"method": "cascade"}
+    elif damage in {"evaluation", "superseded"}:
+        from appeals.experiments.protocol import atomic_json, digest, freeze_protocol
+
+        final = raw["final_state"]
+        old_dir = Path(final["directory"])
+        old = json.loads((old_dir / "protocol.json").read_text())
+        new_config = old["config"]
+        root = state / "frozen"
+        if damage == "evaluation":
+            new_config["evaluation"]["n_boot"] += 1
+        else:
+            new_config["scenarios"] = [{"basis": "synthetic successor"}]
+        new = freeze_protocol(new_config, old["selection"], old["artifacts"])
+        new_hash = new["protocol_hash"]
+        if damage == "evaluation":
+            destination = root / new_hash
+            atomic_json(destination / "protocol.json", new)
+            (destination / "model.pkl").write_bytes((old_dir / "model.pkl").read_bytes())
+            final.update(protocol_hash=new_hash, directory=str(destination))
+        else:
+            source = old["protocol_hash"]
+            key = {"hybrid": [source, new_config["scenarios"]]}
+            batch = root / ("policies-" + digest(key))
+            atomic_json(batch / "manifest.json", {"hybrid": new_hash})
+            atomic_json(batch / "sources.json", {source: new_hash})
+            atomic_json(batch / new_hash / "protocol.json", new)
+    else:
+        raw["final_state"]["context"][damage] = {
+            "protocol_version": "synthetic.invalid",
+            "declared_protocol": {"synthetic": True},
+            "bootstrap": {"n_boot": 17},
+            "beta_robustness": [0.2, 1.0],
+            "hypotheses": ["Changed after the seal was written"],
+            "comparison": {"unexpected": True},
+        }[damage]
+    if damage != "missing":
+        late.write_text(json.dumps(raw))
+    monkeypatch.setattr(cli, "prepare_holdout", lambda *a, **kw: pytest.fail("premature reservation"))
+    err = _refused(capsys, "holdout", results, "--data", "synthetic", "--fake", "--methods", "all_cb",
+                   "--dev-sources", "exp1_base", "exp1_llm", config=config)
+    assert message in err
+    assert not list(state.rglob(ACCESS_LOG))

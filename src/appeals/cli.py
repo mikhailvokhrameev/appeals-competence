@@ -109,6 +109,13 @@ def _counts(df: pd.DataFrame) -> str:
     return f"строк {n}, «ЦБ» {cb} ({pct(cb)}), «не ЦБ» {n - cb} ({pct(n - cb)})"
 
 
+def _split_name(cfg: dict) -> str:
+    name = cfg.get("split_name", cfg["name"])
+    if not isinstance(name, str) or not name or Path(name).name != name or name in {".", ".."}:
+        raise ConfigError("split_name must be a single filename component")
+    return name
+
+
 def _split(cfg: dict, df: pd.DataFrame, path: Path, df_hash: str) -> Split:
     given = cfg.get("split") or {}
     unknown = sorted(set(given) - {*SPLIT_KEYS, "seed"})
@@ -197,7 +204,7 @@ def _apply_declared_statistics(cfg):
 
 
 def _protocol_context(cfg):
-    context = cfg.get('_frozen_context', {k: v for k, v in cfg.items() if k not in {'name', 'data_source', 'methods'}})
+    context = cfg.get('_frozen_context', {k: v for k, v in cfg.items() if k not in {'name', 'split_name', 'data_source', 'methods'}})
     if cfg.get('protocol'):
         context = {**context, 'declared_protocol': yaml.safe_load(Path(cfg['protocol']).read_text(encoding='utf-8'))}
     return context
@@ -533,7 +540,7 @@ def _run(args: argparse.Namespace) -> None:
 def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=None):
     _apply_declared_statistics(cfg)
     cfg["data_source"] = "synthetic" if synthetic else "real"
-    cfg['_frozen_context'] = {k: v for k, v in cfg.items() if k not in {'name', 'data_source', 'methods'}}
+    cfg['_frozen_context'] = {k: v for k, v in cfg.items() if k not in {'name', 'split_name', 'data_source', 'methods'}}
     names = [str(spec.get("method")) for spec in cfg["methods"]]
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup:
@@ -548,7 +555,7 @@ def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=No
     df = _load_data(cfg, settings, synthetic)
     df_hash = data_hash(df)
     raw_index = RawDataIndex.from_frame(df) if args.stage == "dev" else None
-    split_path = settings.data_dir / "splits" / f"{name}.json"
+    split_path = settings.data_dir / "splits" / f"{_split_name(cfg)}.json"
     if args.stage == "policies":
         if not cfg.get("selection_space") or args.methods or args.force:
             raise ConfigError("--stage policies requires the complete research configuration")
@@ -632,7 +639,7 @@ def _check_data(args: argparse.Namespace) -> None:
     counts = pd.Series(list(groups)).value_counts()
     multi = counts[counts >= 2]
     print(f"почти-дубли (порог {threshold}): групп из 2+ текстов {len(multi)}, текстов в них {int(multi.sum())}")
-    path = settings.data_dir / "splits" / f"{cfg['name']}.json"
+    path = settings.data_dir / "splits" / f"{_split_name(cfg)}.json"
     if not path.exists():
         state = "нет"
     elif Split.load(path).params.get("data_hash") == data_hash(df):
@@ -658,7 +665,7 @@ def compare_results(args: argparse.Namespace) -> int:
         df = _load_data(cfg, settings, synthetic)
         sources = args.sources or [cfg['name']]
         # Сравнение только читает существующее разбиение, новое не строит.
-        split_path = settings.data_dir / 'splits' / f"{cfg['name']}.json"
+        split_path = settings.data_dir / 'splits' / f"{_split_name(cfg)}.json"
         if not split_path.exists():
             split_path = settings.data_dir / 'splits' / f'{sources[0]}.json'
         split = Split.load(split_path)
