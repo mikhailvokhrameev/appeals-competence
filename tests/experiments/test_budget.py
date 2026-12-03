@@ -484,5 +484,7 @@ def test_real_holdout_requires_verified_token_counter(settings):
     assert stage_graph(protocol, [], stage="holdout", settings=settings,
                        probe_context=context, **inputs)
     with stage_request_context(protocol, settings, "holdout", probe_context=context):
-        with pytest.raises(BudgetError, match="request exceeds context budget"):
-            check_request_context([], 64)
+        assert stage_graph(protocol, [], stage="holdout", settings=settings, **inputs)
+        with stage_request_context(protocol, settings, "holdout"):
+            with pytest.raises(BudgetError, match="request exceeds context budget"):
+                check_request_context([], 64)

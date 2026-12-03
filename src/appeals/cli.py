@@ -475,11 +475,11 @@ def _run(args: argparse.Namespace) -> None:
     guard = nullcontext()
     probe_context = None
     if getattr(args, "probe_context", None):
-        from appeals.models.llm.preflight import load_verified_probe_context
+        from appeals.models.llm.preflight import load_research_context
 
         if synthetic or not cfg.get("selection_space"):
             raise ConfigError("--probe-context requires a real research run")
-        probe_context = load_verified_probe_context(args.probe_context)
+        probe_context = load_research_context(args.probe_context, settings)
         cfg["tokenizer_fingerprint"] = probe_context.tokenizer_fingerprint
         cfg["context_window"] = probe_context.context_window
     if cfg.get("selection_space"):

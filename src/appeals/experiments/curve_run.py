@@ -66,11 +66,11 @@ def execute(config_path: Path, settings, *, synthetic: bool, probe_context_path:
         raise ValueError('research protocol requires author admission')
     probe_context = None
     if probe_context_path is not None:
-        from appeals.models.llm.preflight import load_verified_probe_context
+        from appeals.models.llm.preflight import load_research_context
 
         if synthetic:
             raise ValueError("--probe-context requires a real research run")
-        probe_context = load_verified_probe_context(probe_context_path)
+        probe_context = load_research_context(probe_context_path, settings)
         cfg["tokenizer_fingerprint"] = probe_context.tokenizer_fingerprint
         cfg["context_window"] = probe_context.context_window
     declaration = protocol['learning_curve']

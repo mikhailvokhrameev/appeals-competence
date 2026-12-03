@@ -13,6 +13,7 @@ METRICS = ('lr_fits', 'policy_optimizations', 'logical_llm_calls', 'tokens', 'ne
 
 _live_admission = ContextVar("research_live_admission", default=False)
 _context = ContextVar("research_request_context", default=None)
+_verified_context = ContextVar("verified_research_tokenizer", default=None)
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,7 @@ def require_probe_admission(*, live):
 
 @contextmanager
 def stage_request_context(protocol, settings, stage, calls=None, *, probe_context=None):
+    probe_context = probe_context or _verified_context.get()
     maximum = protocol.get("search", {}).get("budget", {}).get("max_input_tokens_per_call")
     window = maximum + 64 if type(maximum) is int else None
     count_tokens = None
@@ -78,6 +80,7 @@ def stage_request_context(protocol, settings, stage, calls=None, *, probe_contex
         count_tokens = lambda messages: sum(len(m["content"].split()) for m in messages)
     elif isinstance(probe_context, VerifiedProbeContext):
         window, count_tokens = probe_context.context_window, probe_context.count_tokens
+    verified = _verified_context.set(probe_context)
     admitted = _live_admission.set(not settings.fake_backends and protocol.get("execution_admitted") is True)
     try:
         with request_context(max_input_tokens=maximum, context_window=window, count_tokens=count_tokens,
@@ -85,6 +88,7 @@ def stage_request_context(protocol, settings, stage, calls=None, *, probe_contex
             yield
     finally:
         _live_admission.reset(admitted)
+        _verified_context.reset(verified)
 
 
 def check_transport_identity(*, live):
@@ -101,6 +105,7 @@ def check_transport_attempt(*, live, attempt):
 
 
 def stage_graph(protocol, folds, *, stage, settings, probe_context=None, **inputs):
+    probe_context = probe_context or _verified_context.get()
     limits = protocol.get("synthetic_budget" if settings.fake_backends else "stage_limits", {}).get(stage)
     maximum = protocol.get("search", {}).get("budget", {}).get("max_input_tokens_per_call")
     try:
