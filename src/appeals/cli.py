@@ -394,7 +394,6 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
     lock_dir = settings.data_dir / "locks"
     items = []
     context = _protocol_context(cfg)
-    expected_context = _dev_source_contract(context) if dev_sources else context
     for spec in cfg["methods"]:
         run_dir = settings.data_dir / "runs" / name / str(spec.get("method"))
         out_dir = results_dir / name / str(spec.get("method")) / "holdout"
@@ -407,8 +406,16 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
             source = candidates[0]
         dev, state = _load_dev(source, spec, split, df_hash, beta, settings)
         source_context = dev.final_state.get('context')
+        expected_context = context
+        token_context_keys = {"tokenizer_fingerprint", "context_window"}
+        if (dev_sources and isinstance(source_context, dict)
+                and not (uses_llm(spec) or uses_llm(dev.selected_spec))
+                and token_context_keys.isdisjoint(source_context)):
+            # Local methods can be finalized before the API context is available.
+            expected_context = {key: value for key, value in context.items() if key not in token_context_keys}
         if dev_sources and isinstance(source_context, dict):
             source_context = _dev_source_contract(source_context)
+            expected_context = _dev_source_contract(expected_context)
         if source_context != expected_context:
             raise HarnessError('experiment/search protocol changed after dev; repeat --stage dev')
         items.append((spec, dev, state, run_dir, out_dir))
