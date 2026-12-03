@@ -365,6 +365,13 @@ def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir
                "threshold": dev.threshold, "n_boot": n_boot, "metrics": res.metrics, "subgroups": res.subgroups,
                "manifest": manifest}
     path = write_results(_holdout_dir(out_dir, force or getattr(res, "forced", False)), payload, df)
+    if getattr(res, "three_way_artifact", None) is not None:
+        from appeals.experiments.exp3 import operating_points
+        from appeals.experiments.protocol import atomic_bytes
+
+        points = operating_points(res.three_way_artifact)
+        atomic_bytes(run_dir / "three_way_holdout.json",
+                     points.to_json(orient="records", force_ascii=False).encode())
     from appeals.eval.harness import complete_holdout
     complete_holdout(res, lock_dir, published=True)
     if "average_precision" not in res.metrics and "pr_auc" in res.metrics:
@@ -374,7 +381,7 @@ def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir
     print(f"holdout {spec['method']}: {shown}{_stages_text(res.metrics)} -> {path}")
 
 
-def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, dev_sources=None, methods=None, *, probe_context=None) -> None:
+def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, dev_sources=None, methods=None, *, probe_context=None, policies_only=False) -> None:
     """Проверяет источники dev и резервирует holdout перед предсказаниями.
 
     Каждый выбранный метод сохраняет прогнозы и агрегаты в рамках своей резервации.
@@ -403,13 +410,36 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
             raise HarnessError('experiment/search protocol changed after dev; repeat --stage dev')
         items.append((spec, dev, state, run_dir, out_dir))
     if cfg.get("selection_space"):
+        from appeals.eval.harness import _published_successor, bind_three_way_policy_batch
+
         protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
+        contract = protocol.get("three_outcomes", {})
+        roster = contract.get("methods", [])
+        available = {spec["method"] for spec, *_ in items}
+        if not isinstance(roster, list) or set(roster) - available:
+            raise ConfigError("exp3: declared methods must belong to the experiment")
+        if policies_only:
+            declared = contract.get("scenarios")
+            if not roster or not isinstance(declared, (list, dict)):
+                raise ConfigError("exp3: declare methods and scenarios before freezing")
+            batch = [(spec, dev, declared.get(spec["method"], []) if isinstance(declared, dict) else declared)
+                     for spec, dev, *_ in items if spec["method"] in roster]
+            bind_three_way_policy_batch(batch, df, split, settings, lock_dir=lock_dir,
+                                        beta=beta, n_boot=n_boot)
+            print("Политики эксперимента 3 зафиксированы")
+            return
         scenarios, policy_grids = {}, {}
         for spec, dev, *_ in items:
+            if spec["method"] in roster:
+                successor = _published_successor(settings.data_dir / "frozen", dev.final_state)
+                if successor is not None:
+                    dev.final_state.update(directory=str(successor), protocol_hash=successor.name)
             seal = json.loads((Path(dev.final_state["directory"]) / "protocol.json").read_text())
             if seal["selection"].get("three_way"):
                 scenarios[spec["method"]] = seal["config"]["scenarios"]
                 policy_grids[spec["method"]] = [dev.selected_spec]
+        if set(roster) - policy_grids.keys():
+            raise HarnessError("exp3: freeze all declared policies with --stage policies before holdout")
         if policy_grids:
             # The binary holdout graph already budgets stage two on all rows.
             # The actual union route requests each missing stage score once.
@@ -448,7 +478,7 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
 def run(args: argparse.Namespace) -> int:
     try:
         _run(args)
-    except CLEAN_ERRORS as err:
+    except (*CLEAN_ERRORS, BudgetError) as err:
         _fail(str(err))
     return 0
 
@@ -507,10 +537,17 @@ def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=No
     df = _load_data(cfg, settings, synthetic)
     df_hash = data_hash(df)
     raw_index = RawDataIndex.from_frame(df) if args.stage == "dev" else None
-    split = _split(cfg, df, settings.data_dir / "splits" / f"{name}.json", df_hash)
-    if args.stage == "holdout":
+    split_path = settings.data_dir / "splits" / f"{name}.json"
+    if args.stage == "policies":
+        if not cfg.get("selection_space") or args.methods or args.force:
+            raise ConfigError("--stage policies requires the complete research configuration")
+        if not split_path.is_file():
+            raise ConfigError("--stage policies requires an existing dev split")
+    split = _split(cfg, df, split_path, df_hash)
+    if args.stage in {"holdout", "policies"}:
         holdout_cfg = cfg if cfg.get("selection_space") else {**cfg, "methods": selected}
-        _holdout_all(holdout_cfg, df, split, settings, beta, results_dir, df_hash, args.force, args.dev_sources, names, probe_context=probe_context)
+        _holdout_all(holdout_cfg, df, split, settings, beta, results_dir, df_hash, args.force, args.dev_sources, names, probe_context=probe_context,
+                     policies_only=args.stage == "policies")
     else:
         dev_frame = df.set_index(df["id"].astype(str), drop=False).loc[split.dev_ids].copy()
         dev_frame["group"] = dev_frame.index.map(split.groups)
@@ -814,7 +851,7 @@ def main(argv: list[str] | None = None) -> int:
                        help="приватный YAML с tokenizer_path, tokenizer_fingerprint и context_window")
     p_run = sub.add_parser("run", help="прогнать методы из конфига")
     p_run.add_argument("config", help="YAML-конфиг эксперимента")
-    p_run.add_argument("--stage", choices=["dev", "holdout"], required=True)
+    p_run.add_argument("--stage", choices=["dev", "policies", "holdout"], required=True)
     p_run.add_argument("--force", action="store_true",
                        help="повторно оценить отложенную выборку (пишется в overrides.log; агрегаты — в holdout-N/)")
     p_run.add_argument("--results-dir", "--out", dest="results_dir",
