@@ -54,7 +54,7 @@ def synthetic_curve_data() -> pd.DataFrame:
     return frame
 
 
-def execute(config_path: Path, settings, *, synthetic: bool) -> Path:
+def execute(config_path: Path, settings, *, synthetic: bool, probe_context_path: Path | None = None) -> Path:
     from appeals import cli
 
     cfg = yaml.safe_load(config_path.read_text(encoding='utf-8'))
@@ -64,6 +64,15 @@ def execute(config_path: Path, settings, *, synthetic: bool) -> Path:
     if not synthetic and (cfg.get('execution_admitted') is not True or
                           protocol.get('execution_admitted') is not True):
         raise ValueError('research protocol requires author admission')
+    probe_context = None
+    if probe_context_path is not None:
+        from appeals.models.llm.preflight import load_verified_probe_context
+
+        if synthetic:
+            raise ValueError("--probe-context requires a real research run")
+        probe_context = load_verified_probe_context(probe_context_path)
+        cfg["tokenizer_fingerprint"] = probe_context.tokenizer_fingerprint
+        cfg["context_window"] = probe_context.context_window
     declaration = protocol['learning_curve']
     expected = {'data': 'dev_only_nested_group_cv', 'target_fractions': [.25, .5, .75, 1.0],
                 'basis': 'ceil_fraction_of_each_outer_train_last_all_nested_whole_groups',
@@ -112,7 +121,7 @@ def execute(config_path: Path, settings, *, synthetic: bool) -> Path:
         if str(exc).startswith('ineligible learning curve sizes:'):
             raise CurveEligibilityError(' '.join(str(exc).splitlines())) from exc
         raise
-    frames = evaluate_learning_curves(prepared, protocol=protocol, beta=beta)
+    frames = evaluate_learning_curves(prepared, protocol=protocol, beta=beta, probe_context=probe_context)
     result = {'data_source': 'synthetic' if synthetic else 'real', 'data_hash': digest,
               'split_fingerprint': split.fingerprint(), 'seed': split.seed, 'beta': beta,
               'config': cfg, 'protocol': protocol, 'git_commit': git_commit(),

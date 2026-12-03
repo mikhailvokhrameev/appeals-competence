@@ -227,7 +227,7 @@ def _research_budget(protocol, folds, *, stage, settings, **inputs):
     return stage_graph(protocol, folds, stage=stage, settings=settings, **inputs)
 
 
-def _prepare_research_dev(cfg, df, split, settings):
+def _prepare_research_dev(cfg, df, split, settings, *, probe_context=None):
     from appeals.eval.selection import declared_candidates
     from appeals.experiments.nested_cv import build_nested_folds, validate_research_graph
     protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
@@ -240,7 +240,7 @@ def _prepare_research_dev(cfg, df, split, settings):
         folds = build_nested_folds(df, seed=split.seed)
         validate_research_graph(df, folds, grids.values(), split)
         graph = _research_budget(protocol, folds, stage="dev", settings=settings, grids=grids,
-                                 final_folds=split.folds, n_dev=len(df))
+                                 final_folds=split.folds, n_dev=len(df), probe_context=probe_context)
     except ValueError as err:
         raise ConfigError(f"research dev preflight: {err}") from err
     return folds, graph
@@ -374,7 +374,7 @@ def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir
     print(f"holdout {spec['method']}: {shown}{_stages_text(res.metrics)} -> {path}")
 
 
-def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, dev_sources=None, methods=None) -> None:
+def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, dev_sources=None, methods=None, *, probe_context=None) -> None:
     """Проверяет источники dev и резервирует holdout перед предсказаниями.
 
     Каждый выбранный метод сохраняет прогнозы и агрегаты в рамках своей резервации.
@@ -413,9 +413,9 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
         if policy_grids:
             # The binary holdout graph already budgets stage two on all rows.
             # The actual union route requests each missing stage score once.
-            _research_budget(protocol, [], stage="exp3", settings=settings,
+            _research_budget(protocol, [], stage="exp3", settings=settings, probe_context=probe_context,
                              grids=policy_grids, n_dev=len(split.dev_ids), n_holdout=len(split.holdout_ids), scenarios=scenarios)
-        _research_budget(protocol, [], stage="holdout", settings=settings,
+        _research_budget(protocol, [], stage="holdout", settings=settings, probe_context=probe_context,
                          grids={spec["method"]: [dev.selected_spec] for spec, dev, *_ in items},
                          n_holdout=len(split.holdout_ids))
     source_items = items
@@ -473,14 +473,23 @@ def _run(args: argparse.Namespace) -> None:
     from contextlib import nullcontext
     from appeals.experiments.budget import stage_request_context
     guard = nullcontext()
+    probe_context = None
+    if getattr(args, "probe_context", None):
+        from appeals.models.llm.preflight import load_verified_probe_context
+
+        if synthetic or not cfg.get("selection_space"):
+            raise ConfigError("--probe-context requires a real research run")
+        probe_context = load_verified_probe_context(args.probe_context)
+        cfg["tokenizer_fingerprint"] = probe_context.tokenizer_fingerprint
+        cfg["context_window"] = probe_context.context_window
     if cfg.get("selection_space"):
         protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
-        guard = stage_request_context(protocol, settings, args.stage)
+        guard = stage_request_context(protocol, settings, args.stage, probe_context=probe_context)
     with guard:
-        _run_config(args, cfg, settings, synthetic, results_dir)
+        _run_config(args, cfg, settings, synthetic, results_dir, probe_context=probe_context)
 
 
-def _run_config(args, cfg, settings, synthetic, results_dir):
+def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=None):
     _apply_declared_statistics(cfg)
     cfg["data_source"] = "synthetic" if synthetic else "real"
     cfg['_frozen_context'] = {k: v for k, v in cfg.items() if k not in {'name', 'data_source', 'methods'}}
@@ -501,11 +510,11 @@ def _run_config(args, cfg, settings, synthetic, results_dir):
     split = _split(cfg, df, settings.data_dir / "splits" / f"{name}.json", df_hash)
     if args.stage == "holdout":
         holdout_cfg = cfg if cfg.get("selection_space") else {**cfg, "methods": selected}
-        _holdout_all(holdout_cfg, df, split, settings, beta, results_dir, df_hash, args.force, args.dev_sources, names)
+        _holdout_all(holdout_cfg, df, split, settings, beta, results_dir, df_hash, args.force, args.dev_sources, names, probe_context=probe_context)
     else:
         dev_frame = df.set_index(df["id"].astype(str), drop=False).loc[split.dev_ids].copy()
         dev_frame["group"] = dev_frame.index.map(split.groups)
-        research = _prepare_research_dev(cfg, dev_frame, split, settings) if cfg.get("selection_space") else None
+        research = _prepare_research_dev(cfg, dev_frame, split, settings, probe_context=probe_context) if cfg.get("selection_space") else None
         failed = []
         for spec in selected:
             method = str(spec.get("method"))
@@ -537,7 +546,7 @@ def curve(args: argparse.Namespace) -> int:
             settings = dataclasses.replace(settings, fake_backends=True)
         if settings.fake_backends and not synthetic:
             raise ConfigError('fake backends require synthetic data')
-        execute(Path(args.config), settings, synthetic=synthetic)
+        execute(Path(args.config), settings, synthetic=synthetic, probe_context_path=getattr(args, "probe_context", None))
         print('Кривая обучения dev сохранена в каталоге состояния')
     except CurveEligibilityError as err:
         _fail(str(err))
@@ -821,6 +830,8 @@ def main(argv: list[str] | None = None) -> int:
     p_curve.add_argument('--data', choices=['synthetic'])
     p_curve.add_argument('--fake', action='store_true')
     p_curve.add_argument('--out', dest='results_dir')
+    for research_parser in (p_run, p_curve):
+        research_parser.add_argument('--probe-context', type=Path, help='приватный YAML проверенного токенизатора и окна контекста')
     p_compare = sub.add_parser('compare', help='парные сравнения по сохранённым оценкам holdout')
     p_compare.add_argument('experiment', help='имя эксперимента или путь к YAML')
     p_compare.add_argument('--data', choices=['synthetic'])
