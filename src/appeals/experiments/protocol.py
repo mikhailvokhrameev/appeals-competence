@@ -118,7 +118,7 @@ def reserve_holdout(protocol_hash, data_hash, split_hash, lock_dir, *, force=Fal
         if state and force and not resume_current:
             archive = directory / ('override-' + __import__('uuid').uuid4().hex)
             archive.mkdir(mode=0o700)
-            for item in ('reservation.json', 'scores.json'):
+            for item in ('reservation.json', 'scores.json', 'three_way_holdout.json'):
                 if (directory / item).exists():
                     (directory / item).replace(archive / item)
             state = {}

@@ -7,11 +7,15 @@ an identical frozen protocol; explicit overrides retain the historical audit.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
-from dataclasses import dataclass, field
+import os
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
@@ -93,13 +97,14 @@ def config_hash(method_spec: dict, frozen: dict, split_fingerprint: str, data_ha
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
 
-def _indexed(df: pd.DataFrame, split: Split) -> pd.DataFrame:
-    """df по id; все ID разбиения должны быть в df (иначе разбиение от другой версии данных)."""
+def _indexed(df: pd.DataFrame, split: Split, *, dev_only=False) -> pd.DataFrame:
+    """Проверить ID разбиения и индексировать данные. Для dev_only достаточно ID dev."""
     by_id = df.set_index(df["id"].astype(str), drop=False)
-    missing = len((set(split.dev_ids) | set(split.holdout_ids)) - set(by_id.index))
+    required = set(split.dev_ids) if dev_only else set(split.dev_ids) | set(split.holdout_ids)
+    missing = len(required - set(by_id.index))
     if missing:
         raise HarnessError(f"разбиение не соответствует данным: {missing} ID разбиения нет в наборе")
-    by_id = by_id.copy()
+    by_id = by_id.loc[split.dev_ids].copy() if dev_only else by_id.copy()
     by_id["group"] = by_id["id"].astype(str).map(split.groups)
     return by_id
 
@@ -182,7 +187,7 @@ def _resolve_band(method_spec: dict, dev: DevResult) -> dict:
 
 
 def run_dev(method_spec: dict, df: pd.DataFrame, split: Split, settings: Settings, beta: float = 0.5,
-            *, freeze_final: bool = True, n_boot: int = 2000) -> DevResult:
+            *, freeze_final: bool = True, n_boot: int = 2000, dataset_hash: str | None = None) -> DevResult:
     """OOF-оценки по всем повторам и фолдам, порог и метрики dev.
 
     `dev_metrics` — pooled OOF-метрики настройки (оптимистичные):
@@ -198,15 +203,18 @@ def run_dev(method_spec: dict, df: pd.DataFrame, split: Split, settings: Setting
     if "bands" in method_spec:
         return _run_dev_bands(method_spec, df, split, settings, beta)
     _validate_dev_split(split)
-    by_id = _indexed(df, split)
+    by_id = _indexed(df, split, dev_only=dataset_hash is not None)
     rows, cost, method, stages = [], CostLog(), None, None
     reference_frozen = None
+    from appeals.experiments.execution import planned, train_model
+    fold_number = 0
     for rep, rep_folds in enumerate(split.folds):
         for train_ids, val_ids in rep_folds:
-            method = registry.build(method_spec, settings)
-            method.fit(*_part(by_id, train_ids))
+            fold_key = f'fold-{fold_number}'
+            fold_number += 1
+            method = train_model(fold_key + '/fit', method_spec, settings, _part(by_id, train_ids))
             texts, _, meta = _part(by_id, val_ids)
-            scores = _predict(method, texts, meta)
+            scores = planned(fold_key + "/val", "predict", len(texts), _predict, method, texts, meta)
             frozen = _score_contract(method.frozen_state(), method_spec)
             if reference_frozen is not None and _frozen_mismatch(reference_frozen, frozen):
                 raise HarnessError('замороженные параметры изменились между фолдами dev; повторите прогон')
@@ -239,7 +247,7 @@ def run_dev(method_spec: dict, df: pd.DataFrame, split: Split, settings: Setting
     result = DevResult(oof, threshold, thresholds, dev_metrics, cost,
                      {**method.frozen_state(), "score_kind": score_kind},
                      registry.resolve_spec(method_spec), score_kind)
-    return finalize_dev(method_spec, result, df, split, settings, beta, n_boot) if freeze_final else result
+    return finalize_dev(method_spec, result, df, split, settings, beta, n_boot, dataset_hash=dataset_hash) if freeze_final else result
 
 
 def evaluation_protocol(beta, n_boot, seed):
@@ -334,25 +342,45 @@ def _restore_accounting(model, cost):
         raise HarnessError('unsupported frozen cost accounting')
 
 
-def _fit_three_way_policies(model, dev, df, split, scenarios):
-    """Train only the added policies from saved train-OOF scores."""
-    policies=[]
-    if scenarios:
-        from appeals.experiments.exp3 import fit_three_way
-        train_y=_indexed(df,split).loc[split.dev_ids,'label'].to_numpy()
-        if hasattr(model,'oof_stage_scores'):
-            stage_scores=model.oof_stage_scores
-            score_kind='stage_score'
+def _policy_inputs(model, dev, df, split):
+    from appeals.experiments.exp3 import _scores
+    labels = _indexed(df, split, dev_only=True).loc[split.dev_ids, 'label'].to_numpy()
+    if hasattr(model, 'oof_stage_scores'):
+        scores = model.oof_stage_scores
+        kind = 'stage_score'
+    else:
+        scores = dev.oof.groupby('id').score.mean().loc[split.dev_ids].to_numpy()
+        kind = dev.score_kind
+    scores = _scores(scores)
+    if kind == 'decision' or len(scores) != len(labels) or not np.isin(labels, [0, 1]).all():
+        raise HarnessError('exp3 requires aligned finite stage scores and binary labels')
+    return labels, scores, kind
+
+
+def _fit_policy_inputs(inputs, scenarios, execute=None):
+    from appeals.experiments.exp3 import fit_three_way
+    from appeals.experiments.execution import planned
+    labels, scores, kind = inputs
+    policies = []
+    for j, scenario in enumerate(scenarios):
+        if execute is None:
+            policy = fit_three_way(labels, scores, score_kind=kind, **scenario)
         else:
-            stage_scores=dev.oof.groupby('id').score.mean().loc[split.dev_ids].to_numpy()
-            score_kind=dev.score_kind
-        policies=[fit_three_way(train_y,stage_scores,score_kind=score_kind,**scenario).to_dict()
-                  for scenario in scenarios]
+            policy = execute(planned, str(j), "policy_optimization", len(labels), fit_three_way,
+                             labels, scores, score_kind=kind, **scenario)
+        policies.append(policy.to_dict())
     return policies
 
 
-def finalize_dev(spec, dev, df, split, settings, beta, n_boot=2000, *, three_way_scenarios=()):
-    """Fit final components on all dev, then persist a sealed private snapshot."""
+def _fit_three_way_policies(model, dev, df, split, scenarios):
+    return _fit_policy_inputs(_policy_inputs(model, dev, df, split), scenarios) if scenarios else []
+
+
+def finalize_dev(spec, dev, df, split, settings, beta, n_boot=2000, *, three_way_scenarios=(), dataset_hash=None):
+    """Fit final components on dev and seal the full dataset identity.
+
+    A dev-only frame requires the full dataset hash computed at split acquisition.
+    """
     if dev.final_state and (Path(dev.final_state['directory'])/'holdout-opened.json').exists():
         raise HoldoutLockedError('cannot retrain/freeze policies after holdout reservation')
     if dev.final_state:
@@ -361,8 +389,9 @@ def finalize_dev(spec, dev, df, split, settings, beta, n_boot=2000, *, three_way
             raise HarnessError('bound research context requires bind_three_way_policies; refinalize rejected')
     selected = _resolve_band(spec, dev)
     identity = _private_identity(selected, settings)
-    model = registry.build(selected, settings)
-    model.fit(*_part(_indexed(df, split), split.dev_ids))
+    from appeals.experiments.execution import train_model
+    model = train_model('refit', selected, settings,
+                        _part(_indexed(df, split, dev_only=dataset_hash is not None), split.dev_ids))
     final_frozen = _score_contract(model.frozen_state(), selected)
     if _frozen_mismatch(dev.frozen, final_frozen):
         raise HarnessError("final state differs from dev contract; repeat dev")
@@ -371,7 +400,7 @@ def finalize_dev(spec, dev, df, split, settings, beta, n_boot=2000, *, three_way
     _reset_accounting(model)
     blob = snapshot_model(model)
     seal = freeze_protocol({"spec": spec, "selected": selected, "beta": beta,
-                            "data": data_hash(df), "split": split.fingerprint(),
+                            "data": dataset_hash if dataset_hash is not None else data_hash(df), "split": split.fingerprint(),
                             "evaluation": evaluation_protocol(beta, n_boot, split.seed),
                             "scenarios": list(three_way_scenarios)},
                            {"threshold": dev.threshold, "frozen": final_frozen, "three_way": policies},
@@ -385,29 +414,305 @@ def finalize_dev(spec, dev, df, split, settings, beta, n_boot=2000, *, three_way
 
 
 def bind_three_way_policies(spec, dev, df, split, settings, scenarios, *, lock_dir, beta=None, n_boot=None):
-    """Train and seal the declared addition only before any holdout access."""
+    return bind_three_way_policy_batch([(spec, dev, scenarios)], df, split, settings,
+                                       lock_dir=lock_dir, beta=beta, n_boot=n_boot)[0]
+
+
+@contextmanager
+def _freeze_lock(settings):
+    root = settings.data_dir / "frozen"
+    root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(root, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def bind_three_way_policy_batch(items, df, split, settings, *, lock_dir, beta=None, n_boot=None):
+    """Admit the entire sealed method roster before fitting any scenario."""
+    with _freeze_lock(settings):
+        return _bind_policy_batch(items, df, split, settings, lock_dir, beta, n_boot)
+
+
+def _bind_policy_batch(items, df, split, settings, lock_dir, beta, n_boot):
+    from appeals.experiments.budget import stage_graph, stage_runner
+    from appeals.experiments.execution import BudgetError
+
+    entries = []
+    for spec, dev, scenarios in items:
+        old, seal = _check_policy_binding(spec, dev, df, split, lock_dir, beta, n_boot)
+        entries.append((spec, dev, list(scenarios), old, seal))
+    if not entries:
+        raise BudgetError("exp3: empty method roster")
+    names = [spec["method"] for spec, *_ in entries]
+    if len(set(names)) != len(names):
+        raise BudgetError("exp3: repeated method")
+    declarations = [seal["config"].get("experiment", {}).get("declared_protocol")
+                    for *_, seal in entries]
+    declared = declarations[0]
+    if any(other != declared for other in declarations[1:]):
+        raise BudgetError("exp3: method protocols differ")
+    runners = {}
+    if declared is not None:
+        lock_root = Path(lock_dir)
+        fingerprint = split.fingerprint()
+        dhash = data_hash(df)
+        reservation_key = protocol_digest([dhash, fingerprint])
+        access_log = lock_root / ACCESS_LOG
+        prior_access = access_log.is_file() and any(
+            line.split("\t")[3:5] == [fingerprint, dhash]
+            for line in access_log.read_text(encoding="utf-8").splitlines()
+        )
+        prior_lock = any(
+            (info.get("split_fingerprint"), info.get("data_hash")) == (fingerprint, dhash)
+            for info in map(_read_lock, lock_root.glob("*.lock"))
+        )
+        prior_reservation = any(
+            directory.is_dir() for directory in (lock_root / "reservations").glob(f"*/{reservation_key}")
+        )
+        if prior_access or prior_lock or prior_reservation:
+            raise HoldoutLockedError("exp3: cannot freeze policies after common holdout access")
+        contract = declared.get("three_outcomes", {})
+        roster = contract.get("methods")
+        if not isinstance(roster, list) or sorted(roster) != sorted(names):
+            raise BudgetError("exp3: complete declared three_outcomes.methods roster required for stage budget")
+        sealed = contract.get("scenarios")
+        per_method = sealed if isinstance(sealed, dict) else dict.fromkeys(names, sealed)
+        if set(per_method) != set(names) or any(not isinstance(v, list) or not v for v in per_method.values()):
+            raise BudgetError("exp3: complete sealed scenarios required for stage budget")
+        supplied = {spec["method"]: cases for spec, _, cases, *_ in entries}
+        if protocol_digest(per_method) != protocol_digest(supplied):
+            raise BudgetError("exp3: supplied scenarios differ from complete sealed stage budget")
+        nodes = stage_graph(declared, [], stage="exp3", settings=settings, n_dev=len(split.dev_ids),
+                            n_holdout=len(split.holdout_ids),
+                            grids={spec["method"]: [dev.selected_spec] for spec, dev, *_ in entries},
+                            scenarios=per_method)
+        entries = [(spec, dev, per_method[spec["method"]], old, seal)
+                   for spec, dev, _, old, seal in entries]
+        for name in names:
+            runners[name] = stage_runner(nodes, protocol=declared, settings=settings, stage="exp3",
+                                         root="exp3/" + name)
+    # Validate every scenario, snapshot and score matrix before any optimization.
+    prepared = []
+    for spec, dev, cases, old, seal in entries:
+        for case in cases:
+            if (not isinstance(case, dict) or set(case) != {"x", "y_max", "basis"}
+                    or not isinstance(case["basis"], str) or not case["basis"].strip()
+                    or any(type(case[k]) not in (float, int) or not 0 <= case[k] <= 1
+                           for k in ("x", "y_max"))):
+                raise HarnessError("exp3: invalid scenario parameters")
+        model = _restore_final(spec, dev, df, split, settings)
+        inputs = _policy_inputs(model, dev, df, split) if cases else None
+        snapshot = (old / "model.pkl").read_bytes()
+        if hashlib.sha256(snapshot).hexdigest() != seal["artifacts"]["snapshot_sha256"]:
+            raise HarnessError("frozen model integrity failure")
+        prepared.append((spec, dev, cases, snapshot, seal, inputs))
+    if all(seal["config"].get("scenarios") == cases and
+           len(seal["selection"].get("three_way", [])) == len(cases)
+           for _, _, cases, _, seal, _ in prepared):
+        return [dev for _, dev, *_ in prepared]
+    return _publish_policy_batch(prepared, runners, df, split, settings)
+
+
+def _publish_policy_batch(prepared, runners, df, split, settings):
+    """Commit all seals with one directory rename; replay a completed batch without fitting."""
+    root = settings.data_dir / "frozen"
+    key = {spec["method"]: [seal["protocol_hash"], cases]
+           for spec, _, cases, _, seal, _ in prepared}
+    target = root / ("policies-" + protocol_digest(key))
+    for _, dev, _, _, seal, _ in prepared:
+        successor = _published_successor(root, dev.final_state)
+        if successor is not None and successor.parent != target:
+            raise HarnessError("exp3 source snapshot superseded by another policy batch")
+    if not target.exists():
+        with TemporaryDirectory(dir=root) as temp:
+            staging = Path(temp) / "batch"
+            manifest = {}
+            for spec, _, cases, snapshot, seal, inputs in prepared:
+                name = spec["method"]
+                policies = _fit_policy_inputs(inputs, cases, runners.get(name)) if cases else []
+                extended = freeze_protocol({**seal["config"], "scenarios": cases},
+                                           {**seal["selection"], "three_way": policies}, seal["artifacts"])
+                digest = extended["protocol_hash"]
+                atomic_bytes(staging / digest / "model.pkl", snapshot)
+                atomic_json(staging / digest / "protocol.json", extended)
+                manifest[name] = digest
+            sources = {seal["protocol_hash"]: manifest[spec["method"]]
+                       for spec, _, _, _, seal, _ in prepared}
+            atomic_json(staging / "sources.json", sources)
+            atomic_json(staging / "manifest.json", manifest)
+            staging.rename(target)
+    else:
+        manifest = json.loads((target / "manifest.json").read_text())
+        for spec, dev, cases, _, seal, _ in prepared:
+            digest = manifest[spec["method"]]
+            directory = target / digest
+            cached = json.loads((directory / "protocol.json").read_text())
+            if (cached["config"] != {**seal["config"], "scenarios": cases}
+                    or cached["artifacts"] != seal["artifacts"]):
+                raise HarnessError("exp3 batch does not match source snapshot or scenarios")
+            state = {**dev.final_state, "directory": str(directory), "protocol_hash": digest}
+            _restore_final(spec, replace(dev, final_state=state), df, split, settings)
+    for spec, dev, *_ in prepared:
+        digest = manifest[spec["method"]]
+        dev.final_state.update(directory=str(target / digest), protocol_hash=digest)
+    return [dev for _, dev, *_ in prepared]
+
+
+def _legacy_policy_successors(root: Path) -> dict[str, Path] | None:
+    """Validate the archival directions together with the published source indexes."""
+    root = root.resolve()
+    recovery = root / "legacy-policy-sources.json"
+    if not recovery.exists() and not recovery.is_symlink():
+        return None
+
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
+
+    def read(path):
+        if path.resolve() != path:
+            raise ValueError
+        return json.loads(path.read_text(), object_pairs_hook=unique_object)
+
+    def checked_hash(value):
+        if (not isinstance(value, str) or len(value) != 64
+                or any(char not in "0123456789abcdef" for char in value)):
+            raise ValueError
+        return value
+
+    def checked_seal(directory, digest, method):
+        seal = read(directory / "protocol.json")
+        if (seal.pop("protocol_hash") != digest or protocol_digest(seal) != digest
+                or seal["config"]["spec"]["method"] != method):
+            raise ValueError
+        return seal
+
+    def immutable_fields(seal):
+        return {**seal, "config": {k: v for k, v in seal["config"].items() if k != "scenarios"},
+                "selection": {k: v for k, v in seal["selection"].items() if k != "three_way"}}
+
+    try:
+        indexes = read(recovery)
+        if not isinstance(indexes, dict):
+            raise ValueError
+        outputs = {}
+        batches = []
+        legacy_names = set()
+        for batch in root.glob("policies-*"):
+            source_index = batch / "sources.json"
+            legacy = not source_index.exists() and not source_index.is_symlink()
+            if legacy:
+                legacy_names.add(batch.name)
+            manifest = read(batch / "manifest.json")
+            methods = {checked_hash(value): name for name, value in manifest.items()}
+            if not methods or len(methods) != len(manifest):
+                raise ValueError
+            for digest in methods:
+                outputs.setdefault(digest, []).append(batch / digest)
+            edges = indexes[batch.name] if legacy else read(source_index)
+            if len(edges) != len(methods) or set(edges.values()) != set(methods):
+                raise ValueError
+            batches.append((batch, legacy, methods, edges))
+        if set(indexes) != legacy_names:
+            raise ValueError
+
+        successors = {}
+        for batch, legacy, methods, edges in batches:
+            publication = {}
+            for source, output in edges.items():
+                checked_hash(source)
+                target = batch / output
+                method = methods[output]
+                target_seal = checked_seal(target, output, method)
+                publication[method] = [source, target_seal["config"]["scenarios"]]
+
+                candidates = [directory for directory in outputs.get(source, ()) if directory != target]
+                base = root / source
+                if (base / "protocol.json").is_file():
+                    candidates.append(base)
+                if not candidates or (legacy and len(candidates) != 1):
+                    raise ValueError
+                expected = immutable_fields(target_seal)
+                if any(immutable_fields(checked_seal(directory, source, method)) != expected
+                       for directory in candidates):
+                    raise ValueError
+
+                # An atomic batch may also carry an unchanged member forward.
+                if source != output:
+                    if source in successors:
+                        raise ValueError
+                    successors[source] = target
+            if batch.name != "policies-" + protocol_digest(publication):
+                raise ValueError
+
+        visited = set()
+        for start in successors:
+            path = set()
+            while start in successors and start not in visited:
+                if start in path:
+                    raise ValueError
+                path.add(start)
+                start = successors[start].name
+            visited.update(path)
+        return successors
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        raise HarnessError("invalid legacy policy lineage") from None
+
+
+def _published_successor(root, state):
+    # The source index becomes visible in the same rename as the entire batch.
+    source_hash = state["protocol_hash"]
+    verified = _legacy_policy_successors(root)
+    if verified is not None:
+        return verified.get(source_hash)
+    source = None
+    indexed_batch = (Path(state["directory"]).parent / "sources.json").exists()
+    for manifest in root.glob("policies-*/manifest.json"):
+        index = manifest.parent / "sources.json"
+        if index.exists():
+            successor = json.loads(index.read_text()).get(source_hash)
+            if successor is not None and successor != source_hash:
+                return index.parent / successor
+            continue
+        # An indexed batch was published after all legacy batches.
+        if indexed_batch:
+            continue
+        # Older batches recorded only output hashes. Match all immutable fields.
+        if source is None:
+            source = json.loads((Path(state["directory"]) / "protocol.json").read_text())
+        name = source["config"]["spec"]["method"]
+        successor = json.loads(manifest.read_text()).get(name)
+        if successor is None or successor == source_hash:
+            continue
+        directory = manifest.parent / successor
+        candidate = json.loads((directory / "protocol.json").read_text())
+        if (candidate["artifacts"] == source["artifacts"]
+                and candidate["config"] == {**source["config"], "scenarios": candidate["config"]["scenarios"]}
+                and candidate["selection"] == {**source["selection"], "three_way": candidate["selection"]["three_way"]}):
+            return directory
+    return None
+
+
+def _check_policy_binding(spec, dev, df, split, lock_dir, beta, n_boot):
     name, fingerprint, dhash, key = _holdout_key(spec,dev,df,split)
     if _blocking_locks(Path(lock_dir),key,name,fingerprint,dhash):
         raise HoldoutLockedError('cannot train policies after holdout access')
     old=Path(dev.final_state['directory'])
-    if (old/'holdout-opened.json').exists():
+    reservation = Path(lock_dir) / "reservations" / name / protocol_digest([dhash, fingerprint])
+    if ((old/"holdout-opened.json").exists() or (reservation/"reservation.json").exists()
+            or (reservation/"access.jsonl").exists()):
         raise HoldoutLockedError('cannot train policies after holdout reservation')
     seal=json.loads((old/'protocol.json').read_text())
     evaluation=seal['config']['evaluation']
     if ((beta is not None and beta!=evaluation['beta']) or
             (n_boot is not None and n_boot!=evaluation['n_boot'])):
         raise HarnessError('cannot change frozen evaluation while adding policies')
-    # Restore the already frozen binary model, retaining its exact artifact and
-    # research/search context. Adding outcomes must not refit/reselect the model.
-    model=_restore_final(spec,dev,df,split,settings)
-    policies=_fit_three_way_policies(model,dev,df,split,scenarios)
-    extended=freeze_protocol({**seal['config'],'scenarios':list(scenarios)},
-                            {**seal['selection'],'three_way':policies},seal['artifacts'])
-    directory=old.parent/extended['protocol_hash']
-    atomic_bytes(directory/'model.pkl',(old/'model.pkl').read_bytes())
-    atomic_json(directory/'protocol.json',extended)
-    dev.final_state.update(directory=str(directory),protocol_hash=extended['protocol_hash'])
-    return dev
+    return old, seal
 
 
 def bind_dev_protocol(dev, context, selection_results):
@@ -650,6 +955,20 @@ def check_holdout_lock(method_spec: dict, dev: DevResult, df: pd.DataFrame, spli
     return _locked_message(name, locks) if locks and not resumable else None
 
 
+def _validate_holdout_protocol(dev, split, settings, beta, n_boot):
+    if dev.final_state and _published_successor(settings.data_dir / "frozen", dev.final_state):
+        raise HarnessError("frozen snapshot superseded by a published policy batch")
+    return validate_evaluation(dev, beta, n_boot, split.seed)
+
+
+def preflight_holdout_sources(sources, df, split, settings, *, beta, n_boot):
+    """Check the full source roster under the publication lock before any access."""
+    with _freeze_lock(settings):
+        for spec, dev in sources:
+            _restore_final(spec, dev, df, split, settings)
+            _validate_holdout_protocol(dev, split, settings, beta, n_boot)
+
+
 def prepare_holdout(
     method_spec: dict,
     dev: DevResult,
@@ -661,45 +980,60 @@ def prepare_holdout(
     *, beta: float | None = None, n_boot: int | None = None, recover_saved: bool = False,
 ) -> PendingHoldout:
     """Restore the final model, reserve first, then predict with private checkpoints."""
-    evaluation = validate_evaluation(dev, beta, n_boot, split.seed)
-    by_id = _indexed(df, split)
-    name, fingerprint, dhash, digest = _holdout_key(method_spec, dev, df, split)
-    locks = _blocking_locks(Path(lock_dir), digest, name, fingerprint, dhash)
-    if locks and not force:
-        if not _has_matching_reservation(lock_dir, name, fingerprint, dhash, dev, recover_saved=recover_saved):
-            raise HoldoutLockedError(_locked_message(name, locks))
+    reservation = None
+    try:
+        with _freeze_lock(settings):
+            evaluation = _validate_holdout_protocol(dev, split, settings, beta, n_boot)
+            by_id = _indexed(df, split)
+            name, fingerprint, dhash, digest = _holdout_key(method_spec, dev, df, split)
+            locks = _blocking_locks(Path(lock_dir), digest, name, fingerprint, dhash)
+            if locks and not force:
+                if not _has_matching_reservation(lock_dir, name, fingerprint, dhash, dev, recover_saved=recover_saved):
+                    raise HoldoutLockedError(_locked_message(name, locks))
 
-    method = _restore_final(method_spec, dev, df, split, settings)
-    frozen = _score_contract(method.frozen_state(), method_spec)
-    target_dir = Path(lock_dir) / "reservations" / name
-    try:
-        reservation = reserve_holdout(dev.final_state['protocol_hash'], dhash, fingerprint, target_dir, force=force, recover_saved=recover_saved)
-    except ProtocolError as exc:
-        raise HoldoutLockedError(str(exc)) from None
-    from appeals.experiments.exp3 import ThreeWayPolicy, predict_frozen_three_way, routing_counts
-    seal_directory=Path(dev.final_state['directory'])
-    seal=json.loads((seal_directory/'protocol.json').read_text())
-    policies=[ThreeWayPolicy(**raw) for raw in seal['selection'].get('three_way',[])]
-    binding={'protocol_hash':dev.final_state['protocol_hash'],'data_hash':dhash,
-             'split_hash':fingerprint,'snapshot_sha256':seal['artifacts']['snapshot_sha256'],
-             'row_ids':list(split.holdout_ids)}
-    if reservation.state.get('binding',binding)!=binding:
-        reservation.finish('failed')
-        raise HarnessError('reservation row/model binding changed')
-    reservation.state.update(binding=binding,row_ids=list(split.holdout_ids))
-    atomic_json(reservation.directory/'reservation.json',reservation.state)
-    atomic_json(seal_directory/'holdout-opened.json',{'protocol_hash':dev.final_state['protocol_hash']})
-    texts, y, meta = _part(by_id, split.holdout_ids)
-    checkpoint = reservation.directory / 'scores.json'
-    try:
-        Path(lock_dir).mkdir(parents=True, exist_ok=True)
-        if reservation.state["forced"] and locks and not reservation.resumed:
-            _append_override(Path(lock_dir), digest, name)
-        evaluations = _append_access(Path(lock_dir), name, digest, fingerprint, dhash, reservation.state["forced"])
-        atomic_json(Path(lock_dir) / f'{digest}.lock',
-                    {'config_hash': digest, 'method': name, 'split_fingerprint': fingerprint,
-                     'data_hash': dhash, 'protocol_hash': dev.final_state['protocol_hash'],
-                     'status': STATUS_STARTED, 'timestamp': _now()})
+            method = _restore_final(method_spec, dev, df, split, settings)
+            frozen = _score_contract(method.frozen_state(), method_spec)
+            from appeals.experiments.exp3 import ThreeWayPolicy, predict_frozen_three_way, routing_counts
+            seal_directory=Path(dev.final_state['directory'])
+            seal=json.loads((seal_directory/'protocol.json').read_text())
+            policies=[ThreeWayPolicy(**raw) for raw in seal['selection'].get('three_way',[])]
+            from appeals.experiments.execution import planned
+            def direct(function, *args, **kwargs):
+                return function(*args, **kwargs)
+            binary_execute = extra_execute = direct
+            declared = seal['config'].get('experiment', {}).get('declared_protocol')
+            if declared is not None and seal['config']['experiment'].get('selection_space'):
+                from appeals.experiments.budget import stage_graph, stage_runner
+                inputs = dict(grids={name: [dev.selected_spec]}, n_holdout=len(split.holdout_ids))
+                nodes = stage_graph(declared, [], stage="holdout", settings=settings, **inputs)
+                binary_execute = stage_runner(nodes, protocol=declared, settings=settings, stage="holdout", root="holdout")
+                if policies:
+                    nodes = stage_graph(declared, [], stage="exp3", settings=settings, **inputs,
+                                        n_dev=len(split.dev_ids), scenarios={name: seal["config"]["scenarios"]})
+                    extra_execute = stage_runner(nodes, protocol=declared, settings=settings, stage="exp3", root="exp3/" + name)
+            target_dir = Path(lock_dir) / "reservations" / name
+            try:
+                reservation = reserve_holdout(dev.final_state['protocol_hash'], dhash, fingerprint, target_dir, force=force, recover_saved=recover_saved)
+            except ProtocolError as exc:
+                raise HoldoutLockedError(str(exc)) from None
+            binding={'protocol_hash':dev.final_state['protocol_hash'],'data_hash':dhash,
+                     'split_hash':fingerprint,'snapshot_sha256':seal['artifacts']['snapshot_sha256'],
+                     'row_ids':list(split.holdout_ids)}
+            if reservation.state.get('binding',binding)!=binding:
+                raise HarnessError('reservation row/model binding changed')
+            reservation.state.update(binding=binding,row_ids=list(split.holdout_ids))
+            atomic_json(reservation.directory/'reservation.json',reservation.state)
+            atomic_json(seal_directory/'holdout-opened.json',{'protocol_hash':dev.final_state['protocol_hash']})
+            texts, y, meta = _part(by_id, split.holdout_ids)
+            checkpoint = reservation.directory / 'scores.json'
+            Path(lock_dir).mkdir(parents=True, exist_ok=True)
+            if reservation.state["forced"] and locks and not reservation.resumed:
+                _append_override(Path(lock_dir), digest, name)
+            evaluations = _append_access(Path(lock_dir), name, digest, fingerprint, dhash, reservation.state["forced"])
+            atomic_json(Path(lock_dir) / f'{digest}.lock',
+                        {'config_hash': digest, 'method': name, 'split_fingerprint': fingerprint,
+                         'data_hash': dhash, 'protocol_hash': dev.final_state['protocol_hash'],
+                         'status': STATUS_STARTED, 'timestamp': _now()})
         stored = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
         saved = stored.get('scores', [])
         three_way_rows=stored.get('three_way',[])
@@ -719,11 +1053,12 @@ def prepare_holdout(
             raise HarnessError('saved predictions checkpoint is incomplete; recovery cannot predict')
         for index in range(len(saved), len(texts)):
             row_calls_before=method.cost.llm_calls
-            value = _predict(method, texts[index:index+1], meta.iloc[index:index+1])
+            value = binary_execute(planned, name, "predict", 1, _predict, method,
+                                   texts[index:index+1], meta.iloc[index:index+1])
             _require_finite(value, "на отложенной выборке")
             _validate_decisions(value, frozen['score_kind'])
             if policies:
-                row=predict_frozen_three_way(method,texts[index:index+1],meta.iloc[index:index+1],
+                row=extra_execute(predict_frozen_three_way, method,texts[index:index+1],meta.iloc[index:index+1],
                                              policies,binary_scores=value)[0]
                 row['label']=int(y[index])
                 row['llm_calls']=method.cost.llm_calls-row_calls_before
@@ -740,7 +1075,8 @@ def prepare_holdout(
         reservation.state['status'] = 'predicted'
         atomic_json(reservation.directory / 'reservation.json', reservation.state)
     except BaseException:
-        reservation.finish('failed')
+        if reservation is not None:
+            reservation.finish('failed')
         raise
     pending = PendingHoldout(name, digest, fingerprint, dhash, locks, y, p, method.cost, frozen,
                           _add_stages(None, method))

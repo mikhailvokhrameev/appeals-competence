@@ -370,7 +370,10 @@ def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir
         from appeals.experiments.protocol import atomic_bytes
 
         points = operating_points(res.three_way_artifact)
-        atomic_bytes(run_dir / "three_way_holdout.json",
+        points["automatic_share"] = points["keep_share"] + points["cut_share"]
+        points["total_share"] = points["automatic_share"] + points["review_share"]
+        reservation_dir = Path(res.three_way_artifact.reservation_directory)
+        atomic_bytes(reservation_dir / "three_way_holdout.json",
                      points.to_json(orient="records", force_ascii=False).encode())
     from appeals.eval.harness import complete_holdout
     complete_holdout(res, lock_dir, published=True)
@@ -416,8 +419,9 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
         contract = protocol.get("three_outcomes", {})
         roster = contract.get("methods", [])
         available = {spec["method"] for spec, *_ in items}
-        if not isinstance(roster, list) or set(roster) - available:
-            raise ConfigError("exp3: declared methods must belong to the experiment")
+        if (not isinstance(roster, list) or not all(isinstance(method, str) for method in roster)
+                or len(set(roster)) != len(roster) or set(roster) - available):
+            raise ConfigError("exp3: declared methods must be distinct experiment methods")
         if policies_only:
             declared = contract.get("scenarios")
             if not roster or not isinstance(declared, (list, dict)):
