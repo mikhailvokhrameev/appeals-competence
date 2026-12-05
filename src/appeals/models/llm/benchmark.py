@@ -92,6 +92,8 @@ def llm_api_benchmark(output: TextIO | None = None) -> int:
             asyncio.run(_measure(measurements))
         except (TimeoutError, APITimeoutError):
             status = "timeout"
+    except KeyboardInterrupt:
+        status = "interrupted"
     except Exception:
         status = "request_error" if measurements.attempt_seconds else "setup_error"
     finally:

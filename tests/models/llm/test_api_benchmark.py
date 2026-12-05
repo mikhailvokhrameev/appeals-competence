@@ -155,3 +155,33 @@ def test_rejects_report_path_inside_repo(benchmark, capsys, tmp_path):
         benchmark(respond, "--out", str(link / "benchmark-report.json"))
     assert exc.value.code == 2
     assert "вне репозитория" in capsys.readouterr().err
+
+
+def test_rejects_case_alias_of_repo_on_case_insensitive_filesystem(benchmark, tmp_path, monkeypatch):
+    from appeals import cli
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(cli, "REPO_ROOT", repo)
+    alias = tmp_path / "REPO"
+    if not alias.exists() or not alias.samefile(repo):
+        pytest.skip("the repository has no case-insensitive alias")
+
+    def respond(request):
+        pytest.fail("the repository alias should prevent API requests")
+
+    with pytest.raises(SystemExit) as exc:
+        benchmark(respond, "--out", str(alias / "benchmark-report.json"))
+    assert exc.value.code == 2
+
+
+def test_saves_report_after_operator_interrupt(benchmark, tmp_path):
+    def respond(request):
+        raise KeyboardInterrupt
+
+    path = tmp_path / "interrupted.json"
+    assert benchmark(respond, "--out", str(path)) == 2
+    report = json.loads(path.read_text())
+    assert report["status"] == "interrupted"
+    assert report["attempts"] == 1
+    assert report["responses"] == 0

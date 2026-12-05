@@ -928,10 +928,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.out is None:
             return llm_api_benchmark()
         try:
-            path = args.out.parent.resolve() / args.out.name
-            if path.is_relative_to(REPO_ROOT.resolve()):
+            parent = args.out.parent.resolve(strict=True)
+            if any(directory.samefile(REPO_ROOT) for directory in (parent, *parent.parents)):
                 _fail("укажите путь для отчёта вне репозитория")
-            with path.open("x", encoding="utf-8") as output:
+            with (parent / args.out.name).open("x", encoding="utf-8") as output:
                 return llm_api_benchmark(output)
         except FileExistsError:
             _fail("файл отчёта уже существует")
