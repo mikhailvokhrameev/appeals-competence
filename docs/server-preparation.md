@@ -88,3 +88,112 @@ bash scripts/server-smoke.sh "$WORK_DIR/smoke"
 отдельное решение о допуске к dev; настройки `execution_admitted: false` и
 пустые `stage_limits` не обходить. Состояние holdout не переносить и не
 пересоздавать без учёта всех прежних доступов.
+
+## Разведочный dev LLM для эксперимента 1
+
+Три базовых метода уже прошли dev в задаче [#6](https://github.com/mikhailvokhrameev/appeals-competence/issues/6).
+Разведка оценивает `llm_zero` на всей существующей dev-части `exp1` с
+фиксированным промптом, тремя голосами, температурой 0,7 и большинством голосов.
+Неполное голосование учитывается как отказ. В отчёте приводятся покрытие и
+метрики на обращениях с полным набором голосов.
+
+### Перенос
+
+Для серверной копии на `9f57fd7` перенесите разрешённым способом
+`scripts/run_exp1_llm_exploratory.py` в каталог `scripts/` существующей копии.
+Команды ниже выполняются в её корне с уже настроенным `uv` и защищённым
+`.env`. Скрипт использует зависимости из текущего окружения. Сохраните
+существующий `APPEALS_DATA_DIR`, приватный конфиг базового прогона и файл
+`splits/exp1.json` в каталоге данных. Исследовательский код внутри
+`src/appeals` для переноса разведки менять не требуется.
+
+### Синтетика и расчёт лимита
+
+```sh
+uv run --no-sync python scripts/run_exp1_llm_exploratory.py \
+  --synthetic --max-attempts 180 --max-input-bytes 8192 \
+  --out "$(mktemp -d)/exp1-llm-smoke"
+```
+
+Команда работает без сети. Ожидаются 60 синтетических dev-записей и 180 вызовов
+заглушки. Проверьте статус `ok` в `summary.json`.
+
+```sh
+: "${EXP1_BASE_CONFIG:?Укажите абсолютный путь к приватному exp1_base.yaml прошлого прогона}"
+uv run --no-sync python scripts/run_exp1_llm_exploratory.py \
+  --plan --config "$EXP1_BASE_CONFIG"
+```
+
+Команда проверяет совпадение данных и правила метки с `splits/exp1.json` и
+печатает число dev-записей и верхнюю границу сетевых попыток (три на запись).
+Данные, оценки и состояние разбиения она не записывает.
+
+### Реальный разведочный запуск
+
+Перед отправкой текстов подтвердите отдельный допуск к разведке на этом
+эндпоинте и согласуйте предел попыток и предел размера входа. Укажите
+`EXP1_LLM_MAX_ATTEMPTS` не ниже числа из `--plan` и в пределах согласованного
+бюджета. `EXP1_LLM_MAX_INPUT_BYTES` ограничивает суммарный размер содержимого
+system- и user-сообщений в UTF-8. Длинные входы учитываются как отказы без
+отправки. Этот предел измеряется в байтах. Токенизатор и окно развёртывания
+по-прежнему неизвестны, поэтому соответствие контексту и верхний предел
+входных токенов заранее не подтверждены. `EXP1_LLM_OUTPUT` должен указывать
+на новый каталог внутри защищённого хранилища вне рабочей копии Git.
+
+```sh
+: "${EXP1_LLM_MAX_ATTEMPTS:?Укажите согласованный предел попыток}"
+: "${EXP1_LLM_MAX_INPUT_BYTES:?Укажите согласованный предел входа в байтах}"
+: "${EXP1_LLM_OUTPUT:?Укажите новый защищённый каталог результатов}"
+uv run --no-sync python scripts/run_exp1_llm_exploratory.py \
+  --admit-real --config "$EXP1_BASE_CONFIG" --out "$EXP1_LLM_OUTPUT" \
+  --max-attempts "$EXP1_LLM_MAX_ATTEMPTS" \
+  --max-input-bytes "$EXP1_LLM_MAX_INPUT_BYTES"
+```
+
+В `summary.json` сохраняются покрытие, метрики, количество попыток и суммы
+сообщённых API токенов. Сопоставьте `usage_reporting_responses` с `responses`,
+чтобы проверить полноту учёта. В `requests.jsonl` остаются записи о попытках,
+времени и `usage` без текстов, ID и ответов модели. После ошибки транспорта
+скрипт завершает прогон и сохраняет частичный результат. При повторном
+запуске с новым каталогом весь dev будет отправлен заново. Учтите уже
+израсходованные попытки перед таким запуском.
+
+Оба файла остаются в защищённом хранилище. В журнале эксперимента отметьте
+ограничения контекста, отказы и полноту `usage`. Для итоговой оценки LLM
+используйте исследовательский порядок из `docs/server-execution.md` после выполнения #5
+и фиксации политик по #8. Артефакты этой разведки не используются для freeze
+или holdout. Issue #6 завершается после общего сравнения по протоколу.
+
+После выполнения этих условий задайте `EXP1_FINAL_CONFIG` (абсолютный путь к
+приватному полному конфигу на основе `experiments/configs/exp1.yaml`),
+`APPEALS_PROBE_CONTEXT` (путь к приватному YAML токенизатора) и
+`EXP1_FINAL_OUTPUT` (защищённый каталог итогового прогона). Конфиг должен
+указывать на то же разбиение `exp1`, согласованный реестр и допущенный
+протокол с лимитами и сценариями. Выполняйте стадии по порядку, останавливаясь
+при ошибке:
+
+```sh
+: "${EXP1_FINAL_CONFIG:?Укажите приватный итоговый конфиг}"
+: "${APPEALS_PROBE_CONTEXT:?Укажите приватный YAML токенизатора}"
+: "${EXP1_FINAL_OUTPUT:?Укажите защищённый каталог итогового прогона}"
+uv run --no-sync python -m appeals.cli check-data "$EXP1_FINAL_CONFIG"
+uv run --no-sync python -m appeals.cli check-llm "$EXP1_FINAL_CONFIG" \
+  --probes --probe-context "$APPEALS_PROBE_CONTEXT"
+uv run --no-sync python -m appeals.cli run "$EXP1_FINAL_CONFIG" \
+  --stage dev --probe-context "$APPEALS_PROBE_CONTEXT" --out "$EXP1_FINAL_OUTPUT"
+uv run --no-sync python -m appeals.cli run "$EXP1_FINAL_CONFIG" \
+  --stage policies --probe-context "$APPEALS_PROBE_CONTEXT" --out "$EXP1_FINAL_OUTPUT"
+```
+
+Эта последовательность выполняет полный dev с фиксацией всех методов под
+единым согласованным протоколом. Базовые методы из прежнего отдельного dev
+также входят в этот прогон. После проверки допусков, фиксации артефактов и
+журнала доступа к holdout выполните единственную общую оценку и сравнение:
+
+```sh
+uv run --no-sync python -m appeals.cli run "$EXP1_FINAL_CONFIG" \
+  --stage holdout --probe-context "$APPEALS_PROBE_CONTEXT" --out "$EXP1_FINAL_OUTPUT"
+uv run --no-sync python -m appeals.cli compare "$EXP1_FINAL_CONFIG" --out "$EXP1_FINAL_OUTPUT"
+uv run --no-sync python -m appeals.cli figures exp1 --results-dir "$EXP1_FINAL_OUTPUT" \
+  --out "$EXP1_FINAL_OUTPUT/figures" --tables-out "$EXP1_FINAL_OUTPUT/tables"
+```
