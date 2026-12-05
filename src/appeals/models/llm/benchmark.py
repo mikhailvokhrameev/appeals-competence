@@ -8,6 +8,7 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
+from typing import TextIO
 
 from appeals.config import load_settings
 
@@ -19,6 +20,8 @@ PROMPTS = (
 MAX_INPUT_BYTES = 256
 MAX_OUTPUT_TOKENS = 64
 TIMEOUT_SECONDS = 15
+MAX_RETRIES = 0
+TEMPERATURE = 0
 USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 
 
@@ -54,7 +57,7 @@ async def _measure(measurements: Measurements) -> None:
         base_url=base_url,
         api_key=api_key,
         timeout=TIMEOUT_SECONDS,
-        max_retries=0,
+        max_retries=MAX_RETRIES,
         http_client=DefaultAsyncHttpxClient(follow_redirects=False),
     ) as client:
         for prompt in PROMPTS:
@@ -65,7 +68,7 @@ async def _measure(measurements: Measurements) -> None:
                         model=model,
                         messages=[{"role": "user", "content": prompt}],
                         max_tokens=MAX_OUTPUT_TOKENS,
-                        temperature=0,
+                        temperature=TEMPERATURE,
                     )
                 content = response.choices[0].message.content if response.choices else None
                 if not isinstance(content, str) or not content.strip():
@@ -75,7 +78,7 @@ async def _measure(measurements: Measurements) -> None:
             measurements.record_response(getattr(response, "usage", None))
 
 
-def llm_api_benchmark() -> int:
+def llm_api_benchmark(output: TextIO | None = None) -> int:
     measurements = Measurements()
     status = "ok"
     start = monotonic()
@@ -99,6 +102,15 @@ def llm_api_benchmark() -> int:
     response_seconds = measurements.response_seconds
     report = {
         "status": status,
+        "conditions": {
+            "planned_requests": len(PROMPTS),
+            "concurrency": 1,
+            "max_input_bytes": MAX_INPUT_BYTES,
+            "max_output_tokens": MAX_OUTPUT_TOKENS,
+            "timeout_seconds": TIMEOUT_SECONDS,
+            "max_retries": MAX_RETRIES,
+            "temperature": TEMPERATURE,
+        },
         "attempts": len(measurements.attempt_seconds),
         "responses": measurements.responses,
         "attempt_seconds": measurements.attempt_seconds,
@@ -108,5 +120,8 @@ def llm_api_benchmark() -> int:
             output_tokens / response_seconds if output_tokens is not None and response_seconds > 0 else None
         ),
     }
-    print(json.dumps(report, allow_nan=False))
+    serialized = json.dumps(report, allow_nan=False)
+    if output is not None:
+        print(serialized, file=output)
+    print(serialized)
     return 0 if status == "ok" else 2

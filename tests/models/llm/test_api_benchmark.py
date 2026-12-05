@@ -16,19 +16,20 @@ def benchmark(monkeypatch, tmp_path):
     monkeypatch.setenv("APPEALS_DATA_DIR", str(tmp_path / "research"))
     monkeypatch.setenv("APPEALS_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.delenv("APPEALS_FAKE_BACKENDS", raising=False)
-    def run(handler):
+    def run(handler, *args):
         def client(**kwargs):
             return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
 
         monkeypatch.setattr(openai, "DefaultAsyncHttpxClient", client)
-        result = main(["llm-api-benchmark"])
-        assert list(tmp_path.iterdir()) == []
+        result = main(["llm-api-benchmark", *args])
+        if not args:
+            assert list(tmp_path.iterdir()) == []
         return result
 
     return run
 
 
-def test_reports_usage_and_stops_at_first_api_error(benchmark, capsys):
+def test_saves_partial_report_after_first_api_error(benchmark, capsys, tmp_path):
     requests = []
 
     def respond(request):
@@ -40,10 +41,14 @@ def test_reports_usage_and_stops_at_first_api_error(benchmark, capsys):
             })
         return httpx.Response(429, json={"error": {"message": "private-error"}})
 
-    assert benchmark(respond) == 2
+    path = tmp_path / "partial.json"
+    assert benchmark(respond, "--out", str(path)) == 2
     output = capsys.readouterr()
-    assert "private-" not in output.out + output.err
-    report = json.loads(output.out)
+    saved = path.read_text()
+    assert "private-" not in saved + output.out + output.err
+    report = json.loads(saved)
+    assert report == json.loads(output.out)
+    assert report["status"] == "request_error"
     assert report["attempts"] == len(requests) == 2
     assert report["responses"] == 1
     assert report["usage"] == {"prompt_tokens": 25, "completion_tokens": 4, "total_tokens": 29}
@@ -52,7 +57,7 @@ def test_reports_usage_and_stops_at_first_api_error(benchmark, capsys):
     assert all(req["max_tokens"] == 64 for req in requests)
 
 
-def test_full_series_reports_missing_usage(benchmark, capsys):
+def test_full_series_saves_report_with_missing_usage(benchmark, capsys, tmp_path):
     prompts = []
 
     def respond(request):
@@ -63,8 +68,15 @@ def test_full_series_reports_missing_usage(benchmark, capsys):
             body["usage"] = {"prompt_tokens": 25, "completion_tokens": 4, "total_tokens": 29}
         return httpx.Response(200, json=body)
 
-    assert benchmark(respond) == 0
-    report = json.loads(capsys.readouterr().out)
+    path = tmp_path / "report.json"
+    assert benchmark(respond, "--out", str(path)) == 0
+    report = json.loads(path.read_text())
+    assert report == json.loads(capsys.readouterr().out)
+    assert report["status"] == "ok"
+    assert report["conditions"] == {
+        "planned_requests": 3, "concurrency": 1, "max_input_bytes": 256,
+        "max_output_tokens": 64, "timeout_seconds": 15, "max_retries": 0, "temperature": 0,
+    }
     assert report["attempts"] == report["responses"] == len(set(prompts)) == 3
     assert report["usage"] == dict.fromkeys(("prompt_tokens", "completion_tokens", "total_tokens"))
     assert report["completion_tokens_per_second"] is None
@@ -113,3 +125,33 @@ def test_stops_on_invalid_transport_result(benchmark, capsys, failure, status):
     assert report["status"] == status
     assert report["attempts"] == len(calls) == 1
     assert report["responses"] == 0
+
+
+def test_rejects_existing_report_before_sending_requests(benchmark, capsys, tmp_path):
+    path = tmp_path / "report.json"
+    previous = b'{"status": "ok"}\n'
+    path.write_bytes(previous)
+
+    def respond(request):
+        pytest.fail("the existing report should prevent API requests")
+
+    with pytest.raises(SystemExit) as exc:
+        benchmark(respond, "--out", str(path))
+    assert exc.value.code == 2
+    assert path.read_bytes() == previous
+    assert "уже существует" in capsys.readouterr().err
+
+
+def test_rejects_report_path_inside_repo(benchmark, capsys, tmp_path):
+    from appeals.cli import REPO_ROOT
+
+    link = tmp_path / "repo"
+    link.symlink_to(REPO_ROOT, target_is_directory=True)
+
+    def respond(request):
+        pytest.fail("the repository path should prevent API requests")
+
+    with pytest.raises(SystemExit) as exc:
+        benchmark(respond, "--out", str(link / "benchmark-report.json"))
+    assert exc.value.code == 2
+    assert "вне репозитория" in capsys.readouterr().err

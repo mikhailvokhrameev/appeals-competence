@@ -859,12 +859,13 @@ def main(argv: list[str] | None = None) -> int:
     p_pilot.add_argument('--context-limit', type=int, required=True, help='предел контекста сервера в токенах')
     p_pilot.add_argument('--max-chars', type=int, default=4096)
     p_pilot.add_argument('--port', type=int, default=8000)
-    sub.add_parser(
+    p_benchmark = sub.add_parser(
         "llm-api-benchmark",
         help="ограниченный синтетический замер LLM API",
         description="До трёх последовательных синтетических запросов к настроенному LLM API. "
                     "Печатает JSON с временем и расходом токенов. null означает, что итог неизвестен.",
     )
+    p_benchmark.add_argument("--out", type=Path, help="новый JSON-файл отчёта вне репозитория")
     p_llm = sub.add_parser("check-llm", help="synthetic-only label scoring contract preflight")
     p_llm.add_argument("config")
     p_llm.add_argument("--private-manifest", action="store_true",
@@ -924,7 +925,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "llm-api-benchmark":
         from appeals.models.llm.benchmark import llm_api_benchmark
 
-        return llm_api_benchmark()
+        if args.out is None:
+            return llm_api_benchmark()
+        try:
+            path = args.out.parent.resolve() / args.out.name
+            if path.is_relative_to(REPO_ROOT.resolve()):
+                _fail("укажите путь для отчёта вне репозитория")
+            with path.open("x", encoding="utf-8") as output:
+                return llm_api_benchmark(output)
+        except FileExistsError:
+            _fail("файл отчёта уже существует")
+        except (OSError, RuntimeError, ValueError):
+            _fail("не удалось сохранить отчёт синтетического замера")
     if args.command == "check-llm":
         return check_llm(args)
     if args.command == 'compare':
