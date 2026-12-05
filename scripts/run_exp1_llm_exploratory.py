@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import yaml
-from openai import DefaultHttpxClient, OpenAI
+from openai import APIStatusError, DefaultHttpxClient, OpenAI
 
 from appeals.cli import REPO_ROOT, _load_data, _split
 from appeals.config import load_settings
@@ -50,6 +50,7 @@ class ExploratoryClient:
         self.attempts = 0
         self.responses = 0
         self.oversized_votes = 0
+        self.context_rejected_votes = 0
         self.usage = dict.fromkeys(USAGE_FIELDS, 0)
         self.usage_responses = dict.fromkeys(USAGE_FIELDS, 0)
 
@@ -57,6 +58,17 @@ class ExploratoryClient:
         self.journal.write(json.dumps(event, allow_nan=False) + "\n")
         self.journal.flush()
         os.fsync(self.journal.fileno())
+
+    def record_usage(self, usage):
+        reported = {}
+        for field in USAGE_FIELDS:
+            value = usage.get(field) if isinstance(usage, dict) else getattr(usage, field, None)
+            reported[field] = value if type(value) is int and value >= 0 else None
+            if reported[field] is not None:
+                self.usage[field] += reported[field]
+                self.usage_responses[field] += 1
+        self.responses += 1
+        return reported
 
     def complete(self, messages, *, temperature, run, logprobs, max_tokens):
         if sum(len(message["content"].encode("utf-8")) for message in messages) > self.max_input_bytes:
@@ -73,18 +85,27 @@ class ExploratoryClient:
             response = self.completions.create(
                 model=self.model, messages=messages, temperature=temperature, max_tokens=max_tokens,
             )
+        except APIStatusError as error:
+            elapsed = monotonic() - start
+            # SDK error bodies can contain the submitted text. Keep only the status and numeric usage.
+            body = error.body
+            usage = self.record_usage(body.get("usage") if isinstance(body, dict) else None)
+            context_rejected = error.status_code == 413 or (
+                error.status_code == 400 and error.code == "context_length_exceeded"
+            )
+            self.record(attempt=attempt, status="context_rejected" if context_rejected else "http_error",
+                        http_status=error.status_code, seconds=elapsed, usage=usage)
+            if not context_rejected:
+                raise
+            self.context_rejected_votes += 1
+            return LLMReply(None, None, usage["prompt_tokens"] or 0, usage["completion_tokens"] or 0,
+                            failed=True, seconds=elapsed, rejected=True, network_attempts=1,
+                            rejected_status=error.status_code)
         except (Exception, KeyboardInterrupt):
             self.record(attempt=attempt, status="no_response", seconds=monotonic() - start)
             raise
         elapsed = monotonic() - start
-        usage = {}
-        for field in USAGE_FIELDS:
-            value = getattr(getattr(response, "usage", None), field, None)
-            usage[field] = value if type(value) is int and value >= 0 else None
-            if usage[field] is not None:
-                self.usage[field] += usage[field]
-                self.usage_responses[field] += 1
-        self.responses += 1
+        usage = self.record_usage(getattr(response, "usage", None))
         choice = next(iter(getattr(response, "choices", None) or ()), None)
         reason = getattr(choice, "finish_reason", None)
         content = getattr(getattr(choice, "message", None), "content", None)
@@ -200,6 +221,7 @@ def run(args, output, frame, split_fingerprint, settings):
                     attempts=client.attempts,
                     responses=client.responses,
                     oversized_votes=client.oversized_votes,
+                    context_rejected_votes=client.context_rejected_votes,
                     usage_reported_totals={
                         field: total if client.usage_responses[field] else None
                         for field, total in client.usage.items()

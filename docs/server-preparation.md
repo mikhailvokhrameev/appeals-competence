@@ -1,12 +1,9 @@
 # Подготовка эксперимента в серверной песочнице
 
-Песочница допущена автором для работы с реальными обращениями. Её техническая
-готовность и допуск к исследовательским запускам ещё не подтверждены. Команды
-ниже проверяют окружение и синтетический сценарий; реальный dev или holdout они
-не запускают. Протокол и ограничения — в `experiments/configs/protocol.yaml` и
-локальном навыке `.agents/skills/run-experiment/SKILL.md`. Каталог `.agents`
-исключён из Git: для использования навыка в песочнице передать его отдельно
-разрешённым способом.
+Песочница допущена автором для работы с реальными обращениями. Для
+исследовательских запусков действует отдельный порядок допуска из
+`experiments/configs/protocol.yaml` и `.agents/skills/run-experiment/SKILL.md`.
+Подготовку окружения и разведочный dev LLM можно выполнять по разделам ниже.
 
 ## Перенос проекта
 
@@ -101,6 +98,13 @@ bash scripts/server-smoke.sh "$WORK_DIR/smoke"
 
 Для серверной копии на `9f57fd7` перенесите разрешённым способом
 `scripts/run_exp1_llm_exploratory.py` в каталог `scripts/` существующей копии.
+Если файл уже загружен в серверную папку обмена, выполните из корня проекта:
+
+```sh
+: "${EXP1_TRANSFER_DIR:?Укажите папку с загруженным файлом}"
+cp "$EXP1_TRANSFER_DIR/run_exp1_llm_exploratory.py" scripts/run_exp1_llm_exploratory.py
+```
+
 Команды ниже выполняются в её корне с уже настроенным `uv` и защищённым
 `.env`. Скрипт использует зависимости из текущего окружения. Сохраните
 существующий `APPEALS_DATA_DIR`, приватный конфиг базового прогона и файл
@@ -110,13 +114,14 @@ bash scripts/server-smoke.sh "$WORK_DIR/smoke"
 ### Синтетика и расчёт лимита
 
 ```sh
+EXP1_LLM_SMOKE="$(mktemp -d)/exp1-llm-smoke"
 uv run --no-sync python scripts/run_exp1_llm_exploratory.py \
   --synthetic --max-attempts 180 --max-input-bytes 8192 \
-  --out "$(mktemp -d)/exp1-llm-smoke"
+  --out "$EXP1_LLM_SMOKE"
 ```
 
 Команда работает без сети. Ожидаются 60 синтетических dev-записей и 180 вызовов
-заглушки. Проверьте статус `ok` в `summary.json`.
+заглушки. Проверьте статус `ok` в `$EXP1_LLM_SMOKE/summary.json`.
 
 ```sh
 : "${EXP1_BASE_CONFIG:?Укажите абсолютный путь к приватному exp1_base.yaml прошлого прогона}"
@@ -153,22 +158,22 @@ uv run --no-sync python scripts/run_exp1_llm_exploratory.py \
 В `summary.json` сохраняются покрытие, метрики, количество попыток и суммы
 сообщённых API токенов. Сопоставьте `usage_reporting_responses` с `responses`,
 чтобы проверить полноту учёта. В `requests.jsonl` остаются записи о попытках,
-времени и `usage` без текстов, ID и ответов модели. После ошибки транспорта
-скрипт завершает прогон и сохраняет частичный результат. При повторном
+времени и `usage` без текстов, ID и ответов модели. Явный отказ API из-за
+размера входа или контекста считается пропущенным голосом. При сбое
+транспорта, квоты или доступа скрипт сохраняет частичный результат и останавливается. При повторном
 запуске с новым каталогом весь dev будет отправлен заново. Учтите уже
 израсходованные попытки перед таким запуском.
 
 Оба файла остаются в защищённом хранилище. В журнале эксперимента отметьте
-ограничения контекста, отказы и полноту `usage`. Для итоговой оценки LLM
-используйте исследовательский порядок из `docs/server-execution.md` после выполнения #5
-и фиксации политик по #8. Артефакты этой разведки не используются для freeze
+ограничения контекста, отказы и полноту `usage`. К штатной оценке LLM переходите
+после допуска по #5. Сценарии по #8 зафиксируйте до открытия holdout. Артефакты этой разведки не используются для freeze
 или holdout. Issue #6 завершается после общего сравнения по протоколу.
 
 После выполнения этих условий задайте `EXP1_FINAL_CONFIG` (абсолютный путь к
 приватному полному конфигу на основе `experiments/configs/exp1.yaml`),
 `APPEALS_PROBE_CONTEXT` (путь к приватному YAML токенизатора) и
 `EXP1_FINAL_OUTPUT` (защищённый каталог итогового прогона). Конфиг должен
-указывать на то же разбиение `exp1`, согласованный реестр и допущенный
+иметь имя `exp1` и указывать на сохранённое разбиение `exp1`, согласованный реестр и допущенный
 протокол с лимитами и сценариями. Выполняйте стадии по порядку, останавливаясь
 при ошибке:
 
@@ -176,11 +181,18 @@ uv run --no-sync python scripts/run_exp1_llm_exploratory.py \
 : "${EXP1_FINAL_CONFIG:?Укажите приватный итоговый конфиг}"
 : "${APPEALS_PROBE_CONTEXT:?Укажите приватный YAML токенизатора}"
 : "${EXP1_FINAL_OUTPUT:?Укажите защищённый каталог итогового прогона}"
-uv run --no-sync python -m appeals.cli check-data "$EXP1_FINAL_CONFIG"
+uv run --no-sync python -m appeals.cli check-data "$EXP1_FINAL_CONFIG" &&
 uv run --no-sync python -m appeals.cli check-llm "$EXP1_FINAL_CONFIG" \
   --probes --probe-context "$APPEALS_PROBE_CONTEXT"
+```
+
+Убедитесь, что техническая проверка вернула `diagnostics.complete: true` и
+`diagnostics.probe_status: checked`, и проверьте приватный манифест.
+После этого выполните dev и фиксацию политик.
+
+```sh
 uv run --no-sync python -m appeals.cli run "$EXP1_FINAL_CONFIG" \
-  --stage dev --probe-context "$APPEALS_PROBE_CONTEXT" --out "$EXP1_FINAL_OUTPUT"
+  --stage dev --probe-context "$APPEALS_PROBE_CONTEXT" --out "$EXP1_FINAL_OUTPUT" &&
 uv run --no-sync python -m appeals.cli run "$EXP1_FINAL_CONFIG" \
   --stage policies --probe-context "$APPEALS_PROBE_CONTEXT" --out "$EXP1_FINAL_OUTPUT"
 ```
@@ -192,8 +204,12 @@ uv run --no-sync python -m appeals.cli run "$EXP1_FINAL_CONFIG" \
 
 ```sh
 uv run --no-sync python -m appeals.cli run "$EXP1_FINAL_CONFIG" \
-  --stage holdout --probe-context "$APPEALS_PROBE_CONTEXT" --out "$EXP1_FINAL_OUTPUT"
-uv run --no-sync python -m appeals.cli compare "$EXP1_FINAL_CONFIG" --out "$EXP1_FINAL_OUTPUT"
+  --stage holdout --probe-context "$APPEALS_PROBE_CONTEXT" --out "$EXP1_FINAL_OUTPUT" &&
+uv run --no-sync python -m appeals.cli compare "$EXP1_FINAL_CONFIG" --out "$EXP1_FINAL_OUTPUT" &&
 uv run --no-sync python -m appeals.cli figures exp1 --results-dir "$EXP1_FINAL_OUTPUT" \
   --out "$EXP1_FINAL_OUTPUT/figures" --tables-out "$EXP1_FINAL_OUTPUT/tables"
 ```
+
+Запишите ход, ограничения и выводы в журнал эксперимента. Переносите агрегаты
+в `experiments/results/` только после согласования публикации с Банком. Данные,
+поштучные оценки и приватные артефакты остаются в защищённом хранилище.
