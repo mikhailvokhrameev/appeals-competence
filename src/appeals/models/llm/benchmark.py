@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
 
@@ -21,7 +22,24 @@ TIMEOUT_SECONDS = 15
 USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 
 
-async def _measure(report: dict) -> None:
+@dataclass
+class Measurements:
+    attempt_seconds: list[float] = field(default_factory=list)
+    response_seconds: float = 0.0
+    responses: int = 0
+    usage: dict[str, int | None] = field(default_factory=lambda: dict.fromkeys(USAGE_FIELDS, 0))
+
+    def record_response(self, usage: object) -> None:
+        self.responses += 1
+        self.response_seconds += self.attempt_seconds[-1]
+        for name, previous in self.usage.items():
+            value = getattr(usage, name, None)
+            self.usage[name] = (
+                previous + value if previous is not None and type(value) is int and value >= 0 else None
+            )
+
+
+async def _measure(measurements: Measurements) -> None:
     from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
     # Путь служит только для загрузки настроек без обязательного APPEALS_DATA_DIR.
@@ -40,7 +58,6 @@ async def _measure(report: dict) -> None:
         http_client=DefaultAsyncHttpxClient(follow_redirects=False),
     ) as client:
         for prompt in PROMPTS:
-            report["attempts"] += 1
             start = monotonic()
             try:
                 async with asyncio.timeout(TIMEOUT_SECONDS):
@@ -50,47 +67,46 @@ async def _measure(report: dict) -> None:
                         max_tokens=MAX_OUTPUT_TOKENS,
                         temperature=0,
                     )
-                if not response.choices:
-                    raise ValueError("missing completion")
+                content = response.choices[0].message.content if response.choices else None
+                if not isinstance(content, str) or not content.strip():
+                    raise ValueError("missing completion text")
             finally:
-                report["attempt_seconds"].append(monotonic() - start)
-            report["responses"] += 1
-            usage = getattr(response, "usage", None)
-            for field in USAGE_FIELDS:
-                value = getattr(usage, field, None)
-                previous = report["usage"][field]
-                report["usage"][field] = previous + value if (
-                    previous is not None and type(value) is int and value >= 0
-                ) else None
+                measurements.attempt_seconds.append(monotonic() - start)
+            measurements.record_response(getattr(response, "usage", None))
 
 
 def llm_api_benchmark() -> int:
-    report = {
-        "status": "ok",
-        "attempts": 0,
-        "responses": 0,
-        "attempt_seconds": [],
-        "usage": dict.fromkeys(USAGE_FIELDS, 0),
-    }
+    measurements = Measurements()
+    status = "ok"
     start = monotonic()
     log_level = logging.root.manager.disable
     # SDK и HTTP-транспорт могут логировать адрес, тело запросов и детали ошибок.
     logging.disable(max(log_level, logging.CRITICAL))
     try:
-        asyncio.run(_measure(report))
-    except TimeoutError:
-        report["status"] = "timeout"
+        from openai import APITimeoutError
+
+        try:
+            asyncio.run(_measure(measurements))
+        except (TimeoutError, APITimeoutError):
+            status = "timeout"
     except Exception:
-        report["status"] = "request_error" if report["attempts"] else "setup_error"
+        status = "request_error" if measurements.attempt_seconds else "setup_error"
     finally:
         logging.disable(log_level)
-    report["seconds"] = monotonic() - start
-    if not report["responses"]:
-        report["usage"] = dict.fromkeys(USAGE_FIELDS)
-    output_tokens = report["usage"]["completion_tokens"]
-    response_seconds = sum(report["attempt_seconds"][:report["responses"]])
-    report["completion_tokens_per_second"] = (
-        output_tokens / response_seconds if output_tokens is not None and response_seconds > 0 else None
-    )
+
+    usage = measurements.usage if measurements.responses else dict.fromkeys(USAGE_FIELDS)
+    output_tokens = usage["completion_tokens"]
+    response_seconds = measurements.response_seconds
+    report = {
+        "status": status,
+        "attempts": len(measurements.attempt_seconds),
+        "responses": measurements.responses,
+        "attempt_seconds": measurements.attempt_seconds,
+        "usage": usage,
+        "seconds": monotonic() - start,
+        "completion_tokens_per_second": (
+            output_tokens / response_seconds if output_tokens is not None and response_seconds > 0 else None
+        ),
+    }
     print(json.dumps(report, allow_nan=False))
-    return 0 if report["status"] == "ok" else 2
+    return 0 if status == "ok" else 2

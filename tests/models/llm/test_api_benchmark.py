@@ -16,16 +16,11 @@ def benchmark(monkeypatch, tmp_path):
     monkeypatch.setenv("APPEALS_DATA_DIR", str(tmp_path / "research"))
     monkeypatch.setenv("APPEALS_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.delenv("APPEALS_FAKE_BACKENDS", raising=False)
-    sdk = openai.AsyncOpenAI
-
     def run(handler):
         def client(**kwargs):
-            kwargs["http_client"] = httpx.AsyncClient(
-                transport=httpx.MockTransport(handler), follow_redirects=False
-            )
-            return sdk(**kwargs)
+            return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
 
-        monkeypatch.setattr(openai, "AsyncOpenAI", client)
+        monkeypatch.setattr(openai, "DefaultAsyncHttpxClient", client)
         result = main(["llm-api-benchmark"])
         assert list(tmp_path.iterdir()) == []
         return result
@@ -53,7 +48,7 @@ def test_reports_usage_and_stops_at_first_api_error(benchmark, capsys):
     assert report["responses"] == 1
     assert report["usage"] == {"prompt_tokens": 25, "completion_tokens": 4, "total_tokens": 29}
     assert report["seconds"] >= 0
-    assert all(len(req["messages"][0]["content"]) <= 256 for req in requests)
+    assert all(len(req["messages"][0]["content"].encode("utf-8")) <= 256 for req in requests)
     assert all(req["max_tokens"] == 64 for req in requests)
 
 
@@ -93,3 +88,28 @@ def test_timeout_aborts_series(benchmark, capsys, monkeypatch):
     assert report["attempts"] == 1
     assert report["responses"] == 0
     assert report["usage"]["prompt_tokens"] is None
+
+
+@pytest.mark.parametrize("failure, status", [
+    ("malformed", "request_error"),
+    ("timeout", "timeout"),
+    ("redirect", "request_error"),
+])
+def test_stops_on_invalid_transport_result(benchmark, capsys, failure, status):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        if failure == "malformed":
+            return httpx.Response(200, json={"choices": [{}]})
+        if failure == "timeout":
+            raise httpx.ReadTimeout("private-error")
+        return httpx.Response(307, headers={"location": "https://private.example/other"})
+
+    assert benchmark(respond) == 2
+    output = capsys.readouterr()
+    assert "private-" not in output.out + output.err
+    report = json.loads(output.out)
+    assert report["status"] == status
+    assert report["attempts"] == len(calls) == 1
+    assert report["responses"] == 0
