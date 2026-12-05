@@ -1,0 +1,95 @@
+import json
+
+import httpx2 as httpx
+import openai
+import pytest
+
+from appeals.cli import main
+
+
+@pytest.fixture
+def benchmark(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LLM_BASE_URL", "https://private.example/v1")
+    monkeypatch.setenv("LLM_API_KEY", "private-key")
+    monkeypatch.setenv("LLM_MODEL", "private-model")
+    monkeypatch.setenv("APPEALS_DATA_DIR", str(tmp_path / "research"))
+    monkeypatch.setenv("APPEALS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("APPEALS_FAKE_BACKENDS", raising=False)
+    sdk = openai.AsyncOpenAI
+
+    def run(handler):
+        def client(**kwargs):
+            kwargs["http_client"] = httpx.AsyncClient(
+                transport=httpx.MockTransport(handler), follow_redirects=False
+            )
+            return sdk(**kwargs)
+
+        monkeypatch.setattr(openai, "AsyncOpenAI", client)
+        result = main(["llm-api-benchmark"])
+        assert list(tmp_path.iterdir()) == []
+        return result
+
+    return run
+
+
+def test_reports_usage_and_stops_at_first_api_error(benchmark, capsys):
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "private-response"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 25, "completion_tokens": 4, "total_tokens": 29},
+            })
+        return httpx.Response(429, json={"error": {"message": "private-error"}})
+
+    assert benchmark(respond) == 2
+    output = capsys.readouterr()
+    assert "private-" not in output.out + output.err
+    report = json.loads(output.out)
+    assert report["attempts"] == len(requests) == 2
+    assert report["responses"] == 1
+    assert report["usage"] == {"prompt_tokens": 25, "completion_tokens": 4, "total_tokens": 29}
+    assert report["seconds"] >= 0
+    assert all(len(req["messages"][0]["content"]) <= 256 for req in requests)
+    assert all(req["max_tokens"] == 64 for req in requests)
+
+
+def test_full_series_reports_missing_usage(benchmark, capsys):
+    prompts = []
+
+    def respond(request):
+        payload = json.loads(request.content)
+        prompts.append(payload["messages"][0]["content"])
+        body = {"choices": [{"message": {"content": "да"}, "finish_reason": "stop"}]}
+        if len(prompts) != 2:
+            body["usage"] = {"prompt_tokens": 25, "completion_tokens": 4, "total_tokens": 29}
+        return httpx.Response(200, json=body)
+
+    assert benchmark(respond) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["attempts"] == report["responses"] == len(set(prompts)) == 3
+    assert report["usage"] == dict.fromkeys(("prompt_tokens", "completion_tokens", "total_tokens"))
+    assert report["completion_tokens_per_second"] is None
+    assert len(report["attempt_seconds"]) == 3
+
+
+def test_timeout_aborts_series(benchmark, capsys, monkeypatch):
+    import asyncio
+
+    from appeals.models.llm import benchmark as module
+
+    monkeypatch.setattr(module, "TIMEOUT_SECONDS", 0.01)
+
+    async def respond(request):
+        await asyncio.sleep(10)
+        pytest.fail("the request should have timed out")
+
+    assert benchmark(respond) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "timeout"
+    assert report["attempts"] == 1
+    assert report["responses"] == 0
+    assert report["usage"]["prompt_tokens"] is None

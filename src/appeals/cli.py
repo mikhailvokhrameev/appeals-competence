@@ -859,6 +859,12 @@ def main(argv: list[str] | None = None) -> int:
     p_pilot.add_argument('--context-limit', type=int, required=True, help='предел контекста сервера в токенах')
     p_pilot.add_argument('--max-chars', type=int, default=4096)
     p_pilot.add_argument('--port', type=int, default=8000)
+    sub.add_parser(
+        "llm-api-benchmark",
+        help="ограниченный синтетический замер LLM API",
+        description="До трёх последовательных синтетических запросов к настроенному LLM API. "
+                    "Печатает JSON с временем и расходом токенов. null означает, что итог неизвестен.",
+    )
     p_llm = sub.add_parser("check-llm", help="synthetic-only label scoring contract preflight")
     p_llm.add_argument("config")
     p_llm.add_argument("--private-manifest", action="store_true",
@@ -915,6 +921,10 @@ def main(argv: list[str] | None = None) -> int:
         return exp3_smoke(args)
     if args.command == "onejev-pilot":
         return onejev_pilot(args)
+    if args.command == "llm-api-benchmark":
+        from appeals.models.llm.benchmark import llm_api_benchmark
+
+        return llm_api_benchmark()
     if args.command == "check-llm":
         return check_llm(args)
     if args.command == 'compare':
