@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from traceback import extract_tb
 import warnings
 
 from sklearn.exceptions import InconsistentVersionWarning
@@ -48,7 +49,10 @@ def check_bundle(bundle, split, settings):
             or set(artifacts["base_protocols"]) != set(BASE_METHODS)):
         raise FreezeError("состав комплекта не соответствует плану")
     for name, method in methods.items():
-        if not math.isfinite(method["threshold"]):
+        threshold = method["threshold"]
+        if name == "all_cb" and threshold is None:
+            continue
+        if type(threshold) not in (int, float) or not math.isfinite(threshold):
             raise FreezeError(f"{name}: недопустимый порог")
     for name, stages in ROUTES.items():
         method = methods[name]
@@ -119,7 +123,12 @@ def main():
             raise FreezeError("комплект должен быть приватным каталогом вне репозитория")
         matched = check_bundle(bundle, split, settings)
     except Exception as error:
-        detail = f" {error}" if type(error) is FreezeError else ""
+        if type(error) is FreezeError:
+            detail = f" {error}"
+        else:
+            frames = extract_tb(error.__traceback__)
+            step = next((frame for frame in reversed(frames) if frame.filename == __file__), frames[0])
+            detail = f" {step.name}, строка {step.lineno}."
         print(f"Проверка остановлена: {type(error).__name__}.{detail}", file=sys.stderr)
         return 2
     print("Контрольные суммы проверены. Снимки восстановлены. Допуск holdout в комплекте отсутствует.")
