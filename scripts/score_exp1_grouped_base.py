@@ -14,7 +14,8 @@ import numpy as np
 import pandas as pd
 
 from appeals.config import load_settings
-from check_exp1_grouped_freeze import PROJECT_ROOT, private_bundle, restore_checked_bundle
+from appeals.experiments.protocol import digest
+from check_exp1_grouped_freeze import PROJECT_ROOT, checked_seal, private_bundle, restore_checked_bundle
 from freeze_exp1_grouped_dev import BASE_METHODS, FreezeError
 
 SYNTHETIC_TEXTS = [
@@ -47,6 +48,7 @@ def main():
     try:
         settings = load_settings(PROJECT_ROOT / ".env")
         bundle, split = private_bundle(settings)
+        protocol_hash = checked_seal(bundle / "protocol.json")["protocol_hash"]
         with TemporaryDirectory() as cache:
             isolated = replace(settings, cache_dir=Path(cache))
             models, _ = restore_checked_bundle(
@@ -62,8 +64,8 @@ def main():
             detail = f"{type(error).__name__} в {step.name}, строка {step.lineno}"
         print(f"Расчёт остановлен: {detail}.", file=sys.stderr)
         return 2
-    print(json.dumps({"data": "synthetic", "records": len(SYNTHETIC_TEXTS), "methods": result},
-                     allow_nan=False))
+    print(json.dumps({"data": "synthetic", "records": len(SYNTHETIC_TEXTS), "methods": result,
+                      "protocol_hash": protocol_hash, "fixture_hash": digest(SYNTHETIC_TEXTS)}, allow_nan=False))
     return 0
 
 
