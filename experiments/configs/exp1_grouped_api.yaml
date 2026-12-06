@@ -1,0 +1,15 @@
+profile_version: exp1-grouped-api-1
+execution_admitted: false
+input:
+  # Sum of UTF-8 bytes in the system and user message contents after rendering.
+  max_input_bytes: 12288
+  over_limit: abort_before_requests
+  tokenizer_context: unavailable
+  server_context_rejection: record_missing_vote
+output:
+  max_tokens_requested: 64
+  usage: reported_fields_only
+  incomplete_votes: block_complete_comparison
+transport:
+  max_attempts_per_vote: 1
+  stage_limits: {}

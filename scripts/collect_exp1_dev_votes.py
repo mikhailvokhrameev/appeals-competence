@@ -97,7 +97,7 @@ def setup_database(db, identities):
             raise ValueError("параметры, разбиение, промпты или бэкенд отличаются от контрольной точки")
 
 
-def request_vote(db, transport, model, job, vote):
+def request_vote(db, transport, model, job, vote, *, record_context_rejection=False):
     # Reserve durably before sending. A crash or uncertain transport failure
     # consumes a network attempt but cannot be used as a known vote.
     with db:
@@ -123,6 +123,8 @@ def request_vote(db, transport, model, job, vote):
         if not context_rejected:
             status = "http_error"
             raise
+        if record_context_rejection:
+            status = "context_rejected"
     except (Exception, KeyboardInterrupt):
         status = "no_response"
         raise
@@ -137,8 +139,9 @@ def request_vote(db, transport, model, job, vote):
                 (status, label, monotonic() - start, http_status, *counts, attempt))
 
 
-def collect(db, transport, model, jobs, args):
-    done = set(db.execute("SELECT component, position, vote FROM attempts WHERE status IN ('valid', 'invalid')"))
+def collect(db, transport, model, jobs, args, *, record_context_rejection=False):
+    done = set(db.execute("""SELECT component, position, vote FROM attempts
+        WHERE status IN ('valid', 'invalid', 'context_rejected')"""))
     used = db.execute("SELECT count(*) FROM attempts").fetchone()[0]
     pending = [(job, vote) for job in jobs if job.size <= args.max_input_bytes
                for vote in range(VOTES) if (job.component, job.position, vote) not in done]
@@ -147,7 +150,7 @@ def collect(db, transport, model, jobs, args):
     if len(pending) + len(done) < VOTES * len(jobs):
         raise ValueError("часть промптов превышает лимит входа; запросы не отправлены")
     for job, vote in pending:
-        request_vote(db, transport, model, job, vote)
+        request_vote(db, transport, model, job, vote, record_context_rejection=record_context_rejection)
 
 
 def summary(db, jobs, args):
