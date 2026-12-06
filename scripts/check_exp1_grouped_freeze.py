@@ -36,7 +36,8 @@ def checked_seal(path, expected=None):
     return seal
 
 
-def check_bundle(bundle, split, settings, *, base_only=False):
+def restore_checked_bundle(bundle, split, settings, *, base_only=False, llm_only=False,
+                           require_matching_runtime=False):
     seal = checked_seal(bundle / "protocol.json")
     config, selection, artifacts = seal["config"], seal["selection"], seal["artifacts"]
     expected = {"experiment": "exp1", "stage": "grouped_dev_freeze", "holdout_admitted": False,
@@ -77,6 +78,8 @@ def check_bundle(bundle, split, settings, *, base_only=False):
                 or base["artifacts"]["snapshot_sha256"] != artifacts["snapshots"][name]
                 or base["artifacts"]["identity"]["fake"] is not False):
             raise FreezeError(f"{name}: исходная печать расходится с комплектом")
+        if llm_only:
+            continue
         if name == "encoder_lr":
             encoder = artifact_identity(Path(settings.embedder_path))
             if base["artifacts"]["identity"]["encoder"] != encoder:
@@ -100,34 +103,51 @@ def check_bundle(bundle, split, settings, *, base_only=False):
                    for name, old in runtimes.items()}
     for name, changed in differences.items():
         if changed:
-            print(f"{name}: отличаются {', '.join(changed)}")
+            print(f"{name}: отличаются {', '.join(changed)}", file=sys.stderr)
+    if require_matching_runtime and any(differences.values()):
+        raise FreezeError("для расчёта оценок нужна исходная среда снимков")
 
-    with TemporaryDirectory() as cache, warnings.catch_warnings():
+    models = {}
+    with warnings.catch_warnings():
         warnings.simplefilter("error", InconsistentVersionWarning)
-        isolated = replace(settings, cache_dir=Path(cache))
         for name, blob in snapshots.items():
-            restored = restore_model(blob, isolated)
+            restored = restore_model(blob, settings)
             state = restored.frozen_state()
             if name in BASE_METHODS:
                 state = _score_contract(state, config["specs"][name])
             if digest(state) != digest(expected_states[name]):
                 raise FreezeError(f"{name}: состояние после восстановления отличается от печати")
-    return not any(differences.values())
+            models[name] = restored
+    return models, not any(differences.values())
+
+
+def check_bundle(bundle, split, settings, *, base_only=False, llm_only=False):
+    with TemporaryDirectory() as cache:
+        isolated = replace(settings, cache_dir=Path(cache))
+        _, matched = restore_checked_bundle(bundle, split, isolated, base_only=base_only, llm_only=llm_only)
+    return matched
+
+
+def private_bundle(settings):
+    split = Split.load(settings.data_dir / "splits" / "exp1.json")
+    root = (settings.data_dir / "frozen").resolve()
+    bundle = root / f"exp1-grouped-{split.fingerprint()}"
+    if (root.is_relative_to(PROJECT_ROOT) or bundle.is_symlink()
+            or bundle.stat().st_mode & 0o077):
+        raise FreezeError("комплект должен быть приватным каталогом вне репозитория")
+    return bundle, split
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-only", action="store_true", help="восстановить только базовые модели")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--base-only", action="store_true", help="восстановить только базовые модели")
+    group.add_argument("--llm-only", action="store_true", help="восстановить только LLM-компоненты")
     args = parser.parse_args()
     try:
         settings = load_settings(PROJECT_ROOT / ".env")
-        split = Split.load(settings.data_dir / "splits" / "exp1.json")
-        root = (settings.data_dir / "frozen").resolve()
-        bundle = root / f"exp1-grouped-{split.fingerprint()}"
-        if (root.is_relative_to(PROJECT_ROOT) or bundle.is_symlink()
-                or bundle.stat().st_mode & 0o077):
-            raise FreezeError("комплект должен быть приватным каталогом вне репозитория")
-        matched = check_bundle(bundle, split, settings, base_only=args.base_only)
+        bundle, split = private_bundle(settings)
+        matched = check_bundle(bundle, split, settings, base_only=args.base_only, llm_only=args.llm_only)
     except Exception as error:
         if type(error) is FreezeError:
             detail = f" {error}"
@@ -137,7 +157,7 @@ def main():
             detail = f" {step.name}, строка {step.lineno}."
         print(f"Проверка остановлена: {type(error).__name__}.{detail}", file=sys.stderr)
         return 2
-    restored = "Базовые снимки" if args.base_only else "Снимки"
+    restored = "Снимки LLM" if args.llm_only else "Базовые снимки" if args.base_only else "Снимки"
     print(f"Контрольные суммы проверены. {restored} восстановлены. Допуск holdout в комплекте отсутствует.")
     return 0 if matched else 1
 
