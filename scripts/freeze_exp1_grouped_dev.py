@@ -39,7 +39,6 @@ def read_json(path):
 
 def base_artifacts(run_dir, split, settings):
     models, protocols, methods, states = {}, {}, {}, {}
-    runtime = runtime_identity()
     for name in BASE_METHODS:
         state = read_json(run_dir / name / "dev.json")
         final = state["final_state"]
@@ -60,8 +59,6 @@ def base_artifacts(run_dir, split, settings):
                 or seal["selection"]["threshold"] != state["threshold"]
                 or hashlib.sha256(model).hexdigest() != seal["artifacts"]["snapshot_sha256"]):
             raise FreezeError(f"{name}: состояние и печать базового dev расходятся")
-        if seal["runtime"] != runtime:
-            raise FreezeError(f"{name}: среда отличается от базового dev")
         models[name], protocols[name] = model, seal
         methods[name] = {"threshold": state["threshold"]}
         states[name] = state
@@ -158,6 +155,12 @@ def freeze(frame, split, settings, votes_dir, policy_path, max_input_bytes):
         methods.update({name: {"threshold": policies[name]["threshold"]} for name, _, _ in COMPONENTS})
         methods.update({name: {"components": stages, "policy": policies[name]["policy"], "threshold": 0.5}
                         for name, stages in routes.items()})
+        current_runtime = runtime_identity()
+        # Base snapshots are copied as bytes. Their own seals govern restoration.
+        runtime_differences = {
+            name: sorted(key for key in current_runtime if source["runtime"].get(key) != current_runtime[key])
+            for name, source in base_seals.items()
+        }
         seal = freeze_protocol(
             {"experiment": "exp1", "stage": "grouped_dev_freeze", "holdout_admitted": False,
              "split": fingerprint, "data": split.params["data_hash"], "beta": BETA, "specs": specs,
@@ -165,6 +168,7 @@ def freeze(frame, split, settings, votes_dir, policy_path, max_input_bytes):
             {"methods": methods, "prompts": prompt_states},
             {"snapshots": {name: hashlib.sha256(blob).hexdigest() for name, blob in models.items()},
              "base_protocols": {name: source["protocol_hash"] for name, source in base_seals.items()},
+             "base_runtime_differences": runtime_differences,
              "votes_contract": vote_contract, "policy_report": digest(expected),
              "encoder_oof_sha256": oof_sha256,
              "dev_scores": digest({**{name: score.tolist() for name, score in scores.items()},
