@@ -14,7 +14,6 @@ import warnings
 
 from sklearn.exceptions import InconsistentVersionWarning
 
-from appeals.cli import REPO_ROOT
 from appeals.config import load_settings
 from appeals.data.split import Split
 from appeals.eval.harness import _score_contract
@@ -24,6 +23,7 @@ from collect_exp1_dev_votes import COMPONENTS
 from freeze_exp1_grouped_dev import BASE_METHODS, BETA, FreezeError, read_json
 
 PROMPTS = {name for name, _, _ in COMPONENTS}
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SNAPSHOTS = set(BASE_METHODS) | PROMPTS
 ROUTES = {"cascade": ["llm_zero", "llm_verify"], "hybrid": ["encoder_lr", "llm_few"]}
 
@@ -36,7 +36,7 @@ def checked_seal(path, expected=None):
     return seal
 
 
-def check_bundle(bundle, split, settings):
+def check_bundle(bundle, split, settings, *, base_only=False):
     seal = checked_seal(bundle / "protocol.json")
     config, selection, artifacts = seal["config"], seal["selection"], seal["artifacts"]
     expected = {"experiment": "exp1", "stage": "grouped_dev_freeze", "holdout_admitted": False,
@@ -60,11 +60,15 @@ def check_bundle(bundle, split, settings):
             raise FreezeError(f"{name}: недопустимый состав маршрута")
         RoutingPolicy(**{key: float(value) for key, value in method["policy"].items()})
 
-    url, _, model = settings.require_llm()
-    if settings.fake_backends or digest([url, model, settings.llm_deployment_version]) != config["llm_backend"]:
-        raise FreezeError("текущий LLM-бэкенд отличается от зафиксированного")
-    expected_states = dict(selection["prompts"])
-    runtimes = {"комплект": seal["runtime"]}
+    if settings.fake_backends:
+        raise FreezeError("отключите поддельные бэкенды для проверки реального комплекта")
+    expected_states, runtimes = {}, {}
+    if not base_only:
+        url, _, model = settings.require_llm()
+        if digest([url, model, settings.llm_deployment_version]) != config["llm_backend"]:
+            raise FreezeError("текущий LLM-бэкенд отличается от зафиксированного")
+        expected_states.update(selection["prompts"])
+        runtimes["комплект"] = seal["runtime"]
     for name in BASE_METHODS:
         base = checked_seal(bundle / f"{name}.protocol.json", artifacts["base_protocols"][name])
         if (base["config"]["selected"] != config["specs"][name]
@@ -88,7 +92,8 @@ def check_bundle(bundle, split, settings):
         blob = path.read_bytes()
         if sha256(blob).hexdigest() != artifacts["snapshots"][name]:
             raise FreezeError(f"{name}: контрольная сумма снимка не совпадает")
-        snapshots[name] = blob
+        if name in expected_states:
+            snapshots[name] = blob
 
     current = runtime_identity()
     differences = {name: sorted(key for key in current if old.get(key) != current[key])
@@ -112,16 +117,17 @@ def check_bundle(bundle, split, settings):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument("--base-only", action="store_true", help="восстановить только базовые модели")
+    args = parser.parse_args()
     try:
-        settings = load_settings(REPO_ROOT / ".env")
+        settings = load_settings(PROJECT_ROOT / ".env")
         split = Split.load(settings.data_dir / "splits" / "exp1.json")
         root = (settings.data_dir / "frozen").resolve()
         bundle = root / f"exp1-grouped-{split.fingerprint()}"
-        if (root.is_relative_to(REPO_ROOT) or bundle.is_symlink()
+        if (root.is_relative_to(PROJECT_ROOT) or bundle.is_symlink()
                 or bundle.stat().st_mode & 0o077):
             raise FreezeError("комплект должен быть приватным каталогом вне репозитория")
-        matched = check_bundle(bundle, split, settings)
+        matched = check_bundle(bundle, split, settings, base_only=args.base_only)
     except Exception as error:
         if type(error) is FreezeError:
             detail = f" {error}"
@@ -131,7 +137,8 @@ def main():
             detail = f" {step.name}, строка {step.lineno}."
         print(f"Проверка остановлена: {type(error).__name__}.{detail}", file=sys.stderr)
         return 2
-    print("Контрольные суммы проверены. Снимки восстановлены. Допуск holdout в комплекте отсутствует.")
+    restored = "Базовые снимки" if args.base_only else "Снимки"
+    print(f"Контрольные суммы проверены. {restored} восстановлены. Допуск holdout в комплекте отсутствует.")
     return 0 if matched else 1
 
 
