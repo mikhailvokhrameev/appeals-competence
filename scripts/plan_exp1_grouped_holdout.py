@@ -141,7 +141,6 @@ def main():
             result["three_outcome_scenarios_by_method"] = {name: len(items) for name, items in policies.items()}
         else:
             blockers.append("three_outcome_policies_not_bound")
-        blockers.append("grouped_holdout_runner_not_connected")
     except Exception as error:
         detail = f" {error}" if type(error) in (FreezeError, APIProfileError) else ""
         print(f"Планирование остановлено: {type(error).__name__}.{detail}", file=sys.stderr)

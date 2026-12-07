@@ -404,3 +404,25 @@ PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" \
 исходной печатью комплекта. Для прежнего TF-IDF dev контрольная сумма OOF
 фиксируется в этой новой печати. Повторный запуск планировщика проверит
 привязку сценариев к комплекту и выведет число политик по каждому методу.
+
+Общий исполнитель использует приватный профиль API с подтверждённым
+допуском и численными пределами `transport.stage_limits.max_logical_llm_calls`
+и `transport.stage_limits.max_network_attempts`. До запуска проверьте
+оба окружения и привязку политик без резервации:
+
+```sh
+PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" \
+  uv run --no-sync python scripts/run_exp1_grouped_holdout.py \
+  --config "${BASE_RUN:?}/config/exp1_base.yaml" \
+  --api-profile "${EXP1_PRIVATE_API_PROFILE:?}" \
+  --base-python "${EXP1_EMBED_ENV:?}/bin/python" \
+  --base-source "${EXP1_BASE_CODE:?}/src"
+```
+
+Без `--execute` реальные данные не загружаются. В режиме `--execute`
+исполнитель создаёт одну общую резервацию перед чтением выгрузки.
+Приватные метрики и журналы сохраняются в
+`APPEALS_DATA_DIR/locks/reservations/exp1-grouped/`. Если этап прерван
+после резервации, причины и попытки проверяются по журналу этой резервации.
+Повторный запуск отклоняется. Публикация агрегатов требует отдельного
+согласования.
