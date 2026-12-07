@@ -17,6 +17,7 @@ from check_exp1_grouped_freeze import PROJECT_ROOT, ROUTES, SNAPSHOTS, checked_s
 from exp1_grouped_api import APIProfile, APIProfileError
 from collect_exp1_dev_votes import COMPONENTS, VOTES
 from freeze_exp1_grouped_dev import BETA, FreezeError, check_access
+from freeze_exp1_grouped_three_outcomes import POLICY_FILE, load_bound_policies
 from run_exp1_llm_exploratory import MAX_OUTPUT_TOKENS
 
 CONTROLS = {"cascade_first_stage": "llm_zero", "cascade_verify_all": "llm_verify"}
@@ -134,9 +135,13 @@ def main():
                 load_research_context(args.probe_context, settings)
             except ConfigError:
                 blockers.append("verified_tokenizer_context_required")
-        # This bundle format contains binary policies only. A declared grid in
-        # the registry is insufficient until its fitted policies are bound.
-        blockers.extend(["three_outcome_policies_not_bound", "grouped_holdout_runner_not_connected"])
+        policy_path = bundle / POLICY_FILE
+        if policy_path.exists() or policy_path.is_symlink():
+            policies = load_bound_policies(bundle, seal)
+            result["three_outcome_scenarios_by_method"] = {name: len(items) for name, items in policies.items()}
+        else:
+            blockers.append("three_outcome_policies_not_bound")
+        blockers.append("grouped_holdout_runner_not_connected")
     except Exception as error:
         detail = f" {error}" if type(error) in (FreezeError, APIProfileError) else ""
         print(f"Планирование остановлено: {type(error).__name__}.{detail}", file=sys.stderr)

@@ -16,11 +16,13 @@ import numpy as np
 import pandas as pd
 
 from appeals.config import load_settings
+from appeals.experiments.exp3 import apply_three_way
 from appeals.eval.routing import RoutingPolicy, apply_routing
 from appeals.experiments.protocol import digest
 from appeals.models.llm.client import FakeLLM
 from check_exp1_grouped_freeze import PROJECT_ROOT, ROUTES, SNAPSHOTS, checked_seal, private_bundle, restore_checked_bundle
 from freeze_exp1_grouped_dev import BASE_METHODS, FreezeError
+from freeze_exp1_grouped_three_outcomes import POLICY_FILE, load_bound_policies
 from score_exp1_grouped_base import SYNTHETIC_TEXTS
 
 
@@ -62,6 +64,18 @@ def run_base(base_python, base_source, protocol_hash):
     return {name: item["scores"] for name, item in result["methods"].items()}
 
 
+def score_three_outcomes(policies, scores):
+    results = {}
+    for name, scenarios in policies.items():
+        stages = ROUTES.get(name, [name])
+        matrix = np.column_stack([scores[stage] for stage in stages])
+        results[name] = [
+            {"x": policy.x, "y_max": policy.y_max, "decisions": apply_three_way(matrix, policy).tolist()}
+            for policy in scenarios
+        ]
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-python", type=Path, required=True, help="интерпретатор базового dev")
@@ -82,6 +96,10 @@ def main():
                 model.client = FakeLLM(not_cb_words=["коммунальную службу"])
                 scores[name] = model.predict_proba(SYNTHETIC_TEXTS, pd.DataFrame(index=range(records)))
             methods = combine_scores(seal["selection"]["methods"], scores, records)
+            result = {"data": "synthetic", "records": records, "llm_transport": "fake", "methods": methods}
+            policy_path = bundle / POLICY_FILE
+            if policy_path.exists() or policy_path.is_symlink():
+                result["three_outcomes"] = score_three_outcomes(load_bound_policies(bundle, seal), scores)
     except Exception as error:
         if type(error) is FreezeError:
             detail = str(error)
@@ -91,8 +109,7 @@ def main():
             detail = f"{type(error).__name__} в {step.name}, строка {step.lineno}"
         print(f"Общая проверка остановлена: {detail}.", file=sys.stderr)
         return 2
-    print(json.dumps({"data": "synthetic", "records": records, "llm_transport": "fake", "methods": methods},
-                     allow_nan=False))
+    print(json.dumps(result, allow_nan=False))
     return 0
 
 
