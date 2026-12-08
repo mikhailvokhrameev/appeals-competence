@@ -34,12 +34,19 @@ def build_tables(experiment: str, *, results_root=REPO_ROOT / 'experiments/resul
                   'Выбранный по holdout ориентир — описательный; его пары разведочные. Подтверждающая семья: 8 заранее заданных пар, Holm, α = 0,05.',
                   'Вырожденный ДИ, включая [1; 1], не гарантирует качество потока. Пустая precision не определена. Average precision не является трапецеидальной площадью.',
                   'МакНемар относится к частоте ошибок; обычное p-value неприменимо как групповое свидетельство при зависимых строках.', ''])
-    lines.extend(['', '| Метод | Тип скора | Стоимость на 1000 обращений |',
-                  '|---|---|---|'])
+    lines.extend(['', '| Метод | Тип скора | Время, с | Сетевые попытки | Логические вызовы | Входные токены | Выходные токены |',
+                  '|---|---|---:|---:|---:|---:|---:|'])
     for name, entry in data['methods'].items():
-        cost = '; '.join(f'{key}: {value:.3f}' for key, value in entry.get('cost_per_1000', {}).items()) or '—'
-        lines.append(f"| {name} | {entry.get('score_kind', 'unspecified')} | {cost} |")
-    lines.extend(['', 'Тип скора не доказывает калибровку вероятности компетенции; время и токены не являются денежной ценой.', ''])
+        cost = entry.get('cost_per_1000', {})
+        calls = cost.get('llm_calls')
+        cells = [_cell(cost.get(key)) for key in ('seconds', 'network_attempts', 'llm_calls')]
+        for tokens, measured in [('tokens_in', 'calls_with_prompt_tokens'),
+                                 ('tokens_out', 'calls_with_completion_tokens')]:
+            reported = cost.get(measured)
+            cells.append(f'{_cell(cost.get(tokens))} ({reported / calls:.1%})'
+                         if calls and reported else '—')
+        lines.append(f"| {name} | {entry.get('score_kind', 'unspecified')} | " + ' | '.join(cells) + ' |')
+    lines.extend(['', 'Затраты приведены на 1000 обращений. Для токенов указана сумма по вызовам, для которых API сообщил соответствующее поле. В скобках приведена доля таких вызовов среди логических вызовов LLM.', ''])
     lines.extend(['', '| Метод | Подвыборка | Метрика ДИ | Знаменатель | Определение знаменателя | Группы | Валидные ресэмплы | Вырождение |',
                   '|---|---|---|---:|---|---:|---:|---|'])
     for name, entry in data['methods'].items():

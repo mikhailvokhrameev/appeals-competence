@@ -1,0 +1,31 @@
+import json
+from pathlib import Path
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+Path("build/generated").mkdir(parents=True, exist_ok=True)
+a=json.loads(Path('experiments/results/exp1-grouped-holdout.json').read_text())
+names=dict(all_cb='Все — ЦБ',tfidf_lr='TF-IDF + LR',encoder_lr='Энкодер + LR',llm_zero='LLM zero-shot',llm_few='LLM few-shot',llm_verify='LLM-проверка',cascade='Каскад',hybrid='Гибрид',cascade_first_stage='Первый этап каскада',cascade_verify_all='Проверка всех обращений')
+def f(v): return '—' if v is None else f'{v:.3f}'.replace('.',',')
+def table(head,rows):return '\n'.join('| '+' | '.join(row)+' |' for row in [head,['---']*len(head),*rows])
+rows=[]
+for k,v in a['methods'].items():
+ m=v['metrics']; rows.append([names[k],f(m['fbeta'][0]),'–'.join(map(f,m['fbeta'][1:])),f(m['precision'][0]),f(m['recall'][0])])
+parts=['Таблица 1.1 — Качество бинарной классификации на отложенной выборке',table(['Метод','F₀․₅','95%-й интервал','Точность','Полнота'],rows)]
+rows=[]
+for k,v in a['confirmatory_pairs'].items():
+ x,y=k.split(' vs '); d=v['fbeta_difference_ci']
+ rows.append([f'{names[x]} / {names[y]}',f(d[0]),f'[{f(d[1])}; {f(d[2])}]',f(v['holm']['adjusted_pvalue'])])
+parts+=['Таблица 1.2 — Парные разности F₀․₅ и скорректированные p-значения',table(['Пара','Разность','95%-й интервал','p Холма'],rows)]
+rows=[]
+for k,vs in a['three_outcomes'].items():
+ for v in vs:
+  rows.append([names[k],f(v['x'])+'/'+f(v['y_max']),str(v['counts']['keep']),str(v['counts']['cut']),str(v['counts']['review']),f(v['precision_keep']),f(v['cb_share_cut'])])
+parts+=['Таблица 1.3 — Исследовательские сценарии трёх исходов',table(['Метод','X/Y','Оставить','Отсечь','Проверить','Точн.','Доля ЦБ'],rows)]
+parts+=['В таблице 1.3 приведены числа обращений по ветвям. Прочерк означает, что соответствующая ветвь пуста.']
+Path('build/generated/exp1-exp3-tables.md').write_text('\n\n'.join(parts)+'\n')
+fig, ax=plt.subplots(figsize=(7,4.2),layout='constrained')
+for i,(k,v) in enumerate(sorted(a['methods'].items(),key=lambda item:item[1]['metrics']['fbeta'][0])):
+ p,l,h=v['metrics']['fbeta'];ax.errorbar(p,i,xerr=[[p-l],[h-p]],fmt='o',color='#173e54',capsize=3);ax.text(.70,i,names[k],ha='right',va='center')
+ax.set(xlabel='F₀․₅ и 95%-й групповой бутстреп-интервал',yticks=[],xlim=(.69,.96));ax.grid(axis='x',alpha=.25)
+fig.savefig('build/generated/exp1-fbeta.png',dpi=300)
