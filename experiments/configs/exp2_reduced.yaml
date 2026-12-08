@@ -13,6 +13,10 @@ beta: 0.5
 methods: [all_cb, tfidf_lr, encoder_lr]
 protocol: experiments/configs/protocol.yaml
 protocol_version: 2026-12-08.curve-reduced.1
+# The two registry revisions share the fixed LR settings and CV declaration.
+base_protocol_versions:
+- 2026-11-20.grouped-votes.1
+- 2026-12-06.grouped-votes.2
 curve_candidates:
   tfidf_lr:
   - {C: 1.0, class_weight: null}

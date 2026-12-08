@@ -84,3 +84,18 @@ def test_reduced_curve_saves_paired_dev_selection(tmp_path):
                    for row in curves[name])
     assert not list(tmp_path.rglob('holdout*'))
     assert not list(tmp_path.rglob('*.log'))
+
+
+def test_reduced_curve_rejects_an_undeclared_base_version(tmp_path, capsys):
+    protocol = yaml.safe_load((CONFIG.parent / 'protocol.yaml').read_text())
+    protocol['protocol_version'] = 'unlisted'
+    base = tmp_path / 'base.yaml'
+    base.write_text(yaml.safe_dump(protocol))
+    config = yaml.safe_load(REDUCED_CONFIG.read_text())
+    config['protocol'] = str(base)
+    profile = tmp_path / 'profile.yaml'
+    profile.write_text(yaml.safe_dump(config))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(['curve', str(profile), '--data', 'synthetic', '--fake', '--plan'])
+    assert exc.value.code == 2
+    assert 'ConfigError' in capsys.readouterr().err

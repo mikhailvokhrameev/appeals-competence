@@ -118,7 +118,7 @@ def evaluate_learning_curves(prepared_curves, *, protocol, probe_context=None, b
     """Admit every method and prefix together before fitting the first model."""
     from collections import Counter
     from appeals.experiments.budget import (
-        METRICS, build_execution_graph, stage_graph, stage_request_context, summarize_budget, validate_budget,
+        METRICS, stage_graph, stage_request_context, summarize_budget, validate_budget,
     )
     from appeals.experiments.execution import BudgetError, index_graph
     prepared_curves = list(prepared_curves)
@@ -154,14 +154,13 @@ def evaluate_learning_curves(prepared_curves, *, protocol, probe_context=None, b
         folds = [dict(inner_folds=inner, train_idx=range(len(subset)), val_idx=range(len(val)))
                  for _, subset, val, inner in prepared.parts if subset is not None]
         name = selection.candidates[0]["method"]
-        if plan:
-            nodes = build_execution_graph({"grids": {name: selection.candidates}}, folds, stage="curve")
-            estimates.update(summarize_budget(nodes))
-            continue
-        nodes = stage_graph(protocol, folds, stage="curve", settings=settings,
-                            grids={name: selection.candidates}, synthetic_auto_scoring=settings.fake_backends, probe_context=probe_context) if folds else []
+        nodes = stage_graph(
+            protocol, folds, stage="curve", settings=settings, grids={name: selection.candidates},
+            synthetic_auto_scoring=settings.fake_backends, probe_context=probe_context, plan=plan,
+        ) if folds else []
         estimates.update(summarize_budget(nodes))
-        work.append((prepared, index_graph(nodes), [n for n in nodes if n['operation'] == 'outer_selection']))
+        if not plan:
+            work.append((prepared, index_graph(nodes), [n for n in nodes if n['operation'] == 'outer_selection']))
     if plan:
         return dict(estimates)
     limits = protocol.get('synthetic_budget' if settings.fake_backends else 'stage_limits', {}).get('curve')

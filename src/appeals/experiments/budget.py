@@ -104,7 +104,7 @@ def check_transport_attempt(*, live, attempt):
     charge_network_attempt(attempt)
 
 
-def stage_graph(protocol, folds, *, stage, settings, probe_context=None, **inputs):
+def stage_graph(protocol, folds, *, stage, settings, probe_context=None, plan=False, **inputs):
     probe_context = probe_context or _verified_context.get()
     limits = protocol.get("synthetic_budget" if settings.fake_backends else "stage_limits", {}).get(stage)
     maximum = protocol.get("search", {}).get("budget", {}).get("max_input_tokens_per_call")
@@ -125,6 +125,8 @@ def stage_graph(protocol, folds, *, stage, settings, probe_context=None, **input
         if any(n["logical_calls_bound"] and n["tokens_bound"] != n["logical_calls_bound"] * (maximum + 64)
                for n in nodes):
             raise BudgetError("inconsistent token budget")
+        if plan:
+            return nodes
         estimate = summarize_budget(nodes)
         validate_budget(estimate, limits)
         if not settings.fake_backends:

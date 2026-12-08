@@ -515,6 +515,8 @@ def _run(args: argparse.Namespace) -> None:
         _fail("подделки (--fake, APPEALS_FAKE_BACKENDS) допустимы только с --data synthetic: на настоящих данных "
               "они израсходовали бы отложенную выборку")
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    if "curve_candidates" in cfg:
+        raise ConfigError("для этого профиля используйте команду curve")
     if cfg.get("execution_admitted") is False and not synthetic:
         raise ConfigError("research protocol requires author confirmation before real execution")
     if cfg.get("protocol") and not synthetic:

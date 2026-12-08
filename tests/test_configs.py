@@ -7,7 +7,7 @@ from appeals import cli
 
 CONFIGS = sorted((Path(__file__).resolve().parents[1] / "experiments" / "configs").glob("*.yaml"))
 # Вспомогательные документы: словарь и протокол, не конфиги CLI run.
-NOT_EXPERIMENTS = {"keywords_lexicon.yaml", "protocol.yaml", "exp1.yaml", "exp1_base.yaml", "exp1_llm.yaml", "exp2.yaml"}
+NOT_EXPERIMENTS = {"keywords_lexicon.yaml", "protocol.yaml", "exp1.yaml", "exp1_base.yaml", "exp1_llm.yaml", "exp2.yaml", "exp2_reduced.yaml"}
 
 
 @pytest.fixture(autouse=True)

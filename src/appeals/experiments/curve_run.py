@@ -62,6 +62,8 @@ def execute(config_path: Path, settings, *, synthetic: bool, probe_context_path:
     cfg = yaml.safe_load(config_path.read_text(encoding='utf-8'))
     protocol = yaml.safe_load(Path(cfg['protocol']).read_text(encoding='utf-8'))
     if 'curve_candidates' in cfg:
+        if protocol.get('protocol_version') not in cfg['base_protocol_versions']:
+            raise ConfigError('версия общего протокола не предусмотрена профилем кривой')
         overrides = cfg['curve_candidates']
         lr_methods = {'tfidf_lr', 'encoder_lr'}
         if set(overrides) != lr_methods or not lr_methods <= set(cfg['methods']):
@@ -75,7 +77,7 @@ def execute(config_path: Path, settings, *, synthetic: bool, probe_context_path:
         raise ValueError('curve planning does not use a probe context')
     if not synthetic and not plan and (cfg.get('execution_admitted') is not True or
                           protocol.get('execution_admitted') is not True):
-        raise ValueError('research protocol requires author admission')
+        raise ConfigError('для реального прогона кривой требуется допуск автора')
     probe_context = None
     if probe_context_path is not None:
         from appeals.models.llm.preflight import load_research_context
@@ -111,6 +113,11 @@ def execute(config_path: Path, settings, *, synthetic: bool, probe_context_path:
     path = settings.data_dir / 'runs' / run_name / 'learning_curve.json'
     if not plan and path.exists():
         raise ValueError('learning curve result already exists')
+    def progress(message: str) -> None:
+        print(message, file=sys.stderr, flush=True)
+
+    if not plan:
+        progress('Подготовка данных и проверка фолдов')
     grids = [declared_candidates(name, protocol) for name in names]
     if synthetic and settings.fake_backends:
         grids = cli._synthetic_artifacts(grids)
@@ -118,7 +125,7 @@ def execute(config_path: Path, settings, *, synthetic: bool, probe_context_path:
     digest = data_hash(df)
     split_path = settings.data_dir / 'splits' / f'{split_name}.json'
     if not synthetic and not split_path.is_file():
-        raise ValueError('existing experiment 1 split required')
+        raise ConfigError('для кривой требуется сохранённое разбиение эксперимента 1')
     split = cli._split(cfg, df, None if synthetic and plan else split_path, digest,
                        create=synthetic)
     dev = df.set_index(df['id'].astype(str), drop=False).loc[split.dev_ids].copy()
@@ -135,9 +142,6 @@ def execute(config_path: Path, settings, *, synthetic: bool, probe_context_path:
         raise
     if plan:
         return evaluate_learning_curves(prepared, protocol=protocol, beta=beta, plan=True)
-
-    def progress(message: str) -> None:
-        print(message, file=sys.stderr, flush=True)
 
     progress('Подготовка расчёта кривой обучения')
     runtime = runtime_identity()
