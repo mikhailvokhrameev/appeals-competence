@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from time import monotonic
@@ -101,8 +102,10 @@ class ExploratoryClient:
             return LLMReply(None, None, usage["prompt_tokens"] or 0, usage["completion_tokens"] or 0,
                             failed=True, seconds=elapsed, rejected=True, network_attempts=1,
                             rejected_status=error.status_code)
-        except (Exception, KeyboardInterrupt):
-            self.record(attempt=attempt, status="no_response", seconds=monotonic() - start)
+        except (Exception, KeyboardInterrupt) as error:
+            self.record(attempt=attempt, status="no_response", seconds=monotonic() - start,
+                        error_type=type(error).__name__,
+                        cause_type=type(error.__cause__).__name__ if error.__cause__ else None)
             raise
         elapsed = monotonic() - start
         usage = self.record_usage(getattr(response, "usage", None))
@@ -160,7 +163,7 @@ def prepare_dev(args, output):
     return frame.set_index(ids).loc[split.dev_ids], split.fingerprint(), settings
 
 
-def summarize(labels, scores):
+def summarize(labels, scores, *, compute_ap=True):
     valid = np.isfinite(scores)
     y, p = labels[valid], scores[valid]
     metrics = binary_metrics(y, p >= THRESHOLD, beta=BETA) if len(y) else None
@@ -174,17 +177,67 @@ def summarize(labels, scores):
         "rejected": int((~valid).sum()),
         "coverage": float(valid.mean()),
         "metrics_on_scored": metrics,
-        "average_precision_on_scored": average_precision(y, p) if len(np.unique(y)) == 2 else None,
+        "average_precision_on_scored": average_precision(y, p) if compute_ap and len(np.unique(y)) == 2 else None,
     }
 
 
-def run(args, output, frame, split_fingerprint, settings):
+def resume_state(args, frame, fingerprint):
+    if args.resume_from is None:
+        return None
+    prior = json.loads(args.resume_from.read_text(encoding="utf-8"))
+    expected = {
+        "status": "incomplete", "scope": "exploratory_dev_only", "data": "real",
+        "method": "llm_zero", "split_fingerprint": fingerprint, "planned_records": len(frame),
+        "max_input_bytes": args.max_input_bytes, "verified_token_context": False,
+        "temperature": TEMPERATURE, "threshold": THRESHOLD, "beta": BETA,
+    }
+    if any(prior.get(key) != value for key, value in expected.items()):
+        raise ValueError("частичный отчёт не соответствует параметрам прогона")
+    # Use the same public prompt contract as the execution, without opening a transport.
+    prompt = build_prompt(SyntheticCompletions()).frozen_state()
+    if prior.get("prompt") != prompt:
+        raise ValueError("промпт частичного отчёта изменился")
+    finished, rejected = prior["evaluated_records"], prior["rejected"]
+    if type(finished) is not int or type(rejected) is not int or not 0 <= rejected <= finished < len(frame):
+        raise ValueError("некорректное число обработанных записей в частичном отчёте")
+    evaluated = prior["metrics_on_scored"]
+    counts = evaluated["confusion_counts"] if evaluated is not None else dict.fromkeys(("tp", "fp", "fn", "tn"), 0)
+    if (set(counts) != {"tp", "fp", "fn", "tn"}
+            or any(type(value) is not int or value < 0 for value in counts.values())
+            or sum(counts.values()) != finished - rejected
+            or prior.get("scored") != finished - rejected):
+        raise ValueError("матрица ошибок частичного отчёта не согласована со счётчиками")
+    return prior
+
+
+def build_prompt(client):
+    return LLMPrompt(client, REPO_ROOT / "experiments/prompts/classify_v1.md",
+                     scoring_mode="votes", n_runs=VOTES, temperature=TEMPERATURE,
+                     max_tokens=MAX_OUTPUT_TOKENS)
+
+
+def combine_results(prior, scores, labels):
+    # Prior scores are unavailable, but the four confusion cells are sufficient for F-beta.
+    metrics = prior["metrics_on_scored"]
+    counts = metrics["confusion_counts"] if metrics else dict.fromkeys(("tp", "fp", "fn", "tn"), 0)
+    historic_labels = np.repeat([1, 0, 1, 0], [counts[k] for k in ("tp", "fp", "fn", "tn")])
+    historic_scores = np.repeat([1., 1., 0., 0.], [counts[k] for k in ("tp", "fp", "fn", "tn")])
+    historic_scores = np.append(historic_scores, np.full(prior["rejected"], np.nan))
+    historic_labels = np.append(historic_labels, np.zeros(prior["rejected"], dtype=int))
+    combined = summarize(np.concatenate((historic_labels, labels)), np.concatenate((historic_scores, scores)),
+                         compute_ap=False)
+    return combined
+
+
+def run(args, output, frame, split_fingerprint, settings, prior=None):
+    offset = prior["evaluated_records"] if prior else 0
+    remaining = frame.iloc[offset:]
     if args.synthetic:
         connection = nullcontext(None)
         model_id = None
     else:
         url, key, model_id = settings.require_llm()
-        connection = OpenAI(base_url=url, api_key=key, timeout=TIMEOUT_SECONDS, max_retries=0,
+        connection = OpenAI(base_url=url, api_key=key, timeout=args.timeout_seconds, max_retries=0,
                             http_client=DefaultHttpxClient(follow_redirects=False))
 
     report = {
@@ -195,12 +248,16 @@ def run(args, output, frame, split_fingerprint, settings):
         "split_fingerprint": split_fingerprint,
         "planned_records": len(frame),
         "max_attempts": args.max_attempts,
+        "timeout_seconds": args.timeout_seconds,
         "max_input_bytes": args.max_input_bytes,
         "verified_token_context": False,
         "temperature": TEMPERATURE,
         "threshold": THRESHOLD,
         "beta": BETA,
     }
+    if prior:
+        report["resumed_from_records"] = offset
+        report["prior_attempts"] = prior["attempts"] + prior.get("prior_attempts", 0)
     scores = []
     previous_log_level = logging.root.manager.disable
     logging.disable(max(previous_log_level, logging.CRITICAL))
@@ -208,14 +265,12 @@ def run(args, output, frame, split_fingerprint, settings):
         with connection as sdk, (output / "requests.jsonl").open("x", encoding="utf-8") as journal:
             completions = sdk.chat.completions if sdk is not None else SyntheticCompletions()
             client = ExploratoryClient(completions, model_id, journal, args.max_attempts, args.max_input_bytes)
-            method = LLMPrompt(client, REPO_ROOT / "experiments/prompts/classify_v1.md",
-                               scoring_mode="votes", n_runs=VOTES, temperature=TEMPERATURE,
-                               max_tokens=MAX_OUTPUT_TOKENS)
+            method = build_prompt(client)
             report["prompt"] = method.frozen_state()
             try:
-                for text in frame["text"]:
+                for text in remaining["text"]:
                     scores.append(method.score(text))
-                report["status"] = "ok" if np.isfinite(scores).any() else "no_valid_scores"
+                report["status"] = "ok" if np.isfinite(scores).any() or (prior and prior["scored"]) else "no_valid_scores"
             finally:
                 report.update(
                     attempts=client.attempts,
@@ -230,9 +285,12 @@ def run(args, output, frame, split_fingerprint, settings):
                 )
     finally:
         logging.disable(previous_log_level)
-        report["evaluated_records"] = len(scores)
-        if scores:
-            report.update(summarize(frame["label"].to_numpy()[:len(scores)], np.asarray(scores)))
+        report["evaluated_records"] = offset + len(scores)
+        labels = remaining["label"].to_numpy()[:len(scores)]
+        if prior:
+            report.update(combine_results(prior, np.asarray(scores), labels))
+        elif scores:
+            report.update(summarize(labels, np.asarray(scores)))
         (output / "summary.json").write_text(
             json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8",
         )
@@ -247,9 +305,13 @@ def main():
     mode.add_argument("--admit-real", action="store_true", help="подтвердить отдельный допуск разведочного dev")
     parser.add_argument("--config", type=Path, help="приватный exp1_base.yaml с использованной выгрузкой")
     parser.add_argument("--out", type=Path, help="новый защищённый каталог вне репозитория")
+    parser.add_argument("--resume-from", type=Path, help="summary.json неполного реального прогона")
+    parser.add_argument("--timeout-seconds", type=positive_int, default=TIMEOUT_SECONDS)
     parser.add_argument("--max-attempts", type=positive_int)
     parser.add_argument("--max-input-bytes", type=positive_int, help="предел UTF-8 содержимого сообщений")
     args = parser.parse_args()
+    if args.resume_from is not None and not args.admit_real:
+        parser.error("--resume-from допустим только с --admit-real")
     output = args.out.resolve() if args.out else None
     if not args.plan:
         if output is None or args.max_attempts is None or args.max_input_bytes is None:
@@ -260,8 +322,10 @@ def main():
         if args.synthetic:
             output.mkdir(mode=0o700)
         frame, fingerprint, settings = prepare_dev(args, output)
-        planned = len(frame) * VOTES
-        print(f"dev: {len(frame)} записей; максимум {planned} сетевых попыток (без повторов)")
+        prior = resume_state(args, frame, fingerprint)
+        remaining = len(frame) - (prior["evaluated_records"] if prior else 0)
+        planned = remaining * VOTES
+        print(f"dev: {remaining} записей к обработке; максимум {planned} сетевых попыток (без повторов)")
         if args.plan:
             return 0
         if planned > args.max_attempts:
@@ -269,12 +333,16 @@ def main():
         if args.admit_real:
             settings.require_llm()
             output.mkdir(mode=0o700)
-        status = run(args, output, frame, fingerprint, settings)
+        status = run(args, output, frame, fingerprint, settings, prior)
     except KeyboardInterrupt:
         print("Прогон прерван. Сохраните имеющийся журнал и не запускайте повтор автоматически.")
         return 2
-    except Exception:
-        print("Прогон остановлен. Проверьте конфиг, разбиение, доступ к API и журнал попыток.")
+    except Exception as error:
+        print(f"Прогон остановлен: {type(error).__name__}.", file=sys.stderr)
+        if error.__cause__ is not None:
+            print(f"Класс причины: {type(error.__cause__).__name__}.", file=sys.stderr)
+        if isinstance(error, APIStatusError):
+            print(f"HTTP-статус: {error.status_code}.", file=sys.stderr)
         return 2
     print(f"Разведочный dev: {status}. Отчёт в summary.json.")
     return 0 if status == "ok" else 2

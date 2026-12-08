@@ -22,6 +22,8 @@ class CostLog:
     cache_hits: int = 0
     retry_wait_seconds: float = 0.0
     historical_seconds: float = 0.0
+    calls_with_prompt_tokens: int = 0
+    calls_with_completion_tokens: int = 0
 
     def add(self, other: CostLog) -> CostLog:
         """Прибавить `other` на месте; возвращает self."""

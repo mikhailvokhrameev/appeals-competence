@@ -271,7 +271,6 @@ class GroupedSelectionProtocol:
                 results.append(run_dev(spec, train, split, self.settings, self.beta, freeze_final=False))
         winner = planned("select", "select", len(train), min, results,
                          key=lambda r: (-r.dev_metrics['fbeta'], r.cost.llm_calls,
-                                        r.cost.tokens_in+r.cost.tokens_out,
                                         json.dumps(r.selected_spec, sort_keys=True, ensure_ascii=False, default=str)))
         branch = candidate_path(winner.selected_spec, winner=True)
         model = train_model(branch + '/refit', winner.selected_spec, self.settings, _part(_indexed(train, split),split.dev_ids))

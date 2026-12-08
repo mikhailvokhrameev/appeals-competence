@@ -10,7 +10,7 @@ split:
   n_repeats: 1
   seed: 20261022
 beta: 0.5
-methods: [all_cb, tfidf_lr, encoder_lr, llm_zero, llm_few]
+methods: [all_cb, tfidf_lr, encoder_lr]
 protocol: experiments/configs/protocol.yaml
-protocol_version: 2026-11-20.grouped-votes.1
+protocol_version: 2026-12-06.grouped-votes.2
 execution_admitted: false

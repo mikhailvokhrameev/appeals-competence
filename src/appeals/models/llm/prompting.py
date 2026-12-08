@@ -101,15 +101,23 @@ class LLMPrompt:
 
     def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame) -> LLMPrompt:
         """Выбрать `k_shot` примеров поровну по классам (нечётное — лишний «ЦБ»); больше ничего."""
-        self.examples = []
         if self.k_shot == 0:
+            self.examples = []
             return self
         labels = np.asarray(labels).astype(int)
+        class_examples = [
+            (cls, np.flatnonzero(labels == cls), need)
+            for cls, need in ((1, (self.k_shot + 1) // 2), (0, self.k_shot // 2))
+        ]
+        for cls, indices, need in class_examples:
+            if len(indices) < need:
+                raise ValueError(
+                    f"k_shot={self.k_shot} requires {need} examples of class {cls}, found {len(indices)}"
+                )
         rng = np.random.default_rng(self.seed)
         picked: list[int] = []
-        for cls, need in ((1, (self.k_shot + 1) // 2), (0, self.k_shot // 2)):
-            idx = np.flatnonzero(labels == cls)
-            picked.extend(rng.choice(idx, size=min(need, len(idx)), replace=False).tolist())
+        for _, indices, need in class_examples:
+            picked.extend(rng.choice(indices, size=need, replace=False).tolist())
         picked = [picked[i] for i in rng.permutation(len(picked))]  # классы вперемешку
         self.examples = [(texts[i], int(labels[i])) for i in picked]
         return self
@@ -138,6 +146,8 @@ class LLMPrompt:
         self.cost.llm_calls += 1
         self.cost.tokens_in += reply.tokens_in
         self.cost.tokens_out += reply.tokens_out
+        self.cost.calls_with_prompt_tokens += int(reply.prompt_tokens is not None)
+        self.cost.calls_with_completion_tokens += int(reply.completion_tokens is not None)
         self.cost.seconds += 0.0 if reply.cached else reply.seconds
         self.cost.historical_seconds += reply.seconds if reply.cached else 0.0
         self.cost.network_attempts += reply.network_attempts

@@ -54,6 +54,12 @@ class LLMReply:
     network_attempts: int = 0
     retry_wait_seconds: float = 0.0
     rejected_status: int | None = None
+    finish_reason: str | None = None
+    response_chars: int | None = None
+    completion_tokens: int | None = None
+    server_version: str | None = None
+    server_fingerprint: str | None = None
+    prompt_tokens: int | None = None
 
 
 def _failed(rejected: bool = False) -> LLMReply:
@@ -115,12 +121,16 @@ class LLMClient:
         timeout: float = 120,
         transport: Any = None,
         sleep: Any = time.sleep,
+        synthetic_transport: bool = False,
     ) -> None:
         base_url, api_key, self.model = settings.require_llm()
         self._cache_contract = self._implementation_identity()
         self._endpoint = base_url
         self._deployment_version = settings.llm_deployment_version
         self._host = urlsplit(base_url).netloc  # в ключе кэша: та же модель у другого провайдера — другие ответы
+        if synthetic_transport and transport is None:
+            raise ValueError("synthetic transport must be supplied explicitly")
+        self._live_transport = not synthetic_transport
         if transport is None:
             import openai
 
@@ -168,7 +178,9 @@ class LLMClient:
         """Ответ транспорта; None после исчерпания повторов; `_Rejected` — отказ 4xx без повторов."""
         self._attempts = 0
         self._retry_wait = 0.0
+        from appeals.experiments.budget import check_transport_attempt
         for attempt in range(self.max_retries + 1):
+            check_transport_attempt(live=self._live_transport, attempt=attempt + 1)
             self._attempts += 1
             try:
                 return self.transport.create(**kwargs)
@@ -193,13 +205,22 @@ class LLMClient:
         run: int = 0,
         logprobs: bool = True,
         max_tokens: int = DEFAULT_MAX_TOKENS,
+        probe: bool = False,
     ) -> LLMReply:
+        from appeals.experiments.budget import check_request_context, check_transport_identity, require_probe_admission
+        if probe:
+            require_probe_admission(live=self._live_transport)
+        check_transport_identity(live=self._live_transport)
+        check_request_context(messages, max_tokens)
         key = self._key(messages, temperature, run, logprobs, max_tokens)
-        row = self._db.execute(
-            "SELECT text, p_yes, tokens_in, tokens_out, seconds FROM replies WHERE key = ?", (key,)
-        ).fetchone()
-        if row is not None:
-            return LLMReply(row[0], row[1], row[2], row[3], failed=False, cached=True, seconds=row[4])
+        if not probe:
+            row = self._db.execute(
+                "SELECT text, p_yes, tokens_in, tokens_out, seconds FROM replies WHERE key = ?", (key,)
+            ).fetchone()
+            if row is not None:
+                return LLMReply(row[0], row[1], row[2] or 0, row[3] or 0,
+                                failed=False, cached=True, seconds=row[4],
+                                prompt_tokens=row[2], completion_tokens=row[3])
         kwargs: dict = {"model": self.model, "messages": messages, "temperature": temperature,
                         "max_tokens": max_tokens}
         if logprobs:
@@ -235,11 +256,21 @@ class LLMClient:
         reply.retry_wait_seconds = self._retry_wait
         try:
             usage = getattr(response, "usage", None)
-            reply.tokens_in = getattr(usage, "prompt_tokens", 0) or 0
-            reply.tokens_out = getattr(usage, "completion_tokens", 0) or 0
+            prompt_tokens = getattr(usage, "prompt_tokens", None)
+            completion_tokens = getattr(usage, "completion_tokens", None)
+            if type(prompt_tokens) is int and prompt_tokens >= 0:
+                reply.prompt_tokens = prompt_tokens
+                reply.tokens_in = prompt_tokens
+            if type(completion_tokens) is int and completion_tokens >= 0:
+                reply.completion_tokens = completion_tokens
+                reply.tokens_out = completion_tokens
+            reply.server_version = getattr(response, "deployment_version", None)
+            reply.server_fingerprint = getattr(response, "system_fingerprint", None)
             choice = response.choices[0]
+            reply.finish_reason = getattr(choice, "finish_reason", None)
             text = choice.message.content
-            if choice.finish_reason != "stop" or not isinstance(text, str):
+            reply.response_chars = len(text) if isinstance(text, str) else None
+            if reply.finish_reason != "stop" or not isinstance(text, str):
                 return reply
         except (AttributeError, IndexError, TypeError):
             return reply
@@ -248,11 +279,14 @@ class LLMClient:
             raise
         reply.text = text
         reply.failed = False
+        # Technical diagnostics require a fresh response and never populate the scoring cache.
+        if probe:
+            return reply
         # top-k does not guarantee full label scoring; p_yes stays unknown.
         try:
             self._db.execute(
                 "INSERT OR REPLACE INTO replies VALUES (?, ?, ?, ?, ?, ?)",
-                (key, reply.text, reply.p_yes, reply.tokens_in, reply.tokens_out, seconds),
+                (key, reply.text, reply.p_yes, reply.prompt_tokens, reply.completion_tokens, seconds),
             )
             self._db.commit()
         except Exception as exc:
@@ -268,6 +302,8 @@ class LLMClient:
         отвергается. Прочая упавшая проба — `LLMUnavailableError`, а не False: иначе временный сбой
         молча переключил бы оценку с logprobs на голоса.
         """
+        from appeals.experiments.budget import require_probe_admission
+        require_probe_admission(live=self._live_transport)
         key = self._key(PROBE_MESSAGES, 0., 0, True, DEFAULT_MAX_TOKENS)
         row = self._db.execute('SELECT supported, status FROM capabilities WHERE key = ?', (key,)).fetchone()
         if row is not None:
@@ -326,6 +362,8 @@ class FakeLLM:
         logprobs: bool = True,
         max_tokens: int = DEFAULT_MAX_TOKENS,
     ) -> LLMReply:
+        from appeals.experiments.budget import check_request_context
+        check_request_context(messages, max_tokens)
         self.calls += 1
         self.seen.append(messages)
         if self.fail_every and self.calls % self.fail_every == 0:
@@ -338,7 +376,8 @@ class FakeLLM:
         p_yes = None
         if self.logprobs and logprobs:
             p_yes = {1: 0.9, 0: 0.1}.get(parse_yes_no(text))
-        return LLMReply(text, p_yes, len(content.split()), 1, failed=False)
+        return LLMReply(text, p_yes, len(content.split()), 1, failed=False,
+                        prompt_tokens=len(content.split()), completion_tokens=1)
 
     def supports_logprobs(self) -> bool:
         return self.logprobs

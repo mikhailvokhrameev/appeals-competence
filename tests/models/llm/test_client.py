@@ -52,7 +52,7 @@ def llm_settings(settings):
 
 def make(llm_settings, tmp_path, transport, **kw):
     kw.setdefault("backoff", 0)
-    return LLMClient(llm_settings, cache_path=tmp_path / "c.sqlite", transport=transport, **kw)
+    return LLMClient(llm_settings, cache_path=tmp_path / "c.sqlite", transport=transport, synthetic_transport=True, **kw)
 
 
 def test_cache_hit_skips_second_call(llm_settings, tmp_path):
@@ -64,6 +64,18 @@ def test_cache_hit_skips_second_call(llm_settings, tmp_path):
     assert (first.cached, second.cached) == (False, True)
     assert second.text == first.text and second.tokens_in == 7 and second.tokens_out == 1
     assert second.seconds == first.seconds
+
+
+def test_cache_preserves_missing_usage_and_measured_zero(llm_settings, tmp_path):
+    transport = Transport(response(tin=None, tout=0))
+    client = make(llm_settings, tmp_path, transport)
+    first = client.complete(MSGS, temperature=0)
+    cached = client.complete(MSGS, temperature=0)
+    assert cached.cached and transport.calls == 1
+    for reply in (first, cached):
+        assert reply.prompt_tokens is None
+        assert reply.completion_tokens == 0
+        assert reply.tokens_in == reply.tokens_out == 0
 
 
 def test_cache_persists_between_clients(llm_settings, tmp_path):

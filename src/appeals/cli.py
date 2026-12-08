@@ -237,23 +237,47 @@ def _research_budget(protocol, folds, *, stage, settings, **inputs):
     return stage_graph(protocol, folds, stage=stage, settings=settings, **inputs)
 
 
-def _prepare_research_dev(cfg, df, split, settings, *, probe_context=None):
+def _research_dev_schedule(cfg, df, split, settings):
     from appeals.eval.selection import declared_candidates
     from appeals.experiments.nested_cv import build_nested_folds, validate_research_graph
+
     protocol = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
     if cfg.get("protocol_version") != protocol.get("protocol_version"):
         raise ConfigError("research protocol version mismatch")
     grids = {spec["method"]: declared_candidates(spec["method"], protocol) for spec in cfg["methods"]}
     if settings.fake_backends and cfg.get("data_source") == "synthetic":
         grids = _synthetic_artifacts(grids)
+    folds = build_nested_folds(df, seed=split.seed)
+    validate_research_graph(df, folds, grids.values(), split)
+    return protocol, folds, dict(grids=grids, final_folds=split.folds, n_dev=len(df))
+
+
+def _prepare_research_dev(cfg, df, split, settings, *, probe_context=None):
     try:
-        folds = build_nested_folds(df, seed=split.seed)
-        validate_research_graph(df, folds, grids.values(), split)
-        graph = _research_budget(protocol, folds, stage="dev", settings=settings, grids=grids,
-                                 final_folds=split.folds, n_dev=len(df), probe_context=probe_context)
+        protocol, folds, schedule = _research_dev_schedule(cfg, df, split, settings)
+        graph = _research_budget(protocol, folds, stage="dev", settings=settings,
+                                 probe_context=probe_context, **schedule)
     except ValueError as err:
         raise ConfigError(f"research dev preflight: {err}") from err
     return folds, graph
+
+
+def _plan_research_dev(cfg, df, split, settings, outer_repeats):
+    from appeals.experiments.budget import build_execution_graph, summarize_budget
+
+    try:
+        protocol, folds, schedule = _research_dev_schedule(cfg, df, split, settings)
+        schedule["max_input_tokens_per_call"] = protocol["search"]["budget"]["max_input_tokens_per_call"]
+        planned_folds = [fold for fold in folds if fold["repeat"] < max(1, outer_repeats)]
+        graph = build_execution_graph(schedule, planned_folds, stage="dev")
+        if outer_repeats == 0:
+            graph = [node for node in graph if node["key"].split("/", 3)[2] == "freeze"]
+    except ValueError as err:
+        raise ConfigError(f"research dev preflight: {err}") from err
+    estimate = summarize_budget(graph)
+    print(json.dumps({"dev_records": len(df), "outer_repeats": outer_repeats,
+                      **{key: count for key, count in estimate.items() if key != "tokens"}},
+                     ensure_ascii=False))
 
 
 def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, *,
@@ -517,6 +541,20 @@ def _run(args: argparse.Namespace) -> None:
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
     if "curve_candidates" in cfg:
         raise ConfigError("для этого профиля используйте команду curve")
+    outer_repeats = getattr(args, "plan_outer_repeats", None)
+    if outer_repeats is not None and args.stage != "plan":
+        raise ConfigError("--plan-outer-repeats is only available with --stage plan")
+    if args.stage == "plan":
+        if not cfg.get("selection_space") or args.methods or args.force or args.dev_sources or args.probe_context:
+            raise ConfigError("--stage plan requires a complete research config and no execution flags")
+        cfg["data_source"] = "synthetic" if synthetic else "real"
+        df = _load_data(cfg, settings, synthetic)
+        split_path = settings.data_dir / "splits" / f"{_split_name(cfg)}.json"
+        split = _split(cfg, df, None if synthetic else split_path, data_hash(df), create=synthetic)
+        dev_frame = df.set_index(df["id"].astype(str), drop=False).loc[split.dev_ids].copy()
+        dev_frame["group"] = dev_frame.index.map(split.groups)
+        _plan_research_dev(cfg, dev_frame, split, settings, 3 if outer_repeats is None else outer_repeats)
+        return
     if cfg.get("execution_admitted") is False and not synthetic:
         raise ConfigError("research protocol requires author confirmation before real execution")
     if cfg.get("protocol") and not synthetic:
@@ -889,7 +927,9 @@ def main(argv: list[str] | None = None) -> int:
                        help="приватный YAML с tokenizer_path, tokenizer_fingerprint и context_window")
     p_run = sub.add_parser("run", help="прогнать методы из конфига")
     p_run.add_argument("config", help="YAML-конфиг эксперимента")
-    p_run.add_argument("--stage", choices=["dev", "policies", "holdout"], required=True)
+    p_run.add_argument("--stage", choices=["plan", "dev", "policies", "holdout"], required=True)
+    p_run.add_argument("--plan-outer-repeats", type=int, choices=range(4),
+                       help="в расчёте плана: 0 — только итоговый подбор на dev, по умолчанию 3 повтора")
     p_run.add_argument("--force", action="store_true",
                        help="повторно оценить отложенную выборку (пишется в overrides.log; агрегаты — в holdout-N/)")
     p_run.add_argument("--results-dir", "--out", dest="results_dir",

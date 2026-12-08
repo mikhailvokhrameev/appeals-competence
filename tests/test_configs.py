@@ -6,8 +6,19 @@ import pytest
 from appeals import cli
 
 CONFIGS = sorted((Path(__file__).resolve().parents[1] / "experiments" / "configs").glob("*.yaml"))
-# Вспомогательные документы: словарь и протокол, не конфиги CLI run.
-NOT_EXPERIMENTS = {"keywords_lexicon.yaml", "protocol.yaml", "exp1.yaml", "exp1_base.yaml", "exp1_llm.yaml", "exp2.yaml", "exp2_reduced.yaml"}
+# Словарь, протокол и профили отдельных скриптов не передаются в CLI run.
+# Исследовательские конфиги проверяются отдельными тестами.
+NOT_EXPERIMENTS = {
+    "keywords_lexicon.yaml",
+    "protocol.yaml",
+    "exp1.yaml",
+    "exp1_base.yaml",
+    "exp1_llm.yaml",
+    "exp1_grouped_api.yaml",
+    "exp1_grouped_three_outcomes.yaml",
+    "exp2.yaml",
+    "exp2_reduced.yaml",
+}
 
 
 @pytest.fixture(autouse=True)

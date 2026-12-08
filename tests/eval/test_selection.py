@@ -77,6 +77,26 @@ def test_selection_quality_precedes_cost(sample_df, sample_split, settings):
     assert selected.selected_spec['good'] is True
 
 
+def test_selection_uses_canonical_order_when_quality_and_calls_tie(sample_df, sample_split, settings):
+    from appeals.eval.selection import select_method
+
+    class Candidate(AllCB):
+        def __init__(self, choice, settings=None):
+            super().__init__()
+            self.choice = choice
+
+        def predict_proba(self, texts, meta):
+            self.cost.llm_calls += len(texts)
+            self.cost.tokens_in += 100 * len(texts) if self.choice == 0 else 0
+            return super().predict_proba(texts, meta)
+
+    with registry.override('candidate', Candidate):
+        result = select_method([{'method': 'candidate', 'choice': 1},
+                                {'method': 'candidate', 'choice': 0}],
+                               sample_df, sample_split, settings)
+    assert result.selected_spec['choice'] == 0
+
+
 def test_pooled_oof_threshold_not_median_of_repeat_optima(sample_df, sample_split, settings):
     from appeals.eval.metrics import binary_metrics
     count = 0

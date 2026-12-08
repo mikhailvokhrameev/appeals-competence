@@ -52,6 +52,21 @@ def _refused(capsys, *args, **kwargs):
     return err
 
 
+def test_research_plan_reports_capacity_without_creating_state(env, capsys):
+    data, results = env
+    cfg = yaml.safe_load(SMOKE.with_name("exp1.yaml").read_text())
+    cfg["protocol"] = str(SMOKE.with_name("protocol.yaml"))
+    config = data.parent / "plan.yaml"
+    config.write_text(yaml.safe_dump(cfg))
+    assert _run("plan", results, "--data", "synthetic", "--fake", config=config) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["dev_records"] == 60
+    assert plan["logical_llm_calls"] > 0
+    assert plan["network_attempts"] == 5 * plan["logical_llm_calls"]
+    assert "tokens" not in plan
+    assert not data.exists() and not results.exists()
+
+
 def test_cli_smoke_dev_then_holdout(env, capsys):
     data, results = env
     assert _run("dev", results) == 0

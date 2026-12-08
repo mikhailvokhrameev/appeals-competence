@@ -6,7 +6,7 @@ data:
 split:
   holdout_n_splits: 2
   n_folds: 5
-  n_repeats: 3
+  n_repeats: 1
   seed: 20261022
 beta: 0.5
 beta_robustness: [0.25, 1.0]
@@ -27,10 +27,14 @@ methods:
     cheap: {method: encoder_lr}
     llm: {method: llm_few, k_shot: 4}
 hypotheses:
-  - "Обученные методы превосходят all_cb и keywords по F-бета (β = 0,5)."
-  - "Few-shot повышает F-бета относительно zero-shot; каскад повышает точность ценой полноты и стоимости."
-  - "Гибрид уменьшает число вызовов LLM относительно llm_few при близком F-бета."
-  - "Ранжирование по F-бета устойчиво при β = 0,25 и β = 1 при неизменных порогах dev."
+  - "Различается ли F₀․₅ у пары tfidf_lr и all_cb?"
+  - "Различается ли F₀․₅ у пары encoder_lr и all_cb?"
+  - "Различается ли F₀․₅ у пары encoder_lr и tfidf_lr?"
+  - "Различается ли F₀․₅ у пары llm_few и llm_zero?"
+  - "Различается ли F₀․₅ у пары cascade и первый этап на всех?"
+  - "Различается ли F₀․₅ у пары cascade и проверка на всех?"
+  - "Различается ли F₀․₅ у пары hybrid и encoder_lr?"
+  - "Различается ли F₀․₅ у пары hybrid и llm_few?"
 report:
   figures:
     quality_cost: '1.1'
@@ -39,6 +43,6 @@ report:
     metrics: '1.1'
 
 protocol: experiments/configs/protocol.yaml
-protocol_version: 2026-11-09.16D.proposal2
+protocol_version: 2026-12-06.grouped-votes.2
 execution_admitted: false
 selection_space: protocol.methods

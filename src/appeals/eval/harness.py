@@ -154,7 +154,7 @@ def _stage_shares(counts: dict[str, int]) -> dict[str, float]:
 
 
 def select_band(dev_results: dict[tuple, DevResult]) -> tuple[float, float]:
-    """Legacy band adapter: strict quality, calls, tokens, canonical order.
+    """Legacy band adapter: strict quality, calls, canonical order.
 
     ``tol`` is retained only for callers of the previous interface; quality loss
     is never allowed. Learned policies replace this adapter in Task 16H.
@@ -164,7 +164,6 @@ def select_band(dev_results: dict[tuple, DevResult]) -> tuple[float, float]:
     chosen = min(dev_results, key=lambda band: (
         -dev_results[band].dev_metrics["fbeta"],
         dev_results[band].cost.llm_calls,
-        dev_results[band].cost.tokens_in + dev_results[band].cost.tokens_out,
         _canonical(band)))
     return tuple(map(float, chosen))
 
