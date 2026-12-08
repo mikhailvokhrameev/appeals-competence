@@ -1,6 +1,7 @@
 .superpowers/
 docs/superpowers/
 docs/nir/
+docs/references/
 .env
 data/*
 !data/synthetic-sample/
@@ -17,3 +18,4 @@ experiments/results/smoke/
 **/_state/
 .agents/
 *.md
+!docs/server-preparation.md
