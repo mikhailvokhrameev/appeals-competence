@@ -961,7 +961,7 @@ def separate_research_runs(shipped_research_dev, env):
     configs, source_state = shipped_research_dev
     _, results = env
     state = results / "_state"
-    copytree(source_state / "runs", state / "runs")
+    copytree(source_state, state)
     return configs["exp1"], results, state
 
 
