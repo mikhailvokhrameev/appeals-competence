@@ -213,7 +213,7 @@ def test_cli_checks_every_frozen_artifact_before_any_holdout_prediction(tmp_path
     args = ['run', str(config), '--data', 'synthetic', '--fake', '--out', str(output)]
     assert cli.main(args + ['--stage', 'dev']) == 0
     state = json.loads((output/'_state/runs/smoke/tfidf_lr/dev.json').read_text())
-    (Path(state['final_state']['directory'])/'model.pkl').write_bytes(b'corrupt synthetic artifact')
+    (output/'_state'/state['final_state']['directory']/'model.pkl').write_bytes(b'corrupt synthetic artifact')
     with pytest.raises(SystemExit):
         cli.main(args + ['--stage', 'holdout'])
     assert not (output/'_state/locks/holdout_access.log').exists()

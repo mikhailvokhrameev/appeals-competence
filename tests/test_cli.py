@@ -771,7 +771,7 @@ def test_research_dev_freezes_with_unreadable_holdout_values(env, tmp_path, monk
     assert _run("dev", out, "--data", "synthetic", "--fake", config=config) == 0
     run = out / "_state/runs/smoke/all_cb"
     state = json.loads((run / "dev.json").read_text())
-    seal = json.loads((Path(state["final_state"]["directory"]) / "protocol.json").read_text())
+    seal = json.loads((out / "_state" / state["final_state"]["directory"] / "protocol.json").read_text())
     assert {k: seal["config"][k] for k in identities} == identities
     assert len(json.loads((run / "nested_cv.json").read_text())) == 15
 
@@ -972,7 +972,7 @@ def test_shipped_research_configs_reuse_separate_dev_and_compare(separate_resear
     config, results, state = separate_research_runs
     originals = {}
     for path in (state / "runs").rglob("dev.json"):
-        seal = Path(json.loads(path.read_text())["final_state"]["directory"]) / "protocol.json"
+        seal = state / json.loads(path.read_text())["final_state"]["directory"] / "protocol.json"
         for source in (path, seal):
             originals[source] = hashlib.sha256(source.read_bytes()).hexdigest()
     assert len(originals) == 16
@@ -1041,7 +1041,7 @@ def test_research_dev_sources_reject_incompatible_input_before_reservation(
         from appeals.experiments.protocol import atomic_json, digest, freeze_protocol
 
         final = raw["final_state"]
-        old_dir = Path(final["directory"])
+        old_dir = state / final["directory"]
         old = json.loads((old_dir / "protocol.json").read_text())
         new_config = old["config"]
         root = state / "frozen"
@@ -1079,3 +1079,57 @@ def test_research_dev_sources_reject_incompatible_input_before_reservation(
                    "--dev-sources", "exp1_base", "exp1_llm", config=config)
     assert message in err
     assert not list(state.rglob(ACCESS_LOG))
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_cli_restores_moved_synthetic_state_and_preserves_holdout_lock(tmp_path, monkeypatch, capsys, legacy):
+    monkeypatch.chdir(tmp_path)
+    original = tmp_path / 'original'
+    moved = tmp_path / 'moved'
+    args = ['run', str(SMOKE), '--data', 'synthetic', '--fake']
+    assert cli.main(args + ['--out', str(original), '--stage', 'dev']) == 0
+    state_path = original / '_state/runs/smoke/all_cb/dev.json'
+    state = json.loads(state_path.read_text())
+    if legacy:
+        state['final_state']['directory'] = str((original / '_state' / state['final_state']['directory']).resolve())
+        state_path.write_text(json.dumps(state))
+    original.rename(moved)
+    assert cli.main(args + ['--out', str(moved), '--stage', 'holdout']) == 0
+    access = moved / '_state/locks/holdout_access.log'
+    before = access.read_bytes()
+    with pytest.raises(SystemExit):
+        cli.main(args + ['--out', str(moved), '--stage', 'holdout'])
+    assert access.read_bytes() == before
+
+
+def test_cli_moved_state_preserves_prior_holdout_access(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    original, moved = tmp_path / 'original', tmp_path / 'moved'
+    args = ['run', str(SMOKE), '--data', 'synthetic', '--fake']
+    assert cli.main(args + ['--out', str(original), '--stage', 'dev']) == 0
+    assert cli.main(args + ['--out', str(original), '--stage', 'holdout']) == 0
+    original.rename(moved)
+    access = moved / '_state/locks/holdout_access.log'
+    before = access.read_bytes()
+    with pytest.raises(SystemExit):
+        cli.main(args + ['--out', str(moved), '--stage', 'holdout'])
+    assert access.read_bytes() == before
+
+
+@pytest.mark.parametrize('damage', ['outside', 'corrupt'])
+def test_cli_rejects_invalid_moved_frozen_artifact(tmp_path, monkeypatch, damage):
+    monkeypatch.chdir(tmp_path)
+    original, moved = tmp_path / 'original', tmp_path / 'moved'
+    args = ['run', str(SMOKE), '--data', 'synthetic', '--fake']
+    assert cli.main(args + ['--out', str(original), '--stage', 'dev']) == 0
+    state_path = original / '_state/runs/smoke/all_cb/dev.json'
+    state = json.loads(state_path.read_text())
+    if damage == 'outside':
+        state['final_state']['directory'] = '../outside/' + state['final_state']['protocol_hash']
+        state_path.write_text(json.dumps(state))
+    else:
+        (original / '_state' / state['final_state']['directory'] / 'model.pkl').write_bytes(b'corrupt')
+    original.rename(moved)
+    with pytest.raises(SystemExit):
+        cli.main(args + ['--out', str(moved), '--stage', 'holdout'])
+    assert not (moved / '_state/locks/holdout_access.log').exists()

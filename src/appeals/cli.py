@@ -319,7 +319,8 @@ def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, *,
     state = {"method_spec": spec, "split_fingerprint": split.fingerprint(), "data_hash": df_hash, "beta": beta,
              "threshold": dev.threshold, "thresholds_by_repeat": dev.thresholds_by_repeat,
              "dev_metrics": dev.dev_metrics, "frozen": dev.frozen, "cost": vars(dev.cost),
-             "selected_spec": dev.selected_spec, "score_kind": dev.score_kind, "final_state": dev.final_state,
+             "selected_spec": dev.selected_spec, "score_kind": dev.score_kind,
+             "final_state": {**dev.final_state, "directory": str(Path(dev.final_state["directory"]).relative_to(settings.data_dir))},
              "selection_candidates": ([{"spec": r.selected_spec, "criterion": r.dev_metrics["fbeta"],
                                         "cost": vars(r.cost)} for r in selection.candidate_results]
                                       if selection else []),
@@ -348,6 +349,33 @@ def _stages_text(metrics: dict) -> str:
     return "; этапы: " + ", ".join(f"{k}={v:.3f}" for k, v in stages.items())
 
 
+def _resolve_frozen_directory(state: dict, data_dir: Path) -> Path:
+    """Resolve current and legacy references only within the protected frozen tree."""
+    path = Path(state["directory"])
+    digest = state["protocol_hash"]
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise HarnessError("invalid frozen artifact location")
+    parts = path.parts
+    if path.is_absolute():
+        # Legacy state stored an absolute path; retain only its validated frozen suffix.
+        indices = [i for i, part in enumerate(parts) if part == "frozen"]
+        parts = parts[indices[-1]:] if indices else ()
+    valid = (len(parts) == 2 and parts[0] == "frozen" and parts[1] == digest)
+    if len(parts) == 3 and parts[0] == "frozen" and parts[2] == digest:
+        batch = parts[1]
+        suffix = batch.removeprefix("policies-")
+        valid = batch.startswith("policies-") and len(suffix) == 64 and all(c in "0123456789abcdef" for c in suffix)
+    if not valid:
+        raise HarnessError("invalid frozen artifact location")
+    root = (data_dir / "frozen").resolve()
+    directory = (data_dir / Path(*parts)).resolve()
+    if (root != data_dir.resolve() / "frozen" or not directory.is_relative_to(root) or directory == root
+            or any(not (directory / name).resolve().is_relative_to(directory)
+                   for name in ("model.pkl", "protocol.json"))):
+        raise HarnessError("invalid frozen artifact location")
+    return directory
+
+
 def _load_dev(run_dir: Path, spec: dict, split: Split, df_hash: str, beta: float,
               settings: Settings) -> tuple[DevResult, dict]:
     path = run_dir / "dev.json"
@@ -368,6 +396,7 @@ def _load_dev(run_dir: Path, spec: dict, split: Split, df_hash: str, beta: float
                     state.get("final_state", {}))
     if not dev.final_state:
         raise HarnessError('legacy dev has no frozen final artifacts; repeat --stage dev (no migration)')
+    dev.final_state = {**dev.final_state, 'directory': str(_resolve_frozen_directory(dev.final_state, settings.data_dir))}
     return dev, state
 
 
@@ -741,7 +770,7 @@ def compare_results(args: argparse.Namespace) -> int:
             seal_path = scores_path.with_name('holdout_protocol.json')
             if not seal_path.exists():
                 dev_state = json.loads(scores_path.with_name('dev.json').read_text(encoding='utf-8'))
-                seal_path = Path(dev_state['final_state']['directory']) / 'protocol.json'
+                seal_path = _resolve_frozen_directory(dev_state['final_state'], settings.data_dir) / 'protocol.json'
             seal = json.loads(seal_path.read_text(encoding='utf-8'))
             frame.attrs.update(result_dir=directory, scores_sha256=digest, frozen_protocol=seal)
             frames[name] = frame
