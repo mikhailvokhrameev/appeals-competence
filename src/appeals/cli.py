@@ -356,10 +356,11 @@ def _resolve_frozen_directory(state: dict, data_dir: Path) -> Path:
     if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
         raise HarnessError("invalid frozen artifact location")
     parts = path.parts
-    if path.is_absolute():
-        # Legacy state stored an absolute path; retain only its validated frozen suffix.
-        indices = [i for i, part in enumerate(parts) if part == "frozen"]
-        parts = parts[indices[-1]:] if indices else ()
+    if ".." in parts:
+        raise HarnessError("invalid frozen artifact location")
+    # Legacy state included the data directory, whether absolute or relative.
+    indices = [i for i, part in enumerate(parts) if part == "frozen"]
+    parts = parts[indices[-1]:] if indices else ()
     valid = (len(parts) == 2 and parts[0] == "frozen" and parts[1] == digest)
     if len(parts) == 3 and parts[0] == "frozen" and parts[2] == digest:
         batch = parts[1]

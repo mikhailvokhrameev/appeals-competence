@@ -1081,7 +1081,7 @@ def test_research_dev_sources_reject_incompatible_input_before_reservation(
     assert not list(state.rglob(ACCESS_LOG))
 
 
-@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('legacy', ['new', 'absolute', 'relative'])
 def test_cli_restores_moved_synthetic_state_and_preserves_holdout_lock(tmp_path, monkeypatch, capsys, legacy):
     monkeypatch.chdir(tmp_path)
     original = tmp_path / 'original'
@@ -1090,8 +1090,9 @@ def test_cli_restores_moved_synthetic_state_and_preserves_holdout_lock(tmp_path,
     assert cli.main(args + ['--out', str(original), '--stage', 'dev']) == 0
     state_path = original / '_state/runs/smoke/all_cb/dev.json'
     state = json.loads(state_path.read_text())
-    if legacy:
-        state['final_state']['directory'] = str((original / '_state' / state['final_state']['directory']).resolve())
+    if legacy != 'new':
+        old_path = original / '_state' / state['final_state']['directory']
+        state['final_state']['directory'] = str(old_path.resolve() if legacy == 'absolute' else old_path.relative_to(tmp_path))
         state_path.write_text(json.dumps(state))
     original.rename(moved)
     assert cli.main(args + ['--out', str(moved), '--stage', 'holdout']) == 0
