@@ -113,10 +113,13 @@ def _check_prepared(prepared, selection_protocol):
         raise ValueError('learning curve requires the prepared protocol without configuration changes')
 
 
-def evaluate_learning_curves(prepared_curves, *, protocol, probe_context=None, beta=.5):
+def evaluate_learning_curves(prepared_curves, *, protocol, probe_context=None, beta=.5, plan=False,
+                             progress=None):
     """Admit every method and prefix together before fitting the first model."""
     from collections import Counter
-    from appeals.experiments.budget import METRICS, stage_graph, stage_request_context, summarize_budget, validate_budget
+    from appeals.experiments.budget import (
+        METRICS, build_execution_graph, stage_graph, stage_request_context, summarize_budget, validate_budget,
+    )
     from appeals.experiments.execution import BudgetError, index_graph
     prepared_curves = list(prepared_curves)
     if not prepared_curves:
@@ -151,18 +154,29 @@ def evaluate_learning_curves(prepared_curves, *, protocol, probe_context=None, b
         folds = [dict(inner_folds=inner, train_idx=range(len(subset)), val_idx=range(len(val)))
                  for _, subset, val, inner in prepared.parts if subset is not None]
         name = selection.candidates[0]["method"]
+        if plan:
+            nodes = build_execution_graph({"grids": {name: selection.candidates}}, folds, stage="curve")
+            estimates.update(summarize_budget(nodes))
+            continue
         nodes = stage_graph(protocol, folds, stage="curve", settings=settings,
                             grids={name: selection.candidates}, synthetic_auto_scoring=settings.fake_backends, probe_context=probe_context) if folds else []
         estimates.update(summarize_budget(nodes))
         work.append((prepared, index_graph(nodes), [n for n in nodes if n['operation'] == 'outer_selection']))
+    if plan:
+        return dict(estimates)
     limits = protocol.get('synthetic_budget' if settings.fake_backends else 'stage_limits', {}).get('curve')
     try:
         validate_budget(estimates, limits)
     except ValueError as exc:
         raise BudgetError(f"curve: {exc}") from exc
     with stage_request_context(protocol, settings, "curve", calls=estimates["logical_llm_calls"], probe_context=probe_context):
-        return [_evaluate_prepared(prepared, selection_protocol=prepared.protocol, beta=beta,
-                                   index=index, jobs=jobs) for prepared, index, jobs in work]
+        results = []
+        for number, (prepared, index, jobs) in enumerate(work, start=1):
+            if progress is not None:
+                progress(f'Расчёт метода {number} из {len(work)}')
+            results.append(_evaluate_prepared(prepared, selection_protocol=prepared.protocol,
+                                              beta=beta, index=index, jobs=jobs))
+        return results
 
 
 def evaluate_learning_curve(prepared, *, selection_protocol, beta=.5, protocol=None):

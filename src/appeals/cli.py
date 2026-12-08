@@ -116,7 +116,7 @@ def _split_name(cfg: dict) -> str:
     return name
 
 
-def _split(cfg: dict, df: pd.DataFrame, path: Path, df_hash: str) -> Split:
+def _split(cfg: dict, df: pd.DataFrame, path: Path | None, df_hash: str, *, create: bool = True) -> Split:
     given = cfg.get("split") or {}
     unknown = sorted(set(given) - {*SPLIT_KEYS, "seed"})
     if unknown:
@@ -134,7 +134,7 @@ def _split(cfg: dict, df: pd.DataFrame, path: Path, df_hash: str) -> Split:
             raise SplitError("holdout_frac и holdout_n_splits противоречат друг другу")
         params["holdout_n_splits"] = n
         params.pop("holdout_frac")
-    if path.exists():
+    if path is not None and path.exists():
         split = Split.load(path)
         if split.params.get("label_rule_version") != df.attrs.get("label_rule_version", "provided-labels-v1"):
             raise SplitError("правило метки изменилось: пересоздайте разбиение и выполните новый dev")
@@ -148,8 +148,11 @@ def _split(cfg: dict, df: pd.DataFrame, path: Path, df_hash: str) -> Split:
         if saved != {k: params[k] for k in (*SPLIT_KEYS, "seed") if k != "holdout_frac"}:
             raise SplitError(f"параметры split в конфиге не совпадают с сохранённым разбиением {path.name}")
         return split
+    if not create:
+        raise SplitError("нет сохранённого разбиения для расчёта плана")
     split = make_split(df, _groups(df, params), **params, data_hash=df_hash)
-    split.save(path)
+    if path is not None:
+        split.save(path)
     return split
 
 
@@ -601,12 +604,20 @@ def curve(args: argparse.Namespace) -> int:
             settings = dataclasses.replace(settings, fake_backends=True)
         if settings.fake_backends and not synthetic:
             raise ConfigError('fake backends require synthetic data')
-        execute(Path(args.config), settings, synthetic=synthetic, probe_context_path=getattr(args, "probe_context", None))
+        plan = getattr(args, 'plan', False)
+        result = execute(Path(args.config), settings, synthetic=synthetic,
+                         probe_context_path=getattr(args, 'probe_context', None), plan=plan)
+        if plan:
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
         print('Кривая обучения dev сохранена в каталоге состояния')
     except CurveEligibilityError as err:
         _fail(str(err))
-    except (*CLEAN_ERRORS, OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
-        _fail('не удалось выполнить кривую обучения: проверьте конфиг, данные и допуск протокола')
+    except (*CLEAN_ERRORS, OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as err:
+        detail = type(err).__name__
+        if isinstance(err, OSError) and err.errno is not None:
+            detail += f', errno={err.errno}'
+        _fail(f'не удалось выполнить кривую обучения ({detail})')
     return 0
 
 
@@ -891,6 +902,7 @@ def main(argv: list[str] | None = None) -> int:
     p_curve.add_argument('config')
     p_curve.add_argument('--data', choices=['synthetic'])
     p_curve.add_argument('--fake', action='store_true')
+    p_curve.add_argument('--plan', action='store_true', help='проверить фолды и посчитать бюджет базовых методов')
     p_curve.add_argument('--out', dest='results_dir')
     for research_parser in (p_run, p_curve):
         research_parser.add_argument('--probe-context', type=Path, help='приватный YAML проверенного токенизатора и окна контекста')

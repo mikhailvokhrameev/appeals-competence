@@ -6,6 +6,7 @@ import hashlib
 import os
 import random
 import string
+import sys
 import tempfile
 from pathlib import Path
 
@@ -54,14 +55,25 @@ def synthetic_curve_data() -> pd.DataFrame:
     return frame
 
 
-def execute(config_path: Path, settings, *, synthetic: bool, probe_context_path: Path | None = None) -> Path:
+def execute(config_path: Path, settings, *, synthetic: bool, probe_context_path: Path | None = None,
+            plan: bool = False) -> Path | dict[str, int]:
     from appeals import cli
 
     cfg = yaml.safe_load(config_path.read_text(encoding='utf-8'))
     protocol = yaml.safe_load(Path(cfg['protocol']).read_text(encoding='utf-8'))
-    if cfg.get('protocol_version') != protocol.get('protocol_version'):
+    if 'curve_candidates' in cfg:
+        overrides = cfg['curve_candidates']
+        lr_methods = {'tfidf_lr', 'encoder_lr'}
+        if set(overrides) != lr_methods or not lr_methods <= set(cfg['methods']):
+            raise ValueError('reduced curve requires candidate grids for both LR methods')
+        for name, candidates in overrides.items():
+            protocol['methods'][name]['candidates'] = candidates
+        protocol['curve_protocol_version'] = cfg['protocol_version']
+    elif cfg.get('protocol_version') != protocol.get('protocol_version'):
         raise ValueError('protocol version mismatch')
-    if not synthetic and (cfg.get('execution_admitted') is not True or
+    if plan and probe_context_path is not None:
+        raise ValueError('curve planning does not use a probe context')
+    if not synthetic and not plan and (cfg.get('execution_admitted') is not True or
                           protocol.get('execution_admitted') is not True):
         raise ValueError('research protocol requires author admission')
     probe_context = None
@@ -89,26 +101,26 @@ def execute(config_path: Path, settings, *, synthetic: bool, probe_context_path:
     names = cfg['methods']
     if not isinstance(names, list) or not names or any(not isinstance(n, str) for n in names) or len(set(names)) != len(names):
         raise ValueError('distinct method names required')
+    if plan and set(names) - {'all_cb', 'tfidf_lr', 'encoder_lr'}:
+        raise ValueError('curve planning requires baseline methods')
     run_name = cfg['name']
     split_name = cfg['split_name']
     if any(not isinstance(n, str) or not n or Path(n).name != n or n in ('.', '..')
            for n in (run_name, split_name)):
         raise ValueError('invalid run or split name')
     path = settings.data_dir / 'runs' / run_name / 'learning_curve.json'
-    if path.exists():
+    if not plan and path.exists():
         raise ValueError('learning curve result already exists')
     grids = [declared_candidates(name, protocol) for name in names]
     if synthetic and settings.fake_backends:
         grids = cli._synthetic_artifacts(grids)
-    runtime = runtime_identity()
-    from appeals.eval.harness import _private_identity
-    identities = {name: _private_identity(grid[0], settings) for name, grid in zip(names, grids)}
     df = synthetic_curve_data() if synthetic else cli._load_data(cfg, settings)
     digest = data_hash(df)
     split_path = settings.data_dir / 'splits' / f'{split_name}.json'
     if not synthetic and not split_path.is_file():
         raise ValueError('existing experiment 1 split required')
-    split = cli._split(cfg, df, split_path, digest)
+    split = cli._split(cfg, df, None if synthetic and plan else split_path, digest,
+                       create=synthetic)
     dev = df.set_index(df['id'].astype(str), drop=False).loc[split.dev_ids].copy()
     dev['group'] = dev.index.map(split.groups)
     folds = build_nested_folds(dev, seed=split.seed)
@@ -121,7 +133,19 @@ def execute(config_path: Path, settings, *, synthetic: bool, probe_context_path:
         if str(exc).startswith('ineligible learning curve sizes:'):
             raise CurveEligibilityError(' '.join(str(exc).splitlines())) from exc
         raise
-    frames = evaluate_learning_curves(prepared, protocol=protocol, beta=beta, probe_context=probe_context)
+    if plan:
+        return evaluate_learning_curves(prepared, protocol=protocol, beta=beta, plan=True)
+
+    def progress(message: str) -> None:
+        print(message, file=sys.stderr, flush=True)
+
+    progress('Подготовка расчёта кривой обучения')
+    runtime = runtime_identity()
+    from appeals.eval.harness import _private_identity
+    identities = {name: _private_identity(grid[0], settings) for name, grid in zip(names, grids)}
+    frames = evaluate_learning_curves(prepared, protocol=protocol, beta=beta,
+                                      probe_context=probe_context, progress=progress)
+    progress('Расчёт завершён, подготовка итогового JSON')
     result = {'data_source': 'synthetic' if synthetic else 'real', 'data_hash': digest,
               'split_fingerprint': split.fingerprint(), 'seed': split.seed, 'beta': beta,
               'config': cfg, 'protocol': protocol, 'git_commit': git_commit(),
@@ -130,5 +154,7 @@ def execute(config_path: Path, settings, *, synthetic: bool, probe_context_path:
               'runtime': runtime, 'method_identities': identities,
               'curves': {name: json.loads(frame.to_json(orient='records'))
                          for name, frame in zip(names, frames)}}
-    _publish_new(path, json.dumps(result, ensure_ascii=False, indent=2).encode('utf-8'))
+    payload = json.dumps(result, ensure_ascii=False, indent=2).encode('utf-8')
+    progress('Запись итогового JSON')
+    _publish_new(path, payload)
     return path

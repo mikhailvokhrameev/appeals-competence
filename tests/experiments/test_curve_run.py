@@ -44,3 +44,43 @@ def test_curve_rejects_fake_backends_on_real_data(tmp_path, monkeypatch):
         cli.main(['curve', str(CONFIG), '--fake'])
     assert exc.value.code == 2
     assert not (tmp_path / 'private').exists()
+
+
+REDUCED_CONFIG = CONFIG.with_name('exp2_reduced.yaml')
+
+
+def test_reduced_curve_plan_counts_lr_fits_without_writing(tmp_path, capsys):
+    out = tmp_path / 'out'
+    assert cli.main([
+        'curve', str(REDUCED_CONFIG), '--data', 'synthetic', '--fake', '--plan', '--out', str(out),
+    ]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan['lr_fits'] == 1320
+    assert plan['logical_llm_calls'] == plan['network_attempts'] == 0
+    assert not out.exists()
+
+
+def test_reduced_curve_saves_paired_dev_selection(tmp_path):
+    assert cli.main([
+        'curve', str(REDUCED_CONFIG), '--data', 'synthetic', '--fake', '--out', str(tmp_path),
+    ]) == 0
+    result = json.loads((tmp_path / '_state/runs/exp2_reduced/learning_curve.json').read_text())
+    curves = result['curves']
+    assert set(curves) == {'all_cb', 'tfidf_lr', 'encoder_lr'}
+    keys = ('repeat', 'fold', 'target_size', 'actual_size', 'validation_size')
+    control_folds = [[row[key] for key in keys] for row in curves['all_cb']]
+    assert len(control_folds) == 60
+    assert len({(repeat, fold) for repeat, fold, *_ in control_folds}) == 15
+    for start in range(0, len(control_folds), 4):
+        fold_sizes = control_folds[start:start + 4]
+        assert [row[2] for row in fold_sizes] == [80, 160, 240, 'all']
+        assert [row[3] for row in fold_sizes] == [80, 160, 240, 320]
+    for name in ('tfidf_lr', 'encoder_lr'):
+        candidates = result['candidate_grids'][name]
+        assert [(spec['C'], spec['class_weight']) for spec in candidates] == [(1, None), (1, 'balanced')]
+        assert [[row[key] for key in keys] for row in curves[name]] == control_folds
+        assert all(row['status'] == 'evaluated'
+                   and row['selected_spec'] in candidates and isinstance(row['threshold'], (int, float))
+                   for row in curves[name])
+    assert not list(tmp_path.rglob('holdout*'))
+    assert not list(tmp_path.rglob('*.log'))
