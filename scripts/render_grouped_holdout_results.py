@@ -1,10 +1,16 @@
+import argparse
 import json
 from pathlib import Path
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+parser = argparse.ArgumentParser(description='Построить таблицы и рисунок из агрегата эксперимента')
+parser.add_argument('--input', type=Path, default=Path('experiments/results/exp1-grouped-holdout.json'), help='Путь к входному агрегату JSON')
+args = parser.parse_args()
+if not args.input.is_file():
+    parser.error(f'Входной агрегат не найден: {args.input}')
+a=json.loads(args.input.read_text())
 Path("build/generated").mkdir(parents=True, exist_ok=True)
-a=json.loads(Path('experiments/results/exp1-grouped-holdout.json').read_text())
 names=dict(all_cb='Все — ЦБ',tfidf_lr='TF-IDF + LR',encoder_lr='Энкодер + LR',llm_zero='LLM zero-shot',llm_few='LLM few-shot',llm_verify='LLM-проверка',cascade='Каскад',hybrid='Гибрид',cascade_first_stage='Первый этап каскада',cascade_verify_all='Проверка всех обращений')
 def f(v): return '—' if v is None else f'{v:.3f}'.replace('.',',')
 def table(head,rows):return '\n'.join('| '+' | '.join(row)+' |' for row in [head,['---']*len(head),*rows])
