@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from appeals.config import load_settings
+from appeals.config import load_experiment_config, load_settings
 from appeals.data.split import Split
 
 
@@ -24,7 +24,7 @@ def main() -> None:
     if output.is_relative_to(root) or output.exists():
         parser.error("укажите новый каталог вне репозитория")
 
-    config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    config = load_experiment_config(args.config)
     protocol = yaml.safe_load(Path(config["protocol"]).read_text(encoding="utf-8"))
     if config["name"] != "exp1" or config["protocol_version"] != protocol["protocol_version"]:
         parser.error("ожидается полный конфиг exp1 с той же версией протокола")
@@ -68,7 +68,8 @@ def main() -> None:
     suffix = ".fixed-hybrid-plan" if args.fixed_hybrid_encoder else ".fixed-few-plan"
     version = protocol["protocol_version"] + suffix
     protocol.update(protocol_version=version, execution_admitted=False, stage_limits={})
-    config.update(protocol_version=version, execution_admitted=False, protocol=str(output / "protocol.yaml"))
+    config.update(protocol_version=version, execution_admitted=False, protocol="protocol.yaml",
+                  protocol_path_base="config")
 
     output.mkdir(mode=0o700)
     for name, value in (("protocol.yaml", protocol), ("exp1.yaml", config)):

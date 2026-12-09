@@ -6,12 +6,21 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
+import yaml
 
 DEFAULT_EMBEDDER = "deepvk/USER-bge-m3"
 
 
 class ConfigError(RuntimeError):
     """Не хватает обязательной настройки."""
+
+
+def load_experiment_config(path: Path) -> dict:
+    """Загрузить конфиг; явно отмеченный путь протокола относится к каталогу конфига."""
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if isinstance(config, dict) and config.get("protocol_path_base") == "config":
+        config["protocol"] = str((path.resolve().parent / config["protocol"]).resolve())
+    return config
 
 
 @dataclass(frozen=True)

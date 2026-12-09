@@ -568,7 +568,8 @@ def _run(args: argparse.Namespace) -> None:
     if settings.fake_backends and not synthetic:
         _fail("подделки (--fake, APPEALS_FAKE_BACKENDS) допустимы только с --data synthetic: на настоящих данных "
               "они израсходовали бы отложенную выборку")
-    cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    from appeals.config import load_experiment_config
+    cfg = load_experiment_config(Path(args.config))
     if "curve_candidates" in cfg:
         raise ConfigError("для этого профиля используйте команду curve")
     outer_repeats = getattr(args, "plan_outer_repeats", None)
@@ -806,7 +807,8 @@ def check_llm(args: argparse.Namespace) -> int:
     )
 
     try:
-        cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+        from appeals.config import load_experiment_config
+        cfg = load_experiment_config(Path(args.config))
         if not isinstance(cfg, dict):
             raise ConfigError("check-llm requires a YAML mapping")
         label_spec = cfg.get("label_spec", {})

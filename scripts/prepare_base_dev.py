@@ -35,7 +35,8 @@ def main() -> None:
     encoder["device"] = "cuda"
     config["split_name"] = "exp1"
     config["execution_admitted"] = True
-    config["protocol"] = str(output / "protocol.yaml")
+    config["protocol"] = "protocol.yaml"
+    config["protocol_path_base"] = "config"
 
     output.mkdir(mode=0o700)
     for name, value in (("protocol.yaml", protocol), ("exp1_base.yaml", config)):

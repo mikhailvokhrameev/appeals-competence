@@ -59,7 +59,8 @@ def execute(config_path: Path, settings, *, synthetic: bool, probe_context_path:
             plan: bool = False) -> Path | dict[str, int]:
     from appeals import cli
 
-    cfg = yaml.safe_load(config_path.read_text(encoding='utf-8'))
+    from appeals.config import load_experiment_config
+    cfg = load_experiment_config(config_path)
     protocol = yaml.safe_load(Path(cfg['protocol']).read_text(encoding='utf-8'))
     if 'curve_candidates' in cfg:
         if protocol.get('protocol_version') not in cfg['base_protocol_versions']:
