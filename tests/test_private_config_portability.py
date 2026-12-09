@@ -34,6 +34,23 @@ def test_generated_bundle_runs_plan_after_move(generator, tmp_path, monkeypatch,
     assert json.loads(capsys.readouterr().out)["dev_records"] == 60
 
 
+def test_compare_reads_protocol_from_moved_bundle(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(ROOT)
+    original = tmp_path / "original"
+    monkeypatch.setattr(sys, "argv", ["prepare_exp1_reduced_plan", "experiments/configs/exp1.yaml", str(original)])
+    prepare_exp1_reduced_plan.main()
+    moved = tmp_path / "moved"
+    shutil.move(original, moved)
+
+    def stop_after_protocol(*args):
+        raise cli.ConfigError("protocol loaded")
+
+    monkeypatch.setattr(cli, "_load_data", stop_after_protocol)
+    with pytest.raises(SystemExit):
+        cli.main(["compare", str(moved / "exp1.yaml"), "--data", "synthetic"])
+    assert "protocol loaded" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("reference", ["absolute", "project"])
 def test_legacy_protocol_paths_still_work(reference, tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(ROOT)

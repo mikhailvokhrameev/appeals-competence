@@ -739,7 +739,8 @@ def compare_results(args: argparse.Namespace) -> int:
         path = Path(args.experiment)
         if path.suffix != '.yaml':
             path = REPO_ROOT / 'experiments/configs' / f'{args.experiment}.yaml'
-        cfg = yaml.safe_load(path.read_text(encoding='utf-8'))
+        from appeals.config import load_experiment_config
+        cfg = load_experiment_config(path)
         _apply_declared_statistics(cfg)
         synthetic = args.data == 'synthetic'
         root = Path(args.results_dir or (SMOKE_RESULTS_DIR if synthetic else RESULTS_DIR))
