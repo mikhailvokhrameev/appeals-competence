@@ -477,6 +477,11 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
                 and token_context_keys.isdisjoint(source_context)):
             # Local methods can be finalized before the API context is available.
             expected_context = {key: value for key, value in context.items() if key not in token_context_keys}
+        if (isinstance(source_context, dict) and 'declared_protocol' in source_context
+                and 'declared_protocol' in expected_context):
+            # The sealed protocol content identifies the experiment; its file may move.
+            source_context = {k: v for k, v in source_context.items() if k != 'protocol'}
+            expected_context = {k: v for k, v in expected_context.items() if k != 'protocol'}
         if dev_sources and isinstance(source_context, dict):
             source_context = _dev_source_contract(source_context)
             expected_context = _dev_source_contract(expected_context)

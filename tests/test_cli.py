@@ -1117,6 +1117,32 @@ def test_cli_moved_state_preserves_prior_holdout_access(tmp_path, monkeypatch):
     assert access.read_bytes() == before
 
 
+def test_cli_moves_config_protocol_and_frozen_state_together(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    original, moved = tmp_path / 'original', tmp_path / 'moved'
+    original.mkdir()
+    cfg = yaml.safe_load(SMOKE.read_text())
+    cfg.update(protocol='protocol.yaml', protocol_path_base='config', bootstrap={'n_boot': 20})
+    (original / 'config.yaml').write_text(yaml.safe_dump(cfg))
+    (original / 'protocol.yaml').write_text(yaml.safe_dump({
+        'statistics': {'bootstrap': {'n_resamples': 20}, 'test': {'n_resamples': 20}},
+    }))
+    args = ['run', str(original / 'config.yaml'), '--data', 'synthetic', '--fake']
+    assert cli.main(args + ['--out', str(original / 'out'), '--stage', 'dev']) == 0
+    original.rename(moved)
+    args[1] = str(moved / 'config.yaml')
+    protocol = moved / 'protocol.yaml'
+    content = protocol.read_text()
+    protocol.write_text(content + '\nchanged: true\n')
+    with pytest.raises(SystemExit):
+        cli.main(args + ['--out', str(moved / 'out'), '--stage', 'holdout'])
+    assert not (moved / 'out/_state/locks/holdout_access.log').exists()
+    protocol.write_text(content)
+    assert cli.main(args + ['--out', str(moved / 'out'), '--stage', 'holdout']) == 0
+    with pytest.raises(SystemExit):
+        cli.main(args + ['--out', str(moved / 'out'), '--stage', 'holdout'])
+
+
 @pytest.mark.parametrize('damage', ['outside', 'corrupt'])
 def test_cli_rejects_invalid_moved_frozen_artifact(tmp_path, monkeypatch, damage):
     monkeypatch.chdir(tmp_path)
