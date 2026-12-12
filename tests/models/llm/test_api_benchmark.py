@@ -152,7 +152,7 @@ def test_rejects_report_path_inside_repo(benchmark, capsys, tmp_path):
         pytest.fail("the repository path should prevent API requests")
 
     with pytest.raises(SystemExit) as exc:
-        benchmark(respond, "--out", str(link / "benchmark-report.json"))
+        benchmark(respond, "--out", "repo/benchmark-report.json")
     assert exc.value.code == 2
     assert "вне репозитория" in capsys.readouterr().err
 
@@ -171,8 +171,28 @@ def test_rejects_case_alias_of_repo_on_case_insensitive_filesystem(benchmark, tm
         pytest.fail("the repository alias should prevent API requests")
 
     with pytest.raises(SystemExit) as exc:
-        benchmark(respond, "--out", str(alias / "benchmark-report.json"))
+        benchmark(respond, "--out", "REPO/benchmark-report.json")
     assert exc.value.code == 2
+
+
+def test_allows_relative_report_in_distinct_case_sensitive_directory(benchmark, tmp_path, monkeypatch):
+    from appeals import cli
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    alias = tmp_path / "REPO"
+    if alias.exists():
+        pytest.skip("the filesystem is case-insensitive")
+    alias.mkdir()
+    monkeypatch.setattr(cli, "REPO_ROOT", repo)
+
+    def respond(request):
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+        })
+
+    assert benchmark(respond, "--out", "REPO/benchmark-report.json") == 0
+    assert (alias / "benchmark-report.json").is_file()
 
 
 def test_saves_report_after_operator_interrupt(benchmark, tmp_path):
