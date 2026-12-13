@@ -11,6 +11,7 @@ import importlib.metadata
 import json
 import os
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 VERSION = 1
@@ -40,6 +41,35 @@ def artifact_identity(path: Path) -> dict:
                 h.update(chunk)
         manifest[str(item.relative_to(path) if path.is_dir() else item.name)] = h.hexdigest()
     return {'fingerprint': digest(manifest), 'files': manifest}
+
+
+def _artifact_metadata(path: Path) -> tuple:
+    entries = [path]
+    if path.is_dir():
+        entries.extend(sorted(item for item in path.rglob('*') if item.is_file()))
+    snapshot = []
+    for item in entries:
+        stat = item.stat()
+        snapshot.append((item, stat.st_dev, stat.st_ino, stat.st_mode, stat.st_size,
+                         stat.st_mtime_ns, stat.st_ctime_ns))
+    return tuple(snapshot)
+
+
+@lru_cache(maxsize=32)
+def _verified_embedder_fingerprint(path: Path, snapshot: tuple) -> str:
+    fingerprint = artifact_identity(path)['fingerprint']
+    if _artifact_metadata(path) != snapshot:
+        raise ProtocolError('embedder artifact changed during fingerprint verification')
+    return fingerprint
+
+
+def embedder_fingerprint(path: Path) -> str:
+    """Reuse a full verification while the local immutable artifact is unchanged."""
+    path = Path(path).absolute()
+    try:
+        return _verified_embedder_fingerprint(path, _artifact_metadata(path))
+    except FileNotFoundError as exc:
+        raise ProtocolError('local immutable model artifact required; repeat dev') from exc
 
 
 def runtime_identity() -> dict:

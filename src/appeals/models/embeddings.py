@@ -81,11 +81,11 @@ class Embedder:
         self.charged_seconds = 0.0
 
     def artifact_fingerprint(self) -> str:
-        from appeals.experiments.protocol import artifact_identity, digest
+        from appeals.experiments.protocol import digest, embedder_fingerprint
         if self.backend is not None and not isinstance(self.backend, _SentenceTransformersBackend):
             if not Path(self.model_path).exists():
                 return digest({'test_backend': type(self.backend).__qualname__, 'path': self.model_path})
-        return artifact_identity(Path(self.model_path))['fingerprint']
+        return embedder_fingerprint(Path(self.model_path))
 
     def _key(self, text: str) -> str:
         from appeals.experiments.protocol import digest, runtime_identity

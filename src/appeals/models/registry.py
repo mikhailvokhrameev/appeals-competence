@@ -44,8 +44,8 @@ def _encoder_lr(
             if artifact != "fake":
                 raise ValueError("embedder_artifact mismatch")
         else:
-            from appeals.experiments.protocol import artifact_identity
-            actual = artifact_identity(Path(settings.embedder_path))["fingerprint"]
+            from appeals.experiments.protocol import embedder_fingerprint
+            actual = embedder_fingerprint(Path(settings.embedder_path))
             if artifact != actual:
                 raise ValueError("embedder_artifact fingerprint mismatch; repeat dev")
     if settings.fake_backends:

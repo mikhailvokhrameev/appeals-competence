@@ -284,3 +284,30 @@ def test_tfidf_restores_tuple_defaults_after_json_roundtrip(sample_df, sample_sp
     dev = run_dev({'method': 'tfidf_lr'}, sample_df, sample_split, settings, n_boot=5)
     result = run_holdout({'method': 'tfidf_lr'}, dev, sample_df, sample_split, settings, tmp_path, n_boot=5)
     assert len(result.scores) == len(sample_split.holdout_ids)
+
+
+def test_embedder_fingerprint_reuses_unchanged_files_and_detects_rewrites(tmp_path, monkeypatch):
+    import os
+    from appeals.experiments import protocol
+
+    model = tmp_path / 'weights'
+    model.write_bytes(b'old')
+    initial_stat = model.stat()
+    original_identity = protocol.artifact_identity
+    calls = []
+
+    def count_identity(path):
+        calls.append(path)
+        return original_identity(path)
+
+    monkeypatch.setattr(protocol, 'artifact_identity', count_identity)
+    before = protocol.embedder_fingerprint(tmp_path)
+    assert protocol.embedder_fingerprint(tmp_path) == before
+    assert len(calls) == 1
+
+    model.write_bytes(b'new')
+    os.utime(model, ns=(initial_stat.st_atime_ns, initial_stat.st_mtime_ns))
+    assert protocol.embedder_fingerprint(tmp_path) != before
+    (tmp_path / 'config.json').write_text('{}')
+    assert protocol.embedder_fingerprint(tmp_path) == original_identity(tmp_path)['fingerprint']
+    assert len(calls) == 3
