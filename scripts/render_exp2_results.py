@@ -26,14 +26,34 @@ def render_table(result: dict) -> str:
     return f"{CAPTION}\n\n{table}\n"
 
 
+def render_zero_shot_table(result: dict) -> str:
+    points = {point["target_percent"]: point for point in result["points"]}
+    headers = ("Доля, %", *HEADERS[2:], "LLM без примеров")
+    rows = [headers, ("---",) * len(headers)]
+    for fraction in FRACTIONS:
+        scores = points[fraction]["mean_outer_fbeta_on_common_subset"]
+        rows.append((str(fraction), *(f"{scores[method]:.3f}".replace(".", ",")
+                                      for method in (*METHODS, "llm_zero"))))
+    table = "\n".join("| " + " | ".join(row) + " |" for row in rows)
+    return f"Таблица 1.5 — Среднее F₀․₅ на обращениях с полным голосованием LLM\n\n{table}\n"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=Path("experiments/results/exp2-reduced-dev.json"))
     parser.add_argument("--out", type=Path, default=Path("build/generated/exp2-table.md"))
+    parser.add_argument("--zero-shot-input", type=Path,
+                        default=Path("experiments/results/exp2-zero-shot-dev.json"))
+    parser.add_argument("--zero-shot-out", type=Path,
+                        default=Path("build/generated/exp2-zero-shot-table.md"))
     args = parser.parse_args()
     result = json.loads(args.input.read_text(encoding="utf-8"))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(render_table(result), encoding="utf-8")
+    if args.zero_shot_input.is_file():
+        zero_shot = json.loads(args.zero_shot_input.read_text(encoding="utf-8"))
+        args.zero_shot_out.parent.mkdir(parents=True, exist_ok=True)
+        args.zero_shot_out.write_text(render_zero_shot_table(zero_shot), encoding="utf-8")
 
 
 if __name__ == "__main__":
