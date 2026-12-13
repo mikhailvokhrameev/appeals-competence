@@ -64,14 +64,19 @@ def prepare(settings, synthetic):
     return baseline, dev, prepared.parts
 
 
-def baseline_predictions(baseline, parts, settings):
+def baseline_predictions(baseline, parts, settings, *, encoder_device=None):
     results = {}
     for method, points in baseline['curves'].items():
+        if encoder_device is not None and method != 'encoder_lr':
+            continue
         by_key = {tuple(point[key] for key in KEYS): point for point in points}
         for base, train, val, _ in parts:
             key = tuple(base[field] for field in KEYS)
             point = by_key[key]
-            model = build(point['selected_spec'], settings)
+            spec = point['selected_spec']
+            if encoder_device is not None:
+                spec = {**spec, 'device': encoder_device}
+            model = build(spec, settings)
             model.fit(*_part(train, train.index.tolist()))
             texts, labels, meta = _part(val, val.index.tolist())
             scores = _predict(model, texts, meta)
@@ -83,6 +88,43 @@ def baseline_predictions(baseline, parts, settings):
                 raise ValueError(f'baseline reproduction mismatch for {method}')
             results.setdefault(key, {})[method] = predictions
     return results
+
+
+def restore_baseline(folder, baseline, parts, settings, identity, *, verify_gpu=False):
+    checkpoint = folder / 'baseline_predictions.json'
+    fold_identity = hashlib.sha256(json.dumps([
+        [base, val.index.tolist()] for base, _, val, _ in parts
+    ], sort_keys=True).encode()).hexdigest()
+    expected = {'baseline': identity, 'validation': fold_identity}
+    if checkpoint.exists():
+        saved = json.loads(checkpoint.read_text())
+        if saved['identity'] != expected or len(saved['predictions']) != len(parts):
+            raise ValueError('baseline predictions identity mismatch')
+        predictions = {}
+        for (base, _, val, _), row in zip(parts, saved['predictions'], strict=True):
+            if set(row) != set(baseline['curves']) or any(
+                    len(values) != len(val) or not np.isin(values, [0, 1]).all()
+                    for values in row.values()):
+                raise ValueError('invalid saved baseline predictions')
+            predictions[tuple(base[field] for field in KEYS)] = {
+                method: np.asarray(values) for method, values in row.items()
+            }
+    else:
+        print('Проверка воспроизводимости базовых методов', flush=True)
+        predictions = baseline_predictions(baseline, parts, settings)
+        rows = [predictions[tuple(base[field] for field in KEYS)] for base, _, _, _ in parts]
+        _publish_new(checkpoint, json.dumps({
+            'identity': expected,
+            'predictions': [{method: values.astype(int).tolist() for method, values in row.items()}
+                            for row in rows],
+        }).encode())
+    if verify_gpu:
+        gpu = baseline_predictions(baseline, parts, settings, encoder_device='cuda')
+        if any(not np.array_equal(row['encoder_lr'], predictions[key]['encoder_lr'])
+               for key, row in gpu.items()):
+            raise ValueError('CPU and GPU baseline predictions differ')
+        print('Поштучные прогнозы CPU и GPU совпали', flush=True)
+    return predictions
 
 
 class CurveClient(ExploratoryClient):
@@ -177,7 +219,7 @@ def execute(args):
         raise ValueError('execution outside the approved profile')
 
     probe = None
-    if args.state is None:
+    if args.admit_real:
         url, key, model = settings.require_llm()
         probe = json.loads((args.probe / 'deployment.json').read_text())
         if ((url, model, settings.llm_deployment_version) !=
@@ -202,13 +244,16 @@ def execute(args):
                     'prompt_seed': prompt.seed, 'max_input_bytes': LIMIT_BYTES,
                     'deployment': probe, 'limit': attempts}
         manifest = folder / 'manifest.json'
+        if args.prepare_baseline:
+            restore_baseline(folder, baseline, parts, settings, baseline_digest,
+                             verify_gpu=args.verify_gpu)
+            return
         if manifest.exists():
             if json.loads(manifest.read_text()) != identity:
                 raise ValueError('resume identity mismatch')
         else:
             _publish_new(manifest, json.dumps(identity).encode())
-        print('Проверка воспроизводимости базовых методов', flush=True)
-        predictions = baseline_predictions(baseline, parts, settings)
+        predictions = restore_baseline(folder, baseline, parts, settings, baseline_digest)
         with (folder / 'attempts.jsonl').open('a+') as journal:
             previous = read_journal(journal)
             if args.state is not None:
@@ -232,11 +277,15 @@ def main():
     mode.add_argument('--plan', action='store_true')
     mode.add_argument('--synthetic', action='store_true')
     mode.add_argument('--admit-real', action='store_true')
+    mode.add_argument('--prepare-baseline', action='store_true')
+    parser.add_argument('--verify-gpu', action='store_true')
     parser.add_argument('--state', type=Path)
     parser.add_argument('--probe', type=Path)
     args = parser.parse_args()
     if args.synthetic != (args.state is not None) or args.admit_real != (args.probe is not None):
         parser.error('synthetic requires --state and real admission requires --probe')
+    if args.verify_gpu and not args.prepare_baseline:
+        parser.error('--verify-gpu requires --prepare-baseline')
     os.umask(0o077)
     logging.disable(logging.CRITICAL)
     try:

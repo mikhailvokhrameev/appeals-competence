@@ -36,3 +36,27 @@ def test_resume_preserves_completed_votes_and_does_not_repeat_failed_attempt(tmp
     assert [event['slot'] for event in events if event['status'] == 'started'] == [
         [position, vote] for position in range(2) for vote in range(3)
     ]
+
+
+def test_baseline_checkpoint_reloads_and_rejects_changed_validation_order(tmp_path, monkeypatch):
+    import numpy as np
+    import pandas as pd
+    import run_exp2_llm as runner
+
+    base = dict(zip(runner.KEYS, (0, 0, 'all', 4, 2), strict=True))
+    val = pd.DataFrame(index=['synthetic-a', 'synthetic-b'])
+    parts = [(base, None, val, None)]
+    baseline = {'curves': {'all_cb': []}}
+    key = tuple(base.values())
+    monkeypatch.setattr(runner, 'baseline_predictions',
+                        lambda *args: {key: {'all_cb': np.array([1, 0])}})
+    runner.restore_baseline(tmp_path, baseline, parts, None, 'fixture')
+
+    def unexpected_fit(*args):
+        pytest.fail('checkpoint should avoid recomputing baseline predictions')
+
+    monkeypatch.setattr(runner, 'baseline_predictions', unexpected_fit)
+    loaded = runner.restore_baseline(tmp_path, baseline, parts, None, 'fixture')
+    assert loaded[key]['all_cb'].tolist() == [1, 0]
+    with pytest.raises(ValueError, match='identity mismatch'):
+        runner.restore_baseline(tmp_path, baseline, [(base, None, val.iloc[::-1], None)], None, 'fixture')
