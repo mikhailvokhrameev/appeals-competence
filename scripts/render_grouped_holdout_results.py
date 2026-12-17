@@ -41,24 +41,28 @@ styles = {
     'all_cb': ('C0', 's'), 'tfidf_lr': ('C1', 'D'), 'encoder_lr': ('C2', 'o'),
     'llm_zero': ('C3', 'x'), 'llm_few': ('C4', '+'), 'llm_verify': ('C5', '^'),
     'cascade': ('C6', 'o'), 'hybrid': ('C7', 'v'),
+    'cascade_first_stage': ('C8', 's'), 'cascade_verify_all': ('C9', '^'),
 }
 
 # Standalone logical API calls: one three-vote component for each LLM-only method.
 fig, ax = plt.subplots(figsize=(7, 4.2), layout='constrained')
 for method, result in a['methods'].items():
-    if method in a['base_cost']:
+    if method in a.get('base_cost', {}):
         calls = a['base_cost'][method]['llm_calls']
-    elif method in a['usage']['components']:
+    elif method in a.get('usage', {}).get('components', {}):
         calls = 3 * a['usage']['components'][method]['scored']
-    else:
+    elif 'logical_calls_if_executed_separately' in result:
         calls = result['logical_calls_if_executed_separately']
+    else:
+        continue
     color, marker = styles[method]
     ax.plot(calls, result['metrics']['fbeta'][0], marker=marker, color=color,
             linestyle='none', markerfacecolor='none', markersize=8, label=names[method])
 ax.set(xlabel='Логические вызовы API при самостоятельном применении', ylabel='F₀․₅')
 ax.grid(alpha=0.25)
-ax.legend(loc='lower center', bbox_to_anchor=(0.5, 1), ncols=3, fontsize=9)
-fig.savefig('build/generated/exp1-quality-cost.png', dpi=300)
+if ax.has_data():
+    ax.legend(loc='lower center', bbox_to_anchor=(0.5, 1), ncols=3, fontsize=9)
+    fig.savefig('build/generated/exp1-quality-cost.png', dpi=300)
 plt.close(fig)
 
 fig, axes = plt.subplots(1, 2, figsize=(7, 4.2), layout='constrained', sharex=True)
@@ -74,6 +78,7 @@ for ax, label in zip(axes, ('Точность оставленных', 'Доля
     ax.set(xlabel='Доля автоматических решений', ylabel=label, ylim=(0, 1.05))
     ax.grid(alpha=0.25)
 handles, labels = axes[0].get_legend_handles_labels()
-fig.legend(handles, labels, loc='outside upper center', ncols=3, fontsize=9)
-fig.savefig('build/generated/exp3-coverage-quality.png', dpi=300)
+if handles:
+    fig.legend(handles, labels, loc='outside upper center', ncols=3, fontsize=9)
+    fig.savefig('build/generated/exp3-coverage-quality.png', dpi=300)
 plt.close(fig)
