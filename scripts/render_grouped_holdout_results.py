@@ -35,3 +35,45 @@ for i,(k,v) in enumerate(sorted(a['methods'].items(),key=lambda item:item[1]['me
  p,l,h=v['metrics']['fbeta'];ax.errorbar(p,i,xerr=[[p-l],[h-p]],fmt='o',color='#173e54',capsize=3);ax.text(.70,i,names[k],ha='right',va='center')
 ax.set(xlabel='F₀․₅ и 95%-й групповой бутстреп-интервал',yticks=[],xlim=(.69,.96));ax.grid(axis='x',alpha=.25)
 fig.savefig('build/generated/exp1-fbeta.png',dpi=300)
+
+# Keep method colors and markers consistent across the two comparison plots.
+styles = {
+    'all_cb': ('C0', 's'), 'tfidf_lr': ('C1', 'D'), 'encoder_lr': ('C2', 'o'),
+    'llm_zero': ('C3', 'x'), 'llm_few': ('C4', '+'), 'llm_verify': ('C5', '^'),
+    'cascade': ('C6', 'o'), 'hybrid': ('C7', 'v'),
+}
+
+# Standalone logical API calls: one three-vote component for each LLM-only method.
+fig, ax = plt.subplots(figsize=(7, 4.2), layout='constrained')
+for method, result in a['methods'].items():
+    if method in a['base_cost']:
+        calls = a['base_cost'][method]['llm_calls']
+    elif method in a['usage']['components']:
+        calls = 3 * a['usage']['components'][method]['scored']
+    else:
+        calls = result['logical_calls_if_executed_separately']
+    color, marker = styles[method]
+    ax.plot(calls, result['metrics']['fbeta'][0], marker=marker, color=color,
+            linestyle='none', markerfacecolor='none', markersize=8, label=names[method])
+ax.set(xlabel='Логические вызовы API при самостоятельном применении', ylabel='F₀․₅')
+ax.grid(alpha=0.25)
+ax.legend(loc='lower center', bbox_to_anchor=(0.5, 1), ncols=3, fontsize=9)
+fig.savefig('build/generated/exp1-quality-cost.png', dpi=300)
+plt.close(fig)
+
+fig, axes = plt.subplots(1, 2, figsize=(7, 4.2), layout='constrained', sharex=True)
+for method, scenarios in a['three_outcomes'].items():
+    ordered = sorted(scenarios, key=lambda scenario: scenario['automatic_share'])
+    coverage = [scenario['automatic_share'] for scenario in ordered]
+    for ax, metric in zip(axes, ('precision_keep', 'cb_share_cut')):
+        scores = [scenario[metric] for scenario in ordered]
+        color, marker = styles[method]
+        ax.plot(coverage, scores, marker=marker, color=color, linestyle='none',
+                markerfacecolor='none', markersize=8, label=names[method])
+for ax, label in zip(axes, ('Точность оставленных', 'Доля ЦБ среди отсечённых')):
+    ax.set(xlabel='Доля автоматических решений', ylabel=label, ylim=(0, 1.05))
+    ax.grid(alpha=0.25)
+handles, labels = axes[0].get_legend_handles_labels()
+fig.legend(handles, labels, loc='outside upper center', ncols=3, fontsize=9)
+fig.savefig('build/generated/exp3-coverage-quality.png', dpi=300)
+plt.close(fig)

@@ -1,9 +1,13 @@
-"""Generate the report table from the approved dev learning-curve aggregate."""
+"""Generate report tables and a learning curve from approved dev aggregates."""
 
 import argparse
 import json
 from pathlib import Path
 
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 METHODS = ("all_cb", "tfidf_lr", "encoder_lr")
 FRACTIONS = (25, 50, 75, 100)
@@ -38,6 +42,25 @@ def render_zero_shot_table(result: dict) -> str:
     return f"Таблица 1.5 — Среднее F₀․₅ на обращениях с полным голосованием LLM\n\n{table}\n"
 
 
+def render_learning_curve(result: dict, output: Path) -> None:
+    points = {point["target_percent"]: point for point in result["points"]}
+    fig, ax = plt.subplots(figsize=(7, 4), layout="constrained")
+    for method, label, style in zip(
+        (*METHODS, "llm_zero"), (*HEADERS[2:], "LLM без примеров"),
+        ("--", "s-", "o-", ":"),
+    ):
+        scores = [points[fraction]["mean_outer_fbeta_on_common_subset"][method]
+                  for fraction in FRACTIONS]
+        ax.plot(FRACTIONS, scores, style, label=label)
+    ax.set(xlabel="Доля внешней обучающей части, %", ylabel="Среднее F₀․₅",
+           xticks=FRACTIONS)
+    ax.grid(alpha=0.25)
+    ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1), ncols=2)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output, dpi=300)
+    plt.close(fig)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=Path("experiments/results/exp2-reduced-dev.json"))
@@ -46,6 +69,8 @@ def main() -> None:
                         default=Path("experiments/results/exp2-zero-shot-dev.json"))
     parser.add_argument("--zero-shot-out", type=Path,
                         default=Path("build/generated/exp2-zero-shot-table.md"))
+    parser.add_argument("--curve-out", type=Path,
+                        default=Path("build/generated/exp2-learning-curve.png"))
     args = parser.parse_args()
     result = json.loads(args.input.read_text(encoding="utf-8"))
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -54,6 +79,7 @@ def main() -> None:
         zero_shot = json.loads(args.zero_shot_input.read_text(encoding="utf-8"))
         args.zero_shot_out.parent.mkdir(parents=True, exist_ok=True)
         args.zero_shot_out.write_text(render_zero_shot_table(zero_shot), encoding="utf-8")
+        render_learning_curve(zero_shot, args.curve_out)
 
 
 if __name__ == "__main__":
