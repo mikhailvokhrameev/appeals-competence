@@ -1,0 +1,9 @@
+{
+  "split": "exp1",
+  "stage": "dev",
+  "unit": "characters",
+  "p95_method": "inverted_cdf",
+  "median_chars": 465.0,
+  "p95_chars": 1504,
+  "share_over_4096_chars": 0.0
+}
