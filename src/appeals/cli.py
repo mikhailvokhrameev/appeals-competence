@@ -502,7 +502,7 @@ def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir
     print(f"holdout {spec['method']}: {shown}{_stages_text(res.metrics)} -> {path}")
 
 
-def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, dev_sources=None, methods=None, *, probe_context=None, policies_only=False) -> None:
+def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, dev_sources=None, methods=None, *, probe_context=None, policies_only=False, reuse_completed=False) -> None:
     """Проверяет источники dev и резервирует holdout перед предсказаниями.
 
     Каждый выбранный метод сохраняет прогнозы и агрегаты в рамках своей резервации.
@@ -585,6 +585,37 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
     source_items = items
     if methods:
         items = [item for item in items if item[0]["method"] in methods]
+    if reuse_completed:
+        remaining = []
+        for item in items:
+            spec, dev, _, run_dir, out_dir = item
+            if not out_dir.exists() or not check_holdout_lock(spec, dev, df, split, lock_dir):
+                remaining.append(item)
+                continue
+            try:
+                digest = config_hash(spec, dev.frozen, split.fingerprint(), df_hash)
+                lock = json.loads((lock_dir / f'{digest}.lock').read_text())
+                manifest = json.loads((out_dir / 'manifest.json').read_text())
+                metrics = json.loads((out_dir / 'metrics.json').read_text())
+                scores = (run_dir / 'holdout_scores.csv').read_bytes()
+                seal = (run_dir / 'holdout_protocol.json').read_bytes()
+            except (OSError, ValueError) as err:
+                raise HarnessError(f"holdout {spec['method']}: не удалось проверить сохранённый результат") from err
+            expected = {
+                'data_source': 'synthetic', 'method_spec': spec, 'beta': beta,
+                'data_hash': df_hash, 'split_fingerprint': split.fingerprint(),
+                'config_hash': digest,
+                'protocol_hash': dev.final_state['protocol_hash'],
+                'scores_sha256': hashlib.sha256(scores).hexdigest(),
+            }
+            if (lock.get('status') != STATUS_WRITTEN
+                    or any(manifest.get(key) != value for key, value in expected.items())
+                    or seal != (Path(dev.final_state['directory']) / 'protocol.json').read_bytes()
+                    or metrics.get('method') != spec['method'] or metrics.get('stage') != 'holdout'
+                    or metrics.get('threshold') != dev.threshold):
+                raise HarnessError(f"holdout {spec['method']}: сохранённый результат несовместим")
+            print(f"holdout {spec['method']}: совместимый результат сохранён -> {out_dir}")
+        items = remaining
     if not force:
         msgs = [m for spec, dev, *_ in items if (m := check_holdout_lock(spec, dev, df, split, lock_dir))]
         if msgs:
@@ -618,6 +649,12 @@ def run(args: argparse.Namespace) -> int:
 
 
 def _run(args: argparse.Namespace) -> None:
+    if args.stage == 'cycle':
+        if args.data != 'synthetic' or args.force or args.new_dev or args.dev_sources:
+            raise ConfigError('--stage cycle требует --data synthetic и текущий комплект результатов')
+        _run(argparse.Namespace(**{**vars(args), 'stage': 'dev'}))
+        _run(argparse.Namespace(**{**vars(args), 'stage': 'holdout', 'reuse_completed': True}))
+        return
     if args.new_dev and args.stage != 'dev':
         raise ConfigError('--new-dev допустим только с --stage dev')
     synthetic = args.data == "synthetic"
@@ -706,9 +743,10 @@ def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=No
             raise ConfigError("--stage policies requires an existing dev split")
     split = _split(cfg, df, split_path, df_hash)
     if args.stage in {"holdout", "policies"}:
-        holdout_cfg = cfg if cfg.get("selection_space") else {**cfg, "methods": selected}
+        reuse_completed = getattr(args, 'reuse_completed', False)
+        holdout_cfg = cfg if cfg.get("selection_space") and not reuse_completed else {**cfg, "methods": selected}
         _holdout_all(holdout_cfg, df, split, settings, beta, results_dir, df_hash, args.force, args.dev_sources, names, probe_context=probe_context,
-                     policies_only=args.stage == "policies")
+                     policies_only=args.stage == "policies", reuse_completed=reuse_completed)
     else:
         dev_frame = df.set_index(df["id"].astype(str), drop=False).loc[split.dev_ids].copy()
         dev_frame["group"] = dev_frame.index.map(split.groups)
@@ -1066,7 +1104,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="приватный YAML с tokenizer_path, tokenizer_fingerprint и context_window")
     p_run = sub.add_parser("run", help="прогнать методы из конфига")
     p_run.add_argument("config", help="YAML-конфиг эксперимента")
-    p_run.add_argument("--stage", choices=["plan", "dev", "policies", "holdout"], required=True)
+    p_run.add_argument("--stage", choices=["plan", "dev", "policies", "holdout", "cycle"], required=True,
+                       help="cycle: выполнить dev и holdout на синтетике")
     p_run.add_argument("--plan-outer-repeats", type=int, choices=range(4),
                        help="в расчёте плана: 0 — только итоговый подбор на dev, по умолчанию 3 повтора")
     p_run.add_argument("--force", action="store_true",

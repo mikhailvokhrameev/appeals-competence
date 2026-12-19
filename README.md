@@ -29,6 +29,16 @@ uv run python -m appeals.cli run experiments/configs/smoke.yaml --stage dev --da
 uv run python -m appeals.cli run experiments/configs/smoke.yaml --stage holdout --data synthetic --fake --out /tmp/appeals-smoke
 ```
 
+На синтетике обе стадии выбранного метода можно выполнить одной командой:
+
+```bash
+uv run python -m appeals.cli run experiments/configs/exp1.yaml --stage cycle --data synthetic --out /tmp/appeals-exp1 --methods all_cb
+```
+
+Для следующего метода оставьте тот же конфиг и каталог. Метрики и манифест
+каждой стадии сохраняются в `<out>/<эксперимент>/<метод>/<стадия>/`.
+Повторный запуск проверяет совместимость уже сохранённых стадий.
+
 Словарный `keywords` не входит в подтверждающее сравнение до установления
 происхождения правил. Его технический dev на синтетике запускается отдельно:
 

@@ -87,6 +87,22 @@ def test_cli_holdout_needs_dev(env):
         _run("holdout", results)
 
 
+def test_synthetic_cycle_adds_method_without_repeating_completed_stages(env, tmp_path):
+    _, out = env
+    config = _config(tmp_path, methods=[{"method": "all_cb"}, {"method": "tfidf_lr"}])
+    args = ("--data", "synthetic", "--methods")
+    assert _run("cycle", out, *args, "all_cb", config=config) == 0
+    log = out / "_state/locks/holdout_access.log"
+    first_access = log.read_bytes()
+    assert _run("cycle", out, *args, "all_cb", "tfidf_lr", config=config) == 0
+    assert (out / "smoke/tfidf_lr/holdout/metrics.json").is_file()
+    second_access = log.read_bytes()
+    assert second_access.startswith(first_access)
+    assert len(second_access.splitlines()) == len(first_access.splitlines()) + 1
+    assert _run("cycle", out, *args, "all_cb", "tfidf_lr", config=config) == 0
+    assert log.read_bytes() == second_access
+
+
 def test_cli_holdout_twice_needs_force(env, capsys):
     data, results = env
     _run("dev", results)
