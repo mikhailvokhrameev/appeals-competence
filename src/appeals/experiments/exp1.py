@@ -76,7 +76,7 @@ def _cascade_control_sources(manifests, declarations, identities=None):
 
 
 def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, split, *,
-            beta: float = .5, beta_robustness=(.25, 1.), n_boot: int = 2000, n_permutations: int = 99999, comparison_protocol=None) -> dict:
+            beta: float = .5, beta_robustness=(.25, 1.), n_boot: int = 2000, n_permutations: int = 99999, comparison_protocol=None, dependent_rows: bool = False) -> dict:
     """Сравнить методы на одном holdout; записать comparison.json и сводные metrics/manifest.
 
     По умолчанию манифест и порог читаются из `<results_dir>/<method>/holdout/`.
@@ -97,6 +97,7 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
         raise HarnessError("данные не соответствуют составу отложенной выборки")
     rows = by_id.loc[split.holdout_ids]
     y = rows['label'].astype(int).to_numpy()
+    dependent_rows = dependent_rows or split.params.get('dependent_rows') is True
     group_of = split.groups
     groups = np.array([group_of[i] for i in split.holdout_ids])
     banks = rows.banks.astype(bool).to_numpy()
@@ -194,12 +195,11 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
                 return lambda idx: binary_metrics(y[idx], pred[idx], b)['fbeta']
             diff = paired_bootstrap_diff(statistic(best), statistic(name), len(y), groups,
                                          n_boot=n_boot, seed=split.seed, return_n_valid=True)
-            mc = mcnemar(y, predictions[best][1], predictions[name][1])
+            mc = mcnemar(y, predictions[best][1], predictions[name][1], groups=groups, dependent=dependent_rows)
             pairs[f'{best} vs {name}'] = {'mcnemar_p': mc['pvalue'], 'b': mc['b'], 'c': mc['c'],
                                          'diff_fbeta_ci': list(diff[:3]), 'n_boot_valid': diff[3],
                                          'permutation': paired_group_permutation(y, predictions[best][1], predictions[name][1], groups, beta=b, n_permutations=n_permutations, seed=split.seed),
-                                         'mcnemar': {**mc, 'independent_rows': len(np.unique(groups)) == len(y),
-                                                     'valid_group_evidence': len(np.unique(groups)) == len(y),
+                                         'mcnemar': {**mc,
                                                      'error_rate_difference_a_minus_b': (mc['c'] - mc['b']) / len(y),
                                                      'metric': 'error_rate'}}
         return {'beta': b, 'best_by_fbeta': best, 'methods': summaries, 'pairs': pairs}

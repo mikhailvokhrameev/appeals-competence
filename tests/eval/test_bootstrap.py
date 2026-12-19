@@ -122,3 +122,27 @@ def test_valid_resample_count_reported():
     assert n_all == 50
     *_, n_diff = paired_bootstrap_diff(stat, stat, 100, np.arange(100), n_boot=300, return_n_valid=True)
     assert n_diff == n_valid
+
+
+def test_mcnemar_skips_p_for_dependent_observations(monkeypatch):
+    import appeals.eval.bootstrap as bootstrap
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('p-value must not be computed')
+
+    monkeypatch.setattr(bootstrap, 'binomtest', forbidden)
+    y = [1, 1, 0, 0]
+    a, b = [1, 0, 0, 1], [0, 1, 0, 0]
+    for options, reason in [({'groups': [1, 1, 2, 3]}, 'repeated_groups'),
+                            ({'groups': [1, 2, 3, 4], 'dependent': True}, 'known_dependence')]:
+        result = mcnemar(y, a, b, **options)
+        assert (result['b'], result['c']) == (1, 2)
+        assert result['pvalue'] is None
+        assert result['independent_rows'] is False
+        assert result['reason'] == reason
+
+
+def test_mcnemar_unique_groups_retains_exact_test():
+    result = mcnemar([1, 1, 1, 1], [1, 1, 1, 1], [0, 0, 0, 0], groups=[1, 2, 3, 4])
+    assert result['pvalue'] == 0.125
+    assert mcnemar([1], [1], [1], groups=[1])['pvalue'] == 1.0

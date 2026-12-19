@@ -78,3 +78,24 @@ def test_diagnostics_include_empty_and_degenerate_subgroups(exp1_synthetic_run, 
     assert '| accurate | Прочие | precision | 0 |' in text
     assert '| 1 | 7 | True |' in text
     assert '| 0 | 0 | False |' in text
+
+
+def test_load_report_masks_historical_dependent_mcnemar_in_all_views(tmp_path):
+    import json
+    from appeals.report import load_report
+
+    path = tmp_path / 'exp1' / 'comparison.json'
+    path.parent.mkdir()
+    pair = {'mcnemar_p': 0.01, 'mcnemar': {'b': 3, 'c': 1, 'pvalue': 0.01, 'independent_rows': False}}
+    original = {'manifest': {'data_source': 'synthetic'}, 'pairs': {'a vs b': pair},
+                'robustness': {'1.0': {'pairs': {'a vs b': pair}}}}
+    path.write_text(json.dumps(original))
+    before = path.read_bytes()
+    result, _, _ = load_report('exp1', tmp_path)
+    for view in (result, result['robustness']['1.0']):
+        item = view['pairs']['a vs b']
+        assert item['mcnemar_p'] is None
+        assert item['mcnemar']['pvalue'] is None
+        assert item['mcnemar']['reason'] == 'historical_dependent_rows'
+        assert (item['mcnemar']['b'], item['mcnemar']['c']) == (3, 1)
+    assert path.read_bytes() == before

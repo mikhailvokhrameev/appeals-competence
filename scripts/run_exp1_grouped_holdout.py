@@ -78,7 +78,7 @@ def llm_scores(directory, settings, profile, jobs, backend, run_hash, n_records)
     return {name: values.tolist() for name, values in scores.items()}, report
 
 
-def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, seed):
+def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, seed, dependent_rows=False):
     n = len(labels)
     decisions = combine_scores(methods, scores, n)
     scores = {name: np.asarray(values) for name, values in scores.items()}
@@ -121,8 +121,7 @@ def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, 
                                         n_permutations=comparison["permutations"], seed=seed)
         pairs[f"{first} vs {second}"] = {"fbeta_difference_ci": list(interval[:3]),
                                          "n_boot_valid": interval[3], "permutation": test,
-                                         "mcnemar": {**mcnemar(labels, a, b),
-                                                      "independent_rows": len(np.unique(groups)) == n}}
+                                         "mcnemar": mcnemar(labels, a, b, groups=groups, dependent=dependent_rows)}
     adjusted = holm_adjust({key: value["permutation"]["pvalue"] for key, value in pairs.items()},
                            comparison["alpha"])
     for key, value in pairs.items():
@@ -205,7 +204,8 @@ def execute(args, settings, split, seal, cfg, profiles, models, scenarios, polic
         atomic_json(reservation.directory / "scores.json",
                     {"protocol_hash": package["protocol_hash"], "scores": scores})
         atomic_json(reservation.directory / "metrics.json",
-                    {**summarize(labels, groups, banks, scores, methods, scenarios, comparison, seed=split.seed),
+                    {**summarize(labels, groups, banks, scores, methods, scenarios, comparison, seed=split.seed,
+                                 dependent_rows=split.params.get('dependent_rows') is True),
                      "usage": usage, "base_cost": {name: item["cost"] for name, item in base.items()}})
         status = "results_written"
     finally:

@@ -19,7 +19,9 @@ def test_compare_reports_pairs_against_best(comparison_inputs):
     assert result == saved
     assert saved['best_by_fbeta'] == 'accurate'
     pair = saved['pairs']['accurate vs baseline']
-    assert pair['mcnemar_p'] < .05 and pair['diff_fbeta_ci'][1] > 0
+    assert pair['mcnemar_p'] is None and pair['diff_fbeta_ci'][1] > 0
+    assert pair['mcnemar']['pvalue'] is None
+    assert pair['mcnemar']['reason'] == 'repeated_groups'
     assert saved['robustness']['0.25']['best_by_fbeta'] == 'accurate'
     assert saved['robustness']['1.0']['pairs']
     assert saved['methods']['accurate']['cost_per_1000']['tokens_in'] == 10000

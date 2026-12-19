@@ -93,19 +93,35 @@ def paired_bootstrap_diff(
     return _result(diff, values, alpha, return_n_valid)
 
 
-def mcnemar(y, yhat_a, yhat_b) -> dict:
+def mcnemar(y, yhat_a, yhat_b, *, groups=None, dependent=False) -> dict:
     """Точный двусторонний тест МакНемара по несогласным парам.
 
     b — A верен, B неверен; c — A неверен, B верен. Без несогласных пар p-value = 1.0.
+    Уникальность групп не доказывает независимость: её необходимо обосновать отдельно.
     """
     y = np.asarray(y)
     ok_a = np.asarray(yhat_a) == y
     ok_b = np.asarray(yhat_b) == y
     b = int(np.sum(ok_a & ~ok_b))
     c = int(np.sum(~ok_a & ok_b))
+    if groups is not None:
+        groups = np.asarray(groups)
+        if groups.shape != y.shape:
+            raise ValueError("groups must match labels")
+        repeated = len(np.unique(groups)) != len(y)
+        independent = not (repeated or dependent)
+        metadata = {"independent_rows": None if independent else False, "valid_group_evidence": None if independent else False,
+                    "reason": "repeated_groups" if repeated else "known_dependence" if dependent else None}
+        if not independent:
+            return {"b": b, "c": c, "pvalue": None, **metadata}
+    else:
+        metadata = {}
+        if dependent:
+            return {"b": b, "c": c, "pvalue": None, "independent_rows": False,
+                    "valid_group_evidence": False, "reason": "known_dependence"}
     if b + c == 0:
-        return {"b": b, "c": c, "pvalue": 1.0}
-    return {"b": b, "c": c, "pvalue": float(binomtest(b, b + c, 0.5).pvalue)}
+        return {"b": b, "c": c, "pvalue": 1.0, **metadata}
+    return {"b": b, "c": c, "pvalue": float(binomtest(b, b + c, 0.5).pvalue), **metadata}
 
 
 def paired_group_permutation(y, pred_a, pred_b, groups, *, beta, n_permutations, seed):
