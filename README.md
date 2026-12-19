@@ -15,6 +15,20 @@ cp .env.example .env         # заполнить значения, .env не к
 uv run pytest                # тесты
 ```
 
+Синтетический dev базового метода и последующая оценка выполняются в
+изолированном каталоге:
+
+```bash
+uv run python -m appeals.cli run experiments/configs/smoke.yaml --stage dev --data synthetic --fake --out /tmp/appeals-smoke
+uv run python -m appeals.cli run experiments/configs/smoke.yaml --stage holdout --data synthetic --fake --out /tmp/appeals-smoke
+```
+
+Повторный dev использует сохранённый результат после проверки контекста и
+целостности файлов. При несовместимом или старом состоянии без контрольных
+сумм требуется отдельное решение о новом dev (`--new-dev`); сам по себе новый
+dev не даёт нового допуска к holdout. Для сохранённых реальных результатов
+не запускайте новый dev ради восстановления этих контрольных сумм.
+
 Приватные конфиги, созданные скриптами `prepare_base_dev.py` и
 `prepare_exp1_reduced_plan.py`, можно переносить вместе с соседним
 `protocol.yaml`. Поле `protocol_path_base: config` задаёт путь протокола

@@ -215,6 +215,49 @@ def test_cli_freezes_full_config_and_resumes_aggregate_failure(tmp_path, monkeyp
         cli.main(args + ['--stage', 'holdout'])
 
 
+def test_cli_reuses_compatible_dev_and_rejects_changed_context(tmp_path, monkeypatch):
+    import yaml
+    from appeals import cli
+    from appeals.models.trivial import AllCB
+
+    root = Path(__file__).resolve().parents[2]
+    cfg = yaml.safe_load((root / 'experiments/configs/smoke.yaml').read_text())
+    cfg['bootstrap'] = {'n_boot': 5}
+    config = tmp_path / 'config.yaml'
+    config.write_text(yaml.safe_dump(cfg))
+    output = tmp_path / 'results'
+    args = ['run', str(config), '--data', 'synthetic', '--fake', '--out', str(output), '--stage', 'dev']
+    assert cli.main(args) == 0
+    manifest = json.loads((output / 'smoke/all_cb/dev/manifest.json').read_text())
+    assert manifest['runtime']['code']
+    assert manifest['runtime']['dependencies']['numpy']
+    assert manifest['runtime']['python']
+    assert manifest['execution'] == {'stage': 'dev', 'status': 'completed', 'device': 'cpu'}
+    monkeypatch.setattr(AllCB, 'fit', lambda *a: pytest.fail('repeated dev fit'))
+    assert cli.main(args) == 0
+    cfg['bootstrap']['n_boot'] = 6
+    config.write_text(yaml.safe_dump(cfg))
+    with pytest.raises(SystemExit):
+        cli.main(args)
+    assert not (output / '_state/locks/holdout_access.log').exists()
+
+
+def test_cli_rejects_changed_dev_export(tmp_path):
+    import yaml
+    from appeals import cli
+
+    root = Path(__file__).resolve().parents[2]
+    cfg = yaml.safe_load((root / 'experiments/configs/smoke.yaml').read_text())
+    config = tmp_path / 'config.yaml'
+    config.write_text(yaml.safe_dump(cfg))
+    output = tmp_path / 'results'
+    args = ['run', str(config), '--data', 'synthetic', '--fake', '--out', str(output), '--stage', 'dev']
+    assert cli.main(args) == 0
+    (output / 'smoke/all_cb/dev/metrics.json').write_text('{}')
+    with pytest.raises(SystemExit):
+        cli.main(args)
+
+
 def test_cli_checks_every_frozen_artifact_before_any_holdout_prediction(tmp_path, monkeypatch):
     import yaml
     from appeals import cli

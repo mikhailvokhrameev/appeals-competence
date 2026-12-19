@@ -170,6 +170,8 @@ def _manifest(cfg: dict, spec: dict, digest: str, df_hash: str, split: Split, be
     return {"name": cfg["name"], "stage": stage, "method_spec": spec, "data_hash": df_hash,
             "split_fingerprint": split.fingerprint(), "config_hash": digest, "seed": split.seed, "beta": beta,
             "data_source": cfg["data_source"],
+            "execution": {"stage": stage, "status": "completed",
+                          "device": "cpu" if spec.get("method") == "all_cb" else "not_recorded"},
             "cost_per_item": cost.per_item(n), "frozen": frozen,
             "score_kind": frozen.get("score_kind", "uncalibrated_score")}
 
@@ -332,9 +334,16 @@ def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, *,
                "manifest": _manifest(cfg, spec, digest, df_hash, split, beta, dev.cost, len(dev.oof), "dev",
                                      dev.frozen)}
     payload["manifest"].update(public_protocol(seal))
+    payload["manifest"]["runtime"] = seal["runtime"]
     payload["manifest"]["selected_spec"] = dev.selected_spec
     payload["manifest"]["selection_cost"] = vars(selection.cost) if selection else vars(dev.cost)
     path = write_results(out_dir, payload, raw_index)
+    state['dev_checksums'] = {
+        'dev_oof.csv': hashlib.sha256((run_dir / 'dev_oof.csv').read_bytes()).hexdigest(),
+        **{item: hashlib.sha256((out_dir / item).read_bytes()).hexdigest()
+           for item in ('manifest.json', 'metrics.json')},
+    }
+    atomic_json(run_dir / 'dev.json', state)
     # вложенные ключи (stages, band_candidates) печатаются отдельно
     shown = ", ".join(f"{k}={v:.3f}" for k, v in dev.dev_metrics.items() if isinstance(v, (int, float)))
     band = f"; полоса {dev.frozen['band']}" if "band_candidates" in dev.dev_metrics else ""
@@ -421,6 +430,7 @@ def _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir
     seal = json.loads(seal_bytes)
     atomic_bytes(run_dir / "holdout_protocol.json", seal_bytes)
     manifest.update(public_protocol(seal))
+    manifest['runtime'] = seal['runtime']
     manifest.update(selected_spec=dev.selected_spec, score_kind=dev.score_kind,
                     holdout_frozen=res.frozen, holdout_evaluations=res.evaluations,
                     dev_git_commit=state.get("git_commit", "unknown"),
@@ -564,6 +574,8 @@ def run(args: argparse.Namespace) -> int:
 
 
 def _run(args: argparse.Namespace) -> None:
+    if args.new_dev and args.stage != 'dev':
+        raise ConfigError('--new-dev допустим только с --stage dev')
     synthetic = args.data == "synthetic"
     results_dir = Path(args.results_dir or (SMOKE_RESULTS_DIR if synthetic else RESULTS_DIR))
     # синтетика: всё состояние рядом с результатами, настоящий APPEALS_DATA_DIR не трогаем
@@ -655,6 +667,23 @@ def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=No
             run_dir = settings.data_dir / "runs" / name / method
             out_dir = results_dir / name / method / "dev"
             try:
+                if (run_dir / 'dev.json').exists() and not args.new_dev:
+                    dev, state = _load_dev(run_dir, spec, split, df_hash, beta, settings)
+                    if dev.final_state.get('context') != _protocol_context(cfg):
+                        raise HarnessError('experiment/search protocol changed; use --new-dev')
+                    from appeals.eval.harness import preflight_holdout_sources
+                    preflight_holdout_sources([(spec, dev)], df, split, settings, beta=beta,
+                                              n_boot=int(cfg.get('bootstrap', {}).get('n_boot', 2000)))
+                    if not all((out_dir / item).is_file() for item in ('manifest.json', 'metrics.json')):
+                        raise HarnessError('dev export incomplete; use --new-dev')
+                    files = {'dev_oof.csv': run_dir / 'dev_oof.csv',
+                             **{item: out_dir / item for item in ('manifest.json', 'metrics.json')}}
+                    if state.get('dev_checksums') != {
+                        name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in files.items()
+                    }:
+                        raise HarnessError('dev checkpoint or export changed; use --new-dev')
+                    print(f'dev {method}: совместимый результат сохранён -> {out_dir}')
+                    continue
                 _dev(cfg, spec, dev_frame, split, settings, beta, run_dir, out_dir, df_hash,
                      raw_index=raw_index, research=research)
             except BudgetError:
@@ -970,6 +999,7 @@ def main(argv: list[str] | None = None) -> int:
                        help="в расчёте плана: 0 — только итоговый подбор на dev, по умолчанию 3 повтора")
     p_run.add_argument("--force", action="store_true",
                        help="повторно оценить отложенную выборку (пишется в overrides.log; агрегаты — в holdout-N/)")
+    p_run.add_argument('--new-dev', action='store_true', help='явно выполнить новый dev вместо сохранённого')
     p_run.add_argument("--results-dir", "--out", dest="results_dir",
                        help="куда писать агрегаты (по умолчанию experiments/results; с --data synthetic — "
                             "experiments/results/smoke)")
