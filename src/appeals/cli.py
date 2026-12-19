@@ -3,7 +3,8 @@
 Дымовой прогон конфига без данных Банка: `--data synthetic --fake --out DIR` — данные и правило метки из
 data/synthetic-sample (блок `data` конфига игнорируется), подделки вместо эмбеддера, всё состояние (разбиение,
 оценки, замки, кэш) — в `DIR/_state`, APPEALS_DATA_DIR не нужен и не затрагивается. Без `--out` синтетика
-пишется в experiments/results/smoke (в .gitignore). Подделки (`--fake`, APPEALS_FAKE_BACKENDS) допустимы только
+пишется в experiments/results/smoke (в .gitignore). Синтетический режим всегда использует поддельные бэкенды.
+Подделки (`--fake`, APPEALS_FAKE_BACKENDS) допустимы только
 с `--data synthetic`: иначе они израсходовали бы единственную оценку отложенной выборки на настоящих данных.
 
 Раскладка (всё с ID и оценками — вне git, в APPEALS_DATA_DIR):
@@ -601,7 +602,7 @@ def _run(args: argparse.Namespace) -> None:
     results_dir = Path(args.results_dir or (SMOKE_RESULTS_DIR if synthetic else RESULTS_DIR))
     # синтетика: всё состояние рядом с результатами, настоящий APPEALS_DATA_DIR не трогаем
     settings = load_settings(Path(".env"), state_dir=results_dir / "_state" if synthetic else None)
-    if args.fake:
+    if synthetic or args.fake:
         settings = dataclasses.replace(settings, fake_backends=True)
     if settings.fake_backends and not synthetic:
         _fail("подделки (--fake, APPEALS_FAKE_BACKENDS) допустимы только с --data synthetic: на настоящих данных "
@@ -729,7 +730,7 @@ def curve(args: argparse.Namespace) -> int:
         synthetic = args.data == 'synthetic'
         root = Path(args.results_dir or SMOKE_RESULTS_DIR)
         settings = load_settings(Path('.env'), state_dir=root / '_state' if synthetic else None)
-        if args.fake:
+        if synthetic or args.fake:
             settings = dataclasses.replace(settings, fake_backends=True)
         if settings.fake_backends and not synthetic:
             raise ConfigError('fake backends require synthetic data')

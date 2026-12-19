@@ -18,6 +18,10 @@ uv run pytest                # тесты
 Синтетический dev базового метода и последующая оценка выполняются в
 изолированном каталоге:
 
+Параметр `--data synthetic` принудительно включает поддельные LLM и эмбеддер:
+настроенные сетевые адреса и модели при этом не используются. Состояние и
+замки находятся в `<out>/_state`.
+
 ```bash
 uv run python -m appeals.cli run experiments/configs/smoke.yaml --stage dev --data synthetic --fake --out /tmp/appeals-smoke
 uv run python -m appeals.cli run experiments/configs/smoke.yaml --stage holdout --data synthetic --fake --out /tmp/appeals-smoke
