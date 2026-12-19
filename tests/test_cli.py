@@ -98,6 +98,39 @@ def test_cli_holdout_twice_needs_force(env, capsys):
     assert (data / "locks" / "overrides.log").exists()
 
 
+def test_cli_keeps_reservation_from_prediction_through_export(env, monkeypatch):
+    import fcntl
+
+    data, results = env
+    _run('dev', results)
+    predict = AllCB.predict_proba
+    write = cli.write_results
+    observed = []
+
+    def assert_reserved(stage):
+        leases = list((data / 'locks' / 'reservations').rglob('lease'))
+        assert len(leases) == 1
+        assert len((data / 'locks' / 'holdout_access.log').read_text().splitlines()) == 1
+        with leases[0].open('rb') as stream:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        observed.append(stage)
+
+    def checked_predict(self, texts, meta):
+        assert_reserved('predict')
+        return predict(self, texts, meta)
+
+    def checked_write(*args, **kwargs):
+        assert_reserved('export')
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(AllCB, 'predict_proba', checked_predict)
+    monkeypatch.setattr(cli, 'write_results', checked_write)
+    assert _run('holdout', results) == 0
+    assert observed[-1] == 'export'
+    assert observed[:-1] and set(observed[:-1]) == {'predict'}
+
+
 def test_cli_second_holdout_refused_cleanly(env, capsys, sample_df):
     data, results = env
     _run("dev", results)

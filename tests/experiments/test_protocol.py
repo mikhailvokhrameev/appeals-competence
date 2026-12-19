@@ -118,13 +118,29 @@ def test_failed_aggregate_write_is_resumable_same_protocol(sample_df, sample_spl
     from appeals.eval import harness
     dev = harness.run_dev({'method': 'all_cb'}, sample_df, sample_split, settings)
     first = harness.prepare_holdout({'method': 'all_cb'}, dev, sample_df, sample_split, settings, tmp_path)
-    harness.lock_holdout(first, tmp_path)
+    harness.check_holdout_reservation(first)
     # Simulate a writer failure after scores/legacy lock, before aggregate completion.
     first.reservation.finish('failed')
     monkeypatch.setattr(harness, '_predict', lambda *a: pytest.fail('repeated checkpointed prediction'))
     resumed = harness.prepare_holdout({'method': 'all_cb'}, dev, sample_df, sample_split, settings, tmp_path)
     assert (resumed.p == first.p).all()
     resumed.reservation.finish('failed')
+
+
+def test_open_reservation_returns_existing_evaluation_without_side_effects(sample_df, sample_split, settings, tmp_path):
+    from types import SimpleNamespace
+    from appeals.eval import harness
+
+    with pytest.raises(harness.HarnessError, match='reserved'):
+        harness.check_holdout_reservation(SimpleNamespace())
+    dev = harness.run_dev({'method': 'all_cb'}, sample_df, sample_split, settings)
+    pending = harness.prepare_holdout({'method': 'all_cb'}, dev, sample_df, sample_split, settings, tmp_path)
+    before = {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+    assert harness.check_holdout_reservation(pending) == pending.evaluations
+    assert {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()} == before
+    pending.reservation.finish('failed')
+    with pytest.raises(harness.HarnessError, match='reserved'):
+        harness.check_holdout_reservation(pending)
 
 
 def test_checkpoint_resume_preserves_cost(sample_df, sample_split, settings, tmp_path, monkeypatch):

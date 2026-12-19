@@ -57,7 +57,7 @@ from appeals.eval.harness import (
     HoldoutLockedError,
     check_holdout_lock,
     config_hash,
-    lock_holdout,
+    check_holdout_reservation,
     prepare_holdout,
     run_dev,
     score_holdout,
@@ -545,7 +545,7 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
         for spec, dev, *_ in items:
             pending.append(prepare_holdout(spec, dev, df, split, settings, lock_dir, force, beta=beta, n_boot=n_boot))
         for (spec, dev, state, run_dir, out_dir), p in zip(items, pending):
-            n_eval = lock_holdout(p, lock_dir, force)
+            n_eval = check_holdout_reservation(p)
             run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             res = score_holdout(p, dev, df, split, beta, n_boot, n_eval)
             _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir, df_hash, force, n_boot,

@@ -1092,8 +1092,8 @@ def prepare_holdout(
     return pending
 
 
-def lock_holdout(pending: PendingHoldout, lock_dir: Path, force: bool = False) -> int:
-    """Return the pre-prediction audit count, keeping the lease until export completes."""
+def check_holdout_reservation(pending: PendingHoldout) -> int:
+    """Check the open lease and return its existing pre-prediction audit count."""
     if not hasattr(pending, 'reservation') or pending.reservation.stream.closed:
         raise HarnessError('holdout must be atomically reserved before predicting')
     return pending.evaluations
@@ -1160,7 +1160,7 @@ def run_holdout(
     pending = prepare_holdout(method_spec, dev, df, split, settings, lock_dir, force, beta=beta, n_boot=n_boot,
                               recover_saved=publish is not None and not force)
     try:
-        evaluations = lock_holdout(pending, lock_dir, force)
+        evaluations = check_holdout_reservation(pending)
         result = score_holdout(pending, dev, df, split, beta, n_boot, evaluations)
         if publish is not None:
             publish(result)
