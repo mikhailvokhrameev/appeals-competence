@@ -14,6 +14,7 @@ import warnings
 
 from sklearn.exceptions import InconsistentVersionWarning
 
+from appeals.experiments.grouped import ROUTES
 from appeals.config import load_settings
 from appeals.data.split import Split
 from appeals.eval.harness import _score_contract
@@ -25,7 +26,6 @@ from freeze_exp1_grouped_dev import BASE_METHODS, BETA, FreezeError, read_json
 PROMPTS = {name for name, _, _ in COMPONENTS}
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SNAPSHOTS = set(BASE_METHODS) | PROMPTS
-ROUTES = {"cascade": ["llm_zero", "llm_verify"], "hybrid": ["encoder_lr", "llm_few"]}
 
 
 def checked_seal(path, expected=None):

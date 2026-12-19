@@ -17,37 +17,13 @@ import pandas as pd
 
 from appeals.config import load_settings
 from appeals.experiments.exp3 import apply_three_way
-from appeals.eval.routing import RoutingPolicy, apply_routing
+from appeals.experiments.grouped import ROUTES, combine_scores
 from appeals.experiments.protocol import digest
 from appeals.models.llm.client import FakeLLM
-from check_exp1_grouped_freeze import PROJECT_ROOT, ROUTES, SNAPSHOTS, checked_seal, private_bundle, restore_checked_bundle
+from check_exp1_grouped_freeze import PROJECT_ROOT, checked_seal, private_bundle, restore_checked_bundle
 from freeze_exp1_grouped_dev import BASE_METHODS, FreezeError
 from freeze_exp1_grouped_three_outcomes import POLICY_FILE, load_bound_policies
 from score_exp1_grouped_base import SYNTHETIC_TEXTS
-
-
-def combine_scores(methods, component_scores, records):
-    """Apply the frozen direct and routed decisions to aligned component scores."""
-    if set(component_scores) != SNAPSHOTS:
-        raise FreezeError("отсутствуют оценки зафиксированных компонентов")
-    scores = {name: np.asarray(values, dtype=float) for name, values in component_scores.items()}
-    for name, values in scores.items():
-        if (values.shape != (records,) or not np.isfinite(values).all()
-                or ((values < 0) | (values > 1)).any()
-                or (name == "all_cb" and not np.equal(values, 1).all())):
-            raise FreezeError(f"{name}: получены некорректные оценки")
-    results = {}
-    for name, values in scores.items():
-        threshold = methods[name]["threshold"]
-        decisions = values.astype(int) if threshold is None else (values >= threshold).astype(int)
-        results[name] = {"decisions": decisions.tolist()}
-    for name, (first, second) in ROUTES.items():
-        route = RoutingPolicy(**{key: float(value) for key, value in methods[name]["policy"].items()})
-        first_scores = scores[first]
-        routed = (first_scores >= route.low) & (first_scores < route.high)
-        decisions = apply_routing(first_scores, scores[second], route)
-        results[name] = {"decisions": decisions.tolist(), "routed": int(routed.sum())}
-    return results
 
 
 def run_base(base_python, base_source, protocol_hash):

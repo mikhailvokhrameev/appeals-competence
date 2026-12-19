@@ -18,6 +18,7 @@ import pandas as pd
 from appeals.cli import REPO_ROOT
 from appeals.eval.metrics import best_threshold, binary_metrics
 from appeals.eval.routing import apply_routing, fit_routing
+from appeals.experiments.grouped import ROUTES
 from appeals.experiments.protocol import atomic_json
 from collect_exp1_dev_votes import COMPONENTS, VOTES
 from run_exp1_llm_exploratory import prepare_dev
@@ -68,10 +69,9 @@ def fit(y, scores, encoder, beta):
                            "confusion_counts": metrics["confusion_counts"]}
     # Every invocation of the second LLM stage uses exactly three logical calls.
     cost = np.full(len(y), VOTES)
-    for name, first, second in (
-        ("cascade", scores["llm_zero"], scores["llm_verify"]),
-        ("hybrid", encoder, scores["llm_few"]),
-    ):
+    components = {**scores, "encoder_lr": encoder}
+    for name, stages in ROUTES.items():
+        first, second = (components[stage] for stage in stages)
         policy = fit_routing(y, first, second, cost, beta)
         decisions = apply_routing(first, second, policy)
         metrics = binary_metrics(y, decisions, beta=beta)

@@ -26,8 +26,8 @@ from appeals.eval.metrics import binary_metrics
 from appeals.eval.results import _clean
 from appeals.experiments.exp3 import _quality, apply_three_way, flow_estimate
 from appeals.experiments.protocol import atomic_json, digest, freeze_protocol, reserve_holdout
-from check_exp1_grouped_freeze import PROJECT_ROOT, ROUTES, checked_seal, private_bundle, restore_checked_bundle
-from check_exp1_grouped_pipeline import combine_scores
+from check_exp1_grouped_freeze import PROJECT_ROOT, checked_seal, private_bundle, restore_checked_bundle
+from appeals.experiments.grouped import ROUTES, combine_scores
 from collect_exp1_dev_votes import COMPONENTS, VOTES, setup_database, summary
 from exp1_grouped_api import APIProfile, APIProfileError, collect_api_votes, score_jobs
 from freeze_exp1_grouped_dev import BASE_METHODS, BETA, FreezeError, check_access
