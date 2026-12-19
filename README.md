@@ -20,7 +20,9 @@ uv run pytest                # тесты
 
 Параметр `--data synthetic` принудительно включает поддельные LLM и эмбеддер:
 настроенные сетевые адреса и модели при этом не используются. Состояние и
-замки находятся в `<out>/_state`.
+замки находятся в `<out>/_state`. Каталог результата не должен пересекаться
+с настроенными `APPEALS_DATA_DIR` и `APPEALS_CACHE_DIR` или содержать
+символические ссылки.
 
 ```bash
 uv run python -m appeals.cli run experiments/configs/smoke.yaml --stage dev --data synthetic --fake --out /tmp/appeals-smoke

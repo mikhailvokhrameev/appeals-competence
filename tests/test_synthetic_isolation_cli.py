@@ -46,3 +46,122 @@ def test_unknown_method_reports_selection_and_available_methods(tmp_path, monkey
     error = capsys.readouterr().err
     assert 'wrong_method' in error and 'all_cb' in error
     assert not (tmp_path / 'out').exists()
+
+
+@pytest.mark.parametrize('variable', ['APPEALS_DATA_DIR', 'APPEALS_CACHE_DIR'])
+def test_synthetic_run_rejects_output_inside_real_directory(tmp_path, monkeypatch, variable):
+    monkeypatch.chdir(tmp_path)
+    real = tmp_path / 'real'
+    real.mkdir()
+    marker = real / 'marker'
+    marker.write_text('unchanged')
+    monkeypatch.setenv(variable, str(real))
+    config = Path(cli.REPO_ROOT) / 'experiments/configs/smoke.yaml'
+    with pytest.raises(SystemExit) as failure:
+        cli.main(['run', str(config), '--stage', 'dev', '--data', 'synthetic',
+                  '--out', str(real / 'synthetic')])
+    assert failure.value.code == 2
+    assert list(real.iterdir()) == [marker]
+    assert marker.read_text() == 'unchanged'
+
+
+def test_synthetic_run_rejects_state_symlink_to_real_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    real = tmp_path / 'real'
+    real.mkdir()
+    monkeypatch.setenv('APPEALS_DATA_DIR', str(real))
+    out = tmp_path / 'out'
+    out.mkdir()
+    (out / '_state').symlink_to(real, target_is_directory=True)
+    config = Path(cli.REPO_ROOT) / 'experiments/configs/smoke.yaml'
+    with pytest.raises(SystemExit) as failure:
+        cli.main(['run', str(config), '--stage', 'dev', '--data', 'synthetic', '--out', str(out)])
+    assert failure.value.code == 2
+    assert list(real.iterdir()) == []
+
+
+@pytest.mark.parametrize('command', ['exp3-smoke', 'onejev-compare-smoke'])
+def test_synthetic_smoke_rejects_output_inside_real_directory(tmp_path, monkeypatch, command):
+    monkeypatch.chdir(tmp_path)
+    real = tmp_path / 'real'
+    real.mkdir()
+    monkeypatch.setenv('APPEALS_DATA_DIR', str(real))
+    with pytest.raises(SystemExit) as failure:
+        cli.main([command, '--out', str(real / 'synthetic')])
+    assert failure.value.code == 2
+    assert list(real.iterdir()) == []
+
+
+def test_synthetic_check_data_rejects_real_state_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    real = tmp_path / 'real'
+    real.mkdir()
+    monkeypatch.setenv('APPEALS_DATA_DIR', str(real))
+    monkeypatch.setattr(cli, 'SMOKE_RESULTS_DIR', real)
+    config = Path(cli.REPO_ROOT) / 'experiments/configs/smoke.yaml'
+    with pytest.raises(SystemExit) as failure:
+        cli.main(['check-data', str(config), '--data', 'synthetic'])
+    assert failure.value.code == 2
+    assert list(real.iterdir()) == []
+
+
+def test_synthetic_run_rejects_experiment_name_as_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    real = tmp_path / 'real'
+    real.mkdir()
+    monkeypatch.setenv('APPEALS_DATA_DIR', str(real))
+    config = yaml.safe_load((Path(cli.REPO_ROOT) / 'experiments/configs/smoke.yaml').read_text())
+    config.update(name=str(real / 'escaped'), split_name='safe')
+    path = tmp_path / 'config.yaml'
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(SystemExit) as failure:
+        cli.main(['run', str(path), '--stage', 'dev', '--data', 'synthetic', '--out', str(tmp_path / 'out')])
+    assert failure.value.code == 2
+    assert list(real.iterdir()) == []
+
+
+def test_synthetic_curve_rejects_split_name_as_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    real = tmp_path / 'real'
+    real.mkdir()
+    monkeypatch.setenv('APPEALS_DATA_DIR', str(real))
+    config = yaml.safe_load((Path(cli.REPO_ROOT) / 'experiments/configs/exp2.yaml').read_text())
+    config['split_name'] = str(real / 'escaped')
+    path = tmp_path / 'config.yaml'
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(SystemExit) as failure:
+        cli.main(['curve', str(path), '--data', 'synthetic', '--out', str(tmp_path / 'out')])
+    assert failure.value.code == 2
+    assert list(real.iterdir()) == []
+
+
+@pytest.mark.parametrize('command,source_flag', [('run', '--dev-sources'), ('compare', '--sources')])
+def test_synthetic_rejects_source_as_path(tmp_path, monkeypatch, command, source_flag):
+    monkeypatch.chdir(tmp_path)
+    real = tmp_path / 'real'
+    real.mkdir()
+    monkeypatch.setenv('APPEALS_DATA_DIR', str(real))
+    config = Path(cli.REPO_ROOT) / 'experiments/configs/smoke.yaml'
+    stage = ['--stage', 'holdout'] if command == 'run' else []
+    with pytest.raises(SystemExit) as failure:
+        cli.main([command, str(config), *stage, '--data', 'synthetic', '--out', str(tmp_path / 'out'),
+                  source_flag, str(real)])
+    assert failure.value.code == 2
+    assert list(real.iterdir()) == []
+
+
+@pytest.mark.parametrize('command', ['run', 'compare'])
+def test_synthetic_rejects_method_as_path(tmp_path, monkeypatch, command):
+    monkeypatch.chdir(tmp_path)
+    real = tmp_path / 'real'
+    real.mkdir()
+    monkeypatch.setenv('APPEALS_DATA_DIR', str(real))
+    config = yaml.safe_load((Path(cli.REPO_ROOT) / 'experiments/configs/smoke.yaml').read_text())
+    config['methods'] = [{'method': str(real)}]
+    path = tmp_path / 'config.yaml'
+    path.write_text(yaml.safe_dump(config))
+    stage = ['--stage', 'dev'] if command == 'run' else []
+    with pytest.raises(SystemExit) as failure:
+        cli.main([command, str(path), *stage, '--data', 'synthetic', '--out', str(tmp_path / 'out')])
+    assert failure.value.code == 2
+    assert list(real.iterdir()) == []

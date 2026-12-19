@@ -38,6 +38,7 @@ import argparse
 import dataclasses
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -90,6 +91,24 @@ def _fail(message: str) -> None:
     raise SystemExit(2)
 
 
+def _check_synthetic_output(root: Path) -> None:
+    """Keep synthetic outputs disjoint from configured private data and cache."""
+    output = root.resolve()
+    for variable in ('APPEALS_DATA_DIR', 'APPEALS_CACHE_DIR'):
+        value = os.environ.get(variable)
+        if value:
+            protected = Path(value).resolve()
+            if output.is_relative_to(protected) or protected.is_relative_to(output):
+                raise ConfigError(f'синтетический каталог результата пересекается с {variable}')
+    if not output.exists():
+        return
+    def unreadable(_error):
+        raise ConfigError('не удалось проверить синтетический каталог результата')
+    for directory, dirs, files in os.walk(output, followlinks=False, onerror=unreadable):
+        if any((Path(directory) / name).is_symlink() for name in (*dirs, *files)):
+            raise ConfigError('символические ссылки внутри синтетического каталога результата запрещены')
+
+
 def _load_data(cfg: dict, settings: Settings, synthetic: bool = False) -> pd.DataFrame:
     data = SYNTHETIC_DATA if synthetic else cfg["data"]
     base = REPO_ROOT / data["dir"] if data.get("dir") else settings.data_dir
@@ -110,11 +129,14 @@ def _counts(df: pd.DataFrame) -> str:
     return f"строк {n}, «ЦБ» {cb} ({pct(cb)}), «не ЦБ» {n - cb} ({pct(n - cb)})"
 
 
-def _split_name(cfg: dict) -> str:
-    name = cfg.get("split_name", cfg["name"])
+def _path_component(name, label: str) -> str:
     if not isinstance(name, str) or not name or Path(name).name != name or name in {".", ".."}:
-        raise ConfigError("split_name must be a single filename component")
+        raise ConfigError(f"{label} must be a single filename component")
     return name
+
+
+def _split_name(cfg: dict) -> str:
+    return _path_component(cfg.get("split_name", cfg["name"]), "split_name")
 
 
 def _split(cfg: dict, df: pd.DataFrame, path: Path | None, df_hash: str, *, create: bool = True) -> Split:
@@ -602,6 +624,8 @@ def _run(args: argparse.Namespace) -> None:
     results_dir = Path(args.results_dir or (SMOKE_RESULTS_DIR if synthetic else RESULTS_DIR))
     # синтетика: всё состояние рядом с результатами, настоящий APPEALS_DATA_DIR не трогаем
     settings = load_settings(Path(".env"), state_dir=results_dir / "_state" if synthetic else None)
+    if synthetic:
+        _check_synthetic_output(results_dir)
     if synthetic or args.fake:
         settings = dataclasses.replace(settings, fake_backends=True)
     if settings.fake_backends and not synthetic:
@@ -609,6 +633,9 @@ def _run(args: argparse.Namespace) -> None:
               "они израсходовали бы отложенную выборку")
     from appeals.config import load_experiment_config
     cfg = load_experiment_config(Path(args.config))
+    _path_component(cfg.get('name'), 'name')
+    for source in args.dev_sources or []:
+        _path_component(source, 'dev source')
     if "curve_candidates" in cfg:
         raise ConfigError("для этого профиля используйте команду curve")
     outer_repeats = getattr(args, "plan_outer_repeats", None)
@@ -654,6 +681,8 @@ def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=No
     _apply_declared_statistics(cfg)
     cfg["data_source"] = "synthetic" if synthetic else "real"
     cfg['_frozen_context'] = {k: v for k, v in cfg.items() if k not in {'name', 'split_name', 'data_source', 'methods'}}
+    for spec in cfg['methods']:
+        _path_component(spec.get('method'), 'method')
     names = [str(spec.get("method")) for spec in cfg["methods"]]
     dup = sorted({n for n in names if names.count(n) > 1})
     if dup:
@@ -731,11 +760,17 @@ def curve(args: argparse.Namespace) -> int:
         synthetic = args.data == 'synthetic'
         root = Path(args.results_dir or SMOKE_RESULTS_DIR)
         settings = load_settings(Path('.env'), state_dir=root / '_state' if synthetic else None)
+        if synthetic:
+            _check_synthetic_output(root)
         if synthetic or args.fake:
             settings = dataclasses.replace(settings, fake_backends=True)
         if settings.fake_backends and not synthetic:
             raise ConfigError('fake backends require synthetic data')
         plan = getattr(args, 'plan', False)
+        from appeals.config import load_experiment_config
+        cfg = load_experiment_config(Path(args.config))
+        _path_component(cfg.get('name'), 'name')
+        _split_name(cfg)
         result = execute(Path(args.config), settings, synthetic=synthetic,
                          probe_context_path=getattr(args, 'probe_context', None), plan=plan)
         if plan:
@@ -764,6 +799,8 @@ def _check_data(args: argparse.Namespace) -> None:
     """Только чтение и агрегаты: ни ID, ни текстов в выводе; на диск ничего не пишется."""
     synthetic = args.data == "synthetic"
     settings = load_settings(Path(".env"), state_dir=SMOKE_RESULTS_DIR / "_state" if synthetic else None)
+    if synthetic:
+        _check_synthetic_output(SMOKE_RESULTS_DIR)
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
     data = SYNTHETIC_DATA if synthetic else cfg["data"]
     base = REPO_ROOT / data["dir"] if data.get("dir") else settings.data_dir
@@ -801,10 +838,17 @@ def compare_results(args: argparse.Namespace) -> int:
             path = REPO_ROOT / 'experiments/configs' / f'{args.experiment}.yaml'
         from appeals.config import load_experiment_config
         cfg = load_experiment_config(path)
+        _path_component(cfg.get('name'), 'name')
+        for source in args.sources or []:
+            _path_component(source, 'source')
+        for spec in cfg['methods']:
+            _path_component(spec.get('method'), 'method')
         _apply_declared_statistics(cfg)
         synthetic = args.data == 'synthetic'
         root = Path(args.results_dir or (SMOKE_RESULTS_DIR if synthetic else RESULTS_DIR))
         settings = load_settings(Path('.env'), state_dir=root / '_state' if synthetic else None)
+        if synthetic:
+            _check_synthetic_output(root)
         df = _load_data(cfg, settings, synthetic)
         sources = args.sources or [cfg['name']]
         # Сравнение только читает существующее разбиение, новое не строит.
@@ -961,6 +1005,8 @@ def exp3_smoke(args: argparse.Namespace) -> int:
 
     root = Path(args.out)
     try:
+        load_settings(Path('.env'), state_dir=root / '_state')
+        _check_synthetic_output(root)
         root.mkdir(parents=True, exist_ok=False)
         settings = Settings(data_dir=root / '_state', cache_dir=root / '_state' / 'cache', fake_backends=True)
         df = _load_data({}, settings, synthetic=True)
@@ -1059,6 +1105,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == 'onejev-compare-smoke':
         from appeals.experiments.onejev_smoke import execute
         try:
+            load_settings(Path('.env'), state_dir=Path(args.out) / '_state')
+            _check_synthetic_output(Path(args.out))
             execute(Path(args.out))
         except FileExistsError:
             _fail('укажите новый каталог результата')
