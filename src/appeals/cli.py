@@ -731,6 +731,9 @@ def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=No
                               f"доступны: {', '.join(names) or 'нет'}")
         names = list(args.methods)
     selected = [spec for spec in cfg['methods'] if spec['method'] in names]
+    if cfg.get('grouped_smoke'):
+        _run_grouped_smoke(args, cfg, settings, synthetic, results_dir, names)
+        return
     name, beta = cfg["name"], float(cfg.get("beta", 0.5))
     df = _load_data(cfg, settings, synthetic)
     df_hash = data_hash(df)
@@ -789,6 +792,48 @@ def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=No
     if args.force and args.stage == "holdout":
         print(f"--force: повторная оценка отложенной выборки записана в {settings.data_dir / 'locks' / 'overrides.log'}; "
               "зафиксируйте это и причину в docs/journal")
+
+
+def _run_grouped_smoke(args, cfg, settings, synthetic, results_dir, names):
+    import fcntl
+
+    from appeals.experiments.grouped import components_for
+
+    if not synthetic or args.stage not in {'dev', 'holdout'} or args.force or args.new_dev or args.dev_sources:
+        raise ConfigError('групповая проверка требует синтетики и текущего комплекта dev/holdout')
+    if cfg.get('selection_space') or cfg.get('split', {}).get('n_repeats') != 1:
+        raise ConfigError('групповая проверка требует одного прохода OOF и фиксированных компонентов')
+    components = components_for(names)
+    if set(components) - {spec['method'] for spec in cfg['methods']}:
+        raise ConfigError('в конфиге отсутствуют компоненты выбранных методов')
+    for spec in cfg['methods']:
+        if spec['method'] in {'llm_zero', 'llm_few', 'llm_verify'} and (
+                spec.get('n_runs') != 3 or spec.get('scoring_mode') != 'votes'):
+            raise ConfigError('групповая проверка требует трёх голосов каждого LLM-компонента')
+    settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (settings.data_dir / 'grouped-smoke.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _grouped_smoke_stage(args, cfg, settings, results_dir, names, components)
+
+
+def _grouped_smoke_stage(args, cfg, settings, results_dir, names, components):
+    from appeals.experiments.grouped import ROUTES
+    from appeals.experiments.grouped_smoke import publish_routes
+
+    routes = [name for name in names if name in ROUTES]
+    df = _load_data(cfg, settings, synthetic=True)
+    split_path = settings.data_dir / 'splits' / f'{_split_name(cfg)}.json'
+    split = _split(cfg, df, split_path, data_hash(df), create=args.stage == 'dev')
+    if args.stage == 'holdout' and routes:
+        state = settings.data_dir / 'runs' / cfg['name']
+        if any(not (state / name / 'dev.json').is_file() for name in routes):
+            raise HarnessError('для составных методов сначала выполните dev')
+        publish_routes(cfg, df, split, settings.data_dir, results_dir, routes, 'dev')
+    component_args = argparse.Namespace(**{
+        **vars(args), 'methods': list(components), 'reuse_completed': True,
+    })
+    _run_config(component_args, {**cfg, 'grouped_smoke': False}, settings, True, results_dir)
+    publish_routes(cfg, df, split, settings.data_dir, results_dir, routes, args.stage)
 
 
 def curve(args: argparse.Namespace) -> int:

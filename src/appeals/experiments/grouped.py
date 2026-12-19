@@ -38,3 +38,9 @@ def combine_scores(methods, component_scores, records):
             decisions = values.astype(int) if threshold is None else (values >= threshold).astype(int)
             results[name] = {"decisions": decisions.tolist()}
     return results
+
+
+def fit_route(labels, first, second, beta):
+    from appeals.eval.routing import fit_routing
+
+    return fit_routing(labels, first, second, np.full(len(labels), 3), beta)

@@ -17,8 +17,8 @@ import pandas as pd
 
 from appeals.cli import REPO_ROOT
 from appeals.eval.metrics import best_threshold, binary_metrics
-from appeals.eval.routing import apply_routing, fit_routing
-from appeals.experiments.grouped import ROUTES
+from appeals.eval.routing import apply_routing
+from appeals.experiments.grouped import ROUTES, fit_route
 from appeals.experiments.protocol import atomic_json
 from collect_exp1_dev_votes import COMPONENTS, VOTES
 from run_exp1_llm_exploratory import prepare_dev
@@ -67,12 +67,10 @@ def fit(y, scores, encoder, beta):
         metrics = binary_metrics(y, probability >= threshold, beta=beta)
         results[method] = {"threshold": threshold, "fbeta": metrics["fbeta"],
                            "confusion_counts": metrics["confusion_counts"]}
-    # Every invocation of the second LLM stage uses exactly three logical calls.
-    cost = np.full(len(y), VOTES)
     components = {**scores, "encoder_lr": encoder}
     for name, stages in ROUTES.items():
         first, second = (components[stage] for stage in stages)
-        policy = fit_routing(y, first, second, cost, beta)
+        policy = fit_route(y, first, second, beta)
         decisions = apply_routing(first, second, policy)
         metrics = binary_metrics(y, decisions, beta=beta)
         routed = int(((first >= policy.low) & (first < policy.high)).sum())

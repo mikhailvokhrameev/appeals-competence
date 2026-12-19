@@ -103,6 +103,29 @@ def test_synthetic_cycle_adds_method_without_repeating_completed_stages(env, tmp
     assert log.read_bytes() == second_access
 
 
+def test_grouped_smoke_reuses_component_results_when_adding_methods(env):
+    _, out = env
+    config = SMOKE.with_name('exp1_grouped_smoke.yaml')
+    root = out / 'exp1_grouped_smoke'
+    assert _run('cycle', out, '--data', 'synthetic', '--methods', 'hybrid', config=config) == 0
+    assert {path.name for path in root.iterdir()} == {'hybrid', 'encoder_lr', 'llm_few'}
+    before = {path: path.read_bytes() for path in root.rglob('*.json')}
+    log = out / '_state/locks/holdout_access.log'
+    assert len(log.read_text().splitlines()) == 2
+    assert _run('cycle', out, '--data', 'synthetic', config=config) == 0
+    assert len(list(root.glob('*/holdout/metrics.json'))) == 8
+    assert len(log.read_text().splitlines()) == 6
+    assert all(path.read_bytes() == value for path, value in before.items())
+    dev = out / '_state/runs/exp1_grouped_smoke/hybrid/dev.json'
+    saved = json.loads(dev.read_text())
+    saved['policy']['second_threshold'] = .123
+    dev.write_text(json.dumps(saved))
+    with pytest.raises(SystemExit) as failure:
+        _run('holdout', out, '--data', 'synthetic', '--methods', 'hybrid', config=config)
+    assert failure.value.code == 2
+    assert len(log.read_text().splitlines()) == 6
+
+
 def test_cli_holdout_twice_needs_force(env, capsys):
     data, results = env
     _run("dev", results)
