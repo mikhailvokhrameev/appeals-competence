@@ -258,6 +258,45 @@ def test_cli_rejects_changed_dev_export(tmp_path):
         cli.main(args)
 
 
+def test_cli_reuses_legacy_dev_without_new_checksums(tmp_path, monkeypatch):
+    import yaml
+    from appeals import cli
+    from appeals.models.trivial import AllCB
+
+    root = Path(__file__).resolve().parents[2]
+    config = tmp_path / 'config.yaml'
+    config.write_text(yaml.safe_dump(yaml.safe_load((root / 'experiments/configs/smoke.yaml').read_text())))
+    output = tmp_path / 'results'
+    args = ['run', str(config), '--data', 'synthetic', '--fake', '--out', str(output), '--stage', 'dev']
+    assert cli.main(args) == 0
+    state_path = output / '_state/runs/smoke/all_cb/dev.json'
+    state = json.loads(state_path.read_text())
+    del state['dev_checksums']
+    state_path.write_text(json.dumps(state))
+    monkeypatch.setattr(AllCB, 'fit', lambda *a: pytest.fail('repeated dev fit'))
+    assert cli.main(args) == 0
+
+
+def test_cli_recovers_interrupted_dev_export(tmp_path, monkeypatch):
+    import yaml
+    from appeals import cli
+    from appeals.models.trivial import AllCB
+
+    root = Path(__file__).resolve().parents[2]
+    config = tmp_path / 'config.yaml'
+    config.write_text(yaml.safe_dump(yaml.safe_load((root / 'experiments/configs/smoke.yaml').read_text())))
+    output = tmp_path / 'results'
+    args = ['run', str(config), '--data', 'synthetic', '--fake', '--out', str(output), '--stage', 'dev']
+    writer = cli.write_results
+    monkeypatch.setattr(cli, 'write_results', lambda *a: (_ for _ in ()).throw(ValueError('interrupted')))
+    with pytest.raises(ValueError, match='interrupted'):
+        cli.main(args)
+    monkeypatch.setattr(cli, 'write_results', writer)
+    monkeypatch.setattr(AllCB, 'fit', lambda *a: pytest.fail('repeated dev fit'))
+    assert cli.main(args) == 0
+    assert (output / 'smoke/all_cb/dev/manifest.json').is_file()
+
+
 def test_cli_checks_every_frozen_artifact_before_any_holdout_prediction(tmp_path, monkeypatch):
     import yaml
     from appeals import cli
