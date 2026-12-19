@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import yaml
+import pytest
 
 from appeals import cli
 from appeals.models import registry
@@ -28,3 +29,15 @@ def test_synthetic_run_never_constructs_real_llm(tmp_path, monkeypatch):
     state = json.loads((out / '_state/runs/smoke/llm_zero/dev.json').read_text())
     assert state['llm'] == {'fake': True}
     assert not (tmp_path / 'real').exists()
+
+
+def test_unknown_method_reports_selection_and_available_methods(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    config = Path(cli.REPO_ROOT) / 'experiments/configs/smoke.yaml'
+    with pytest.raises(SystemExit) as failure:
+        cli.main(['run', str(config), '--stage', 'dev', '--data', 'synthetic',
+                  '--out', str(tmp_path / 'out'), '--methods', 'wrong_method'])
+    assert failure.value.code == 2
+    error = capsys.readouterr().err
+    assert 'wrong_method' in error and 'all_cb' in error
+    assert not (tmp_path / 'out').exists()

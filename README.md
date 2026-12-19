@@ -27,6 +27,20 @@ uv run python -m appeals.cli run experiments/configs/smoke.yaml --stage dev --da
 uv run python -m appeals.cli run experiments/configs/smoke.yaml --stage holdout --data synthetic --fake --out /tmp/appeals-smoke
 ```
 
+Словарный `keywords` не входит в подтверждающее сравнение до установления
+происхождения правил. Его технический dev на синтетике запускается отдельно:
+
+```bash
+uv run python -m appeals.cli run experiments/configs/keywords_smoke.yaml --stage dev --data synthetic --out /tmp/appeals-keywords
+```
+
+Это проверка контура, её показатели не являются результатами исследования.
+OneJev также не входит в обязательное сравнение; условия и команда отдельного
+синтетического пилота приведены в [описании пилота](docs/methods/onejev-pilot.md).
+Прежние подходы с тематическими LLM-признаками и CatBoost, кластеризацией
+эмбеддингов и синонимической аугментацией в этот контур не перенесены;
+команд их запуска в этом репозитории нет.
+
 Повторный dev использует сохранённый результат после проверки контекста и
 целостности файлов. Старые состояния без контрольных сумм OOF автоматически
 не переиспользуются: сохраните имеющиеся результаты. Для несовместимого

@@ -661,7 +661,8 @@ def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=No
     if args.methods:
         unknown = set(args.methods) - set(names)
         if unknown:
-            raise ConfigError('неизвестные методы в --methods')
+            raise ConfigError(f"методы не найдены в конфиге: {', '.join(sorted(unknown))}; "
+                              f"доступны: {', '.join(names) or 'нет'}")
         names = list(args.methods)
     selected = [spec for spec in cfg['methods'] if spec['method'] in names]
     name, beta = cfg["name"], float(cfg.get("beta", 0.5))

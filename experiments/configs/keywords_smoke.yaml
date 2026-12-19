@@ -1,0 +1,17 @@
+# Только техническая проверка словаря; не входит в подтверждающее сравнение.
+name: keywords_smoke
+execution_admitted: false
+data:
+  labeled: [labeled.jsonl]
+  rule: label_rule.yaml
+split:
+  holdout_n_splits: 2
+  n_folds: 3
+  n_repeats: 2
+  seed: 20261022
+  near_dup_threshold: 0.9
+beta: 0.5
+bootstrap:
+  n_boot: 500
+methods:
+  - method: keywords
