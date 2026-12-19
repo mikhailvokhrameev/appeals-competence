@@ -337,6 +337,9 @@ def _dev(cfg, spec, df, split, settings, beta, run_dir, out_dir, df_hash, *,
     payload["manifest"]["runtime"] = seal["runtime"]
     payload["manifest"]["selected_spec"] = dev.selected_spec
     payload["manifest"]["selection_cost"] = vars(selection.cost) if selection else vars(dev.cost)
+    state['dev_payload'] = payload
+    state['dev_oof_sha256'] = hashlib.sha256((run_dir / 'dev_oof.csv').read_bytes()).hexdigest()
+    atomic_json(run_dir / 'dev.json', state)
     path = write_results(out_dir, payload, raw_index)
     state['dev_checksums'] = {
         'dev_oof.csv': hashlib.sha256((run_dir / 'dev_oof.csv').read_bytes()).hexdigest(),
@@ -410,28 +413,19 @@ def _load_dev(run_dir: Path, spec: dict, split: Split, df_hash: str, beta: float
     return dev, state
 
 
-def _recover_dev_export(cfg, spec, dev, state, split, beta, run_dir, out_dir, df_hash, raw_index):
+def _recover_dev_export(state, run_dir, out_dir, raw_index):
     """Recreate interrupted aggregate export from the protected dev state."""
-    from appeals.experiments.protocol import atomic_json, public_protocol
+    from appeals.experiments.protocol import atomic_json
     checksums = state.get('dev_checksums', {})
     files = {'dev_oof.csv': run_dir / 'dev_oof.csv',
              **{name: out_dir / name for name in ('manifest.json', 'metrics.json')}}
+    if (not state.get('dev_payload') or
+            state.get('dev_oof_sha256') != hashlib.sha256(files['dev_oof.csv'].read_bytes()).hexdigest()):
+        raise HarnessError('dev checkpoint cannot be verified; preserve saved results')
     if any(path.exists() and name in checksums and
            hashlib.sha256(path.read_bytes()).hexdigest() != checksums[name] for name, path in files.items()):
         raise HarnessError('dev checkpoint or export changed; cannot recover')
-    seal = json.loads((Path(dev.final_state['directory']) / 'protocol.json').read_text(encoding='utf-8'))
-    digest = config_hash(spec, dev.frozen, split.fingerprint(), df_hash)
-    manifest = _manifest(cfg, spec, digest, df_hash, split, beta, dev.cost, len(dev.oof), 'dev', dev.frozen)
-    manifest.update(public_protocol(seal), runtime=seal['runtime'], selected_spec=dev.selected_spec)
-    selection_cost = CostLog()
-    for candidate in state.get('selection_candidates', []):
-        selection_cost.add(CostLog(**candidate['cost']))
-    manifest['selection_cost'] = vars(selection_cost if state.get('selection_candidates') else dev.cost)
-    payload = {'stage': 'dev', 'method': spec['method'], 'hypotheses': cfg.get('hypotheses', []),
-               'threshold': dev.threshold, 'thresholds_by_repeat': dev.thresholds_by_repeat,
-               'metrics': dev.dev_metrics, 'n_dev': len(split.dev_ids), 'n_repeats': len(split.folds),
-               'manifest': manifest}
-    write_results(out_dir, payload, raw_index)
+    write_results(out_dir, state['dev_payload'], raw_index)
     state['dev_checksums'] = {name: hashlib.sha256(path.read_bytes()).hexdigest()
                               for name, path in files.items()}
     atomic_json(run_dir / 'dev.json', state)
@@ -702,7 +696,7 @@ def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=No
                     preflight_holdout_sources([(spec, dev)], df, split, settings, beta=beta,
                                               n_boot=int(cfg.get('bootstrap', {}).get('n_boot', 2000)))
                     if not all((out_dir / item).is_file() for item in ('manifest.json', 'metrics.json')):
-                        _recover_dev_export(cfg, spec, dev, state, split, beta, run_dir, out_dir, df_hash, raw_index)
+                        _recover_dev_export(state, run_dir, out_dir, raw_index)
                     files = {'dev_oof.csv': run_dir / 'dev_oof.csv',
                              **{item: out_dir / item for item in ('manifest.json', 'metrics.json')}}
                     checksums = state.get('dev_checksums')
@@ -711,17 +705,7 @@ def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=No
                                          for name, path in files.items()}:
                             raise HarnessError('dev checkpoint or export changed; use --new-dev')
                     else:
-                        from appeals.eval.results import _clean
-                        manifest = json.loads(files['manifest.json'].read_text(encoding='utf-8'))
-                        metrics = json.loads(files['metrics.json'].read_text(encoding='utf-8'))
-                        expected = {'method_spec': spec, 'data_hash': df_hash,
-                                    'split_fingerprint': split.fingerprint(),
-                                    'protocol_hash': dev.final_state['protocol_hash']}
-                        if (any(manifest.get(k) != v for k, v in expected.items())
-                                or metrics.get('metrics') != _clean(state['dev_metrics'])
-                                or metrics.get('threshold') != state['threshold']):
-                            raise HarnessError('legacy dev export does not match protected state')
-                        print(f'dev {method}: старое состояние без контрольных сумм OOF', file=sys.stderr)
+                        raise HarnessError('legacy dev has no checksums; preserve saved results')
                     print(f'dev {method}: совместимый результат сохранён -> {out_dir}')
                     continue
                 _dev(cfg, spec, dev_frame, split, settings, beta, run_dir, out_dir, df_hash,

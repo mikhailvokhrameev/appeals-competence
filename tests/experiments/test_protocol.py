@@ -258,7 +258,7 @@ def test_cli_rejects_changed_dev_export(tmp_path):
         cli.main(args)
 
 
-def test_cli_reuses_legacy_dev_without_new_checksums(tmp_path, monkeypatch):
+def test_cli_rejects_legacy_dev_without_new_checksums(tmp_path, monkeypatch):
     import yaml
     from appeals import cli
     from appeals.models.trivial import AllCB
@@ -274,7 +274,8 @@ def test_cli_reuses_legacy_dev_without_new_checksums(tmp_path, monkeypatch):
     del state['dev_checksums']
     state_path.write_text(json.dumps(state))
     monkeypatch.setattr(AllCB, 'fit', lambda *a: pytest.fail('repeated dev fit'))
-    assert cli.main(args) == 0
+    with pytest.raises(SystemExit):
+        cli.main(args)
 
 
 def test_cli_recovers_interrupted_dev_export(tmp_path, monkeypatch):
