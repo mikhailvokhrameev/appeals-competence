@@ -298,6 +298,30 @@ def test_cli_recovers_interrupted_dev_export(tmp_path, monkeypatch):
     assert (output / 'smoke/all_cb/dev/manifest.json').is_file()
 
 
+def test_new_dev_does_not_open_another_holdout(tmp_path):
+    import yaml
+    from appeals import cli
+
+    root = Path(__file__).resolve().parents[2]
+    cfg = yaml.safe_load((root / 'experiments/configs/smoke.yaml').read_text())
+    cfg['bootstrap'] = {'n_boot': 5}
+    config = tmp_path / 'config.yaml'
+    config.write_text(yaml.safe_dump(cfg))
+    output = tmp_path / 'results'
+    args = ['run', str(config), '--data', 'synthetic', '--fake', '--out', str(output)]
+    assert cli.main(args + ['--stage', 'dev']) == 0
+    assert cli.main(args + ['--stage', 'holdout']) == 0
+    cfg['bootstrap']['n_boot'] = 6
+    config.write_text(yaml.safe_dump(cfg))
+    try:
+        cli.main(args + ['--stage', 'dev', '--new-dev'])
+    except SystemExit:
+        pass  # The existing reservation can also prevent refinalization.
+    with pytest.raises(SystemExit):
+        cli.main(args + ['--stage', 'holdout'])
+    assert not (output / 'smoke/all_cb/holdout-2').exists()
+
+
 def test_cli_checks_every_frozen_artifact_before_any_holdout_prediction(tmp_path, monkeypatch):
     import yaml
     from appeals import cli
