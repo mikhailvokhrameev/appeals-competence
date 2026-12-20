@@ -212,3 +212,61 @@ def test_partial_dev_resumes_other_components_with_remaining_budget(tmp_path):
         collect(db, SyntheticCompletions(), None, jobs, limits, single_attempt=True)
         assert summary(db, jobs, limits)["status"] == "ok"
         assert summary(db, jobs, limits)["attempts"] == 9
+
+
+def test_saved_grouped_comparison_preserves_confirmatory_family_and_adds_twenty_pairs():
+    from itertools import combinations
+
+    from appeals.eval.bootstrap import holm_adjust
+    from appeals.experiments.exp1 import CONFIRMATORY_PAIRS
+    from appeals.experiments.grouped import ROUTES, combine_scores
+    from compare_exp1_grouped_pairs import compare_pairs
+    from plan_exp1_grouped_holdout import CONTROLS
+    from run_exp1_grouped_holdout import summarize
+
+    labels = np.array([0, 0, 1, 1, 0, 1])
+    groups = np.array([0, 0, 1, 1, 2, 3])
+    banks = np.array([False, True, False, True, True, False])
+    scores = {
+        "all_cb": [1] * 6,
+        "tfidf_lr": labels.tolist(),
+        "encoder_lr": [.1, .9, .8, .2, .2, .9],
+        "llm_zero": [.1, .1, .7, .8, .3, .4],
+        "llm_few": [.1, .9, .7, .8, .3, .1],
+        "llm_verify": [.9, .1, .7, .8, .9, .9],
+    }
+    methods = {name: {"threshold": .5} for name in scores}
+    methods["all_cb"]["threshold"] = None
+    for name in ROUTES:
+        methods[name] = {"threshold": .5, "policy": {"low": .25, "high": .75, "second_threshold": .5}}
+    comparison = {"methods": sorted(methods), "controls": CONTROLS, "pairs": CONFIRMATORY_PAIRS,
+                  "beta": .5, "bootstrap": 20, "permutations": 16, "alpha": .05, "correction": "holm"}
+    original = summarize(labels, groups, banks, scores, methods, {}, comparison, seed=42)["confirmatory_pairs"]
+    decisions = {name: np.asarray(item["decisions"])
+                 for name, item in combine_scores(methods, scores, len(labels)).items()}
+    # Older saved aggregates used a row-level McNemar p-value even with repeated groups.
+    legacy = {key: {**value, "mcnemar": {
+        **value["mcnemar"], "pvalue": 1.0, "reason": None, "valid_group_evidence": None,
+    }} for key, value in original.items()}
+    output = compare_pairs(labels, groups, decisions, comparison, legacy, seed=42)
+    assert output["confirmatory_pairs"] == original
+    exploratory = output["exploratory_pairs"]
+    assert len(exploratory) == 20
+    keys = [frozenset(CONTROLS.get(name, name) for name in key.split(" vs "))
+            for key in [*original, *exploratory]]
+    assert len(keys) == len(set(keys)) == 28
+    assert set(keys) == {frozenset(pair) for pair in combinations(decisions, 2)}
+    assert output["effect_direction"] == "F_beta(first) - F_beta(second)"
+    effect = exploratory["hybrid vs tfidf_lr"]
+    assert effect["fbeta_difference_ci"][0] < 0
+    assert effect["n_boot_valid"] == 20
+    assert effect["permutation"]["draws"] == 16
+    assert effect["mcnemar"]["c"] > 0
+    assert all(value["mcnemar"]["pvalue"] is None and value["mcnemar"]["reason"] == "repeated_groups"
+               for value in [*original.values(), *exploratory.values()])
+    correction = holm_adjust({key: value["permutation"]["pvalue"]
+                              for key, value in exploratory.items()}, .05)
+    assert {key: value["holm"] for key, value in exploratory.items()} == correction
+
+    with pytest.raises(FreezeError, match="состав восьми исходных сравнений"):
+        compare_pairs(labels, groups, decisions, comparison, {}, seed=42)
