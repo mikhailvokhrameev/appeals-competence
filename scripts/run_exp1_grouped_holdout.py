@@ -20,11 +20,11 @@ import yaml
 from appeals.cli import _load_data
 from appeals.config import load_settings
 from appeals.data.load import data_hash
-from appeals.eval.bootstrap import holm_adjust, mcnemar, paired_bootstrap_diff, paired_group_permutation
+from appeals.eval.bootstrap import mcnemar
 from appeals.eval.harness import _append_access, _freeze_lock, _metrics_with_ci
-from appeals.eval.metrics import binary_metrics
 from appeals.eval.results import _clean
-from appeals.experiments.exp3 import _quality, apply_three_way, flow_estimate
+from appeals.experiments.exp1 import comparison_family
+from appeals.experiments.exp3 import evaluate_three_way
 from appeals.experiments.protocol import atomic_json, digest, freeze_protocol, reserve_holdout
 from check_exp1_grouped_freeze import PROJECT_ROOT, checked_seal, private_bundle, restore_checked_bundle
 from appeals.experiments.grouped import ROUTES, combine_scores, standalone_calls
@@ -117,36 +117,29 @@ def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, 
         per_method[name]["routes_to_second_stage"] = routed
         per_method[name]["logical_calls_if_executed_separately"] = standalone_calls(name, n, routed)
 
+    family = comparison_family(comparison["pairs"], assignments, labels, groups, beta=BETA,
+                               n_boot=samples, n_permutations=comparison["permutations"],
+                               seed=seed, alpha=comparison["alpha"])
     pairs = {}
     for first, second in comparison["pairs"]:
-        a, b = assignments[first], assignments[second]
-
-        def stat(prediction):
-            return lambda idx: binary_metrics(labels[idx], prediction[idx], BETA)["fbeta"]
-
-        interval = paired_bootstrap_diff(stat(a), stat(b), n, groups, n_boot=samples,
-                                         seed=seed, return_n_valid=True)
-        test = paired_group_permutation(labels, a, b, groups, beta=BETA,
-                                        n_permutations=comparison["permutations"], seed=seed)
-        pairs[f"{first} vs {second}"] = {"fbeta_difference_ci": list(interval[:3]),
-                                         "n_boot_valid": interval[3], "permutation": test,
-                                         "mcnemar": mcnemar(labels, a, b, groups=groups, dependent=dependent_rows)}
-    adjusted = holm_adjust({key: value["permutation"]["pvalue"] for key, value in pairs.items()},
-                           comparison["alpha"])
-    for key, value in pairs.items():
-        value["holm"] = adjusted[key]
+        key = f"{first} vs {second}"
+        result = family[key]
+        pairs[key] = {"fbeta_difference_ci": result["diff_fbeta_ci"],
+                      "n_boot_valid": result["n_boot_valid"], "permutation": result["permutation"],
+                      "mcnemar": mcnemar(labels, assignments[first], assignments[second],
+                                         groups=groups, dependent=dependent_rows),
+                      "holm": result["holm"]}
 
     three_way = {}
     for name, policies in scenarios.items():
         matrix = np.column_stack([scores[stage] for stage in ROUTES.get(name, [name])])
         rows = []
         for policy in policies:
-            outcomes = apply_three_way(matrix, policy)
-            shares = flow_estimate(outcomes)["shares"]
-            item = {"x": policy.x, "y_max": policy.y_max, "basis": policy.basis, **shares,
+            outcomes, quality = evaluate_three_way(labels, matrix, policy)
+            shares = {key: quality[key] for key in ("keep", "cut", "review")}
+            item = {"x": policy.x, "y_max": policy.y_max, "basis": policy.basis, **quality,
                     "automatic_share": shares["cut"] + shares["keep"],
-                    "counts": {key: int((outcomes == key).sum()) for key in shares},
-                    **_quality(labels, outcomes)}
+                    "counts": {key: int((outcomes == key).sum()) for key in shares}}
             routed = 0
             if len(policy.boundaries) == 2:
                 low, high = policy.boundaries[0]

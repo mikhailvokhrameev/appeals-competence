@@ -119,7 +119,7 @@ def _exports(directory):
 
 def publish_three_way(cfg, df, split, state_root, names, stage):
     """Freeze three-outcome policies on dev and evaluate them from shared scores."""
-    from appeals.experiments.exp3 import ThreeWayPolicy, _quality, apply_three_way, flow_estimate
+    from appeals.experiments.exp3 import ThreeWayPolicy, evaluate_three_way
 
     registry = cfg.get('three_way_registry', {})
     ids = split.dev_ids if stage == 'dev' else split.holdout_ids
@@ -149,9 +149,8 @@ def publish_three_way(cfg, df, split, state_root, names, stage):
                 for item in dev['results']:
                     bounds = tuple(tuple(float(value) for value in pair) for pair in item['boundaries'])
                     policy = ThreeWayPolicy(**{**item, 'boundaries': bounds})
-                    decisions = apply_three_way(matrix, policy)
-                    shares = flow_estimate(decisions)['shares']
-                    results.append({'policy': item, **shares, **_quality(labels, decisions)})
+                    _, quality = evaluate_three_way(labels, matrix, policy)
+                    results.append({'policy': item, **quality})
             results = _clean(results)
             atomic_json(path, {'context': context, 'results': results, 'checksum': digest(results)})
         except (OSError, KeyError, ValueError) as err:

@@ -61,6 +61,12 @@ def _quality(y, decisions, weights=None):
             'cb_share_cut':float(np.sum(w[cut]*y[cut])/w[cut].sum()) if w[cut].sum()>0 else None}
 
 
+def evaluate_three_way(labels, scores, policy):
+    """Evaluate frozen decisions and common flow and quality metrics."""
+    decisions = apply_three_way(scores, policy)
+    return decisions, {**flow_estimate(decisions)['shares'], **_quality(labels, decisions)}
+
+
 def _lexicographic_min_index(*keys):
     """Linear reductions, retaining canonical ties without sorting candidates."""
     active=np.arange(len(keys[0]))
@@ -185,7 +191,8 @@ def predict_frozen_three_way(model, texts, meta, policies, *, binary_scores):
         if len(missing):
             if hasattr(model,'stage_counts'):
                 model.stage_counts['llm']+=len(missing)
-            values=np.asarray(model.llm.predict_proba([texts[i] for i in missing],
+            from appeals.experiments.execution import planned
+            values=np.asarray(planned("additional-second", "predict", len(missing), model.llm.predict_proba, [texts[i] for i in missing],
                 meta.iloc[missing].reset_index(drop=True)),float)
             if values.shape!=(len(missing),) or not np.isfinite(values).all():
                 if hasattr(model,'stage_counts'):

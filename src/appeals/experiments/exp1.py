@@ -35,6 +35,36 @@ EXPLORATORY_PAIRS = tuple(('keywords', m) for m in
     ('all_cb', 'tfidf_lr', 'encoder_lr', 'llm_zero', 'llm_few', 'cascade', 'hybrid'))
 
 
+def comparison_family(pairs, assignments, labels, groups, *, beta, n_boot, n_permutations, seed, alpha=None):
+    """Evaluate a declared family without selecting pairs from the observed results."""
+    records, pvalues = {}, {}
+
+    def statistic(prediction):
+        return lambda idx: binary_metrics(labels[idx], prediction[idx], beta)['fbeta']
+
+    for a, b in pairs:
+        key = f'{a} vs {b}'
+        if a not in assignments or b not in assignments:
+            records[key] = {'status': 'unavailable'}
+            pvalues[key] = 1.0
+            continue
+        pa, pb = assignments[a], assignments[b]
+        ci = paired_bootstrap_diff(statistic(pa), statistic(pb), len(labels), groups,
+                                   n_boot=n_boot, seed=seed, return_n_valid=True)
+        test = paired_group_permutation(labels, pa, pb, groups, beta=beta,
+                                        n_permutations=n_permutations, seed=seed)
+        records[key] = {'status': 'evaluated', 'diff_fbeta_ci': list(ci[:3]),
+                        'n_boot_valid': ci[3], 'permutation': test}
+        pvalues[key] = test['pvalue']
+    if alpha is not None:
+        correction = holm_adjust(pvalues, alpha)
+        for key, entry in records.items():
+            entry['holm'] = correction[key]
+            entry['supports_fbeta_difference'] = bool(entry['status'] == 'evaluated'
+                and entry['diff_fbeta_ci'][1] > 0 and correction[key]['reject'])
+    return records
+
+
 def _validate_comparison_contract(frozen, requested):
     if frozen != requested:
         raise HarnessError('comparison protocol changed after freeze')
@@ -228,32 +258,13 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
     for alias, source in control_sources.items():
         predictions[alias] = predictions[source]
     result['control_sources'] = control_sources
-    def family(pairs, adjusted):
-        records, pvalues = {}, {}
-        for a, b in pairs:
-            key = f'{a} vs {b}'
-            if a not in predictions or b not in predictions:
-                records[key] = {'status': 'unavailable'}
-                pvalues[key] = 1.0
-                continue
-            pa, pb = predictions[a][1], predictions[b][1]
-            stat = lambda pred: lambda idx: binary_metrics(y[idx], pred[idx], beta)['fbeta']
-            ci = paired_bootstrap_diff(stat(pa), stat(pb), len(y), groups,
-                                       n_boot=n_boot, seed=split.seed, return_n_valid=True)
-            test = paired_group_permutation(y, pa, pb, groups, beta=beta,
-                                             n_permutations=n_permutations, seed=split.seed)
-            records[key] = {'status': 'evaluated', 'diff_fbeta_ci': list(ci[:3]),
-                            'n_boot_valid': ci[3], 'permutation': test}
-            pvalues[key] = test['pvalue']
-        correction = holm_adjust(pvalues, .05) if adjusted else {}
-        for key, entry in records.items():
-            if adjusted:
-                entry['holm'] = correction[key]
-                entry['supports_fbeta_difference'] = bool(entry['status'] == 'evaluated'
-                    and entry['diff_fbeta_ci'][1] > 0 and correction[key]['reject'])
-        return records
-    result['confirmatory_pairs'] = family(requested_contract['pairs'], True)
-    result['exploratory_dictionary_pairs'] = family(EXPLORATORY_PAIRS, False)
+    assignments = {name: pair[1] for name, pair in predictions.items()}
+    result['confirmatory_pairs'] = comparison_family(
+        requested_contract['pairs'], assignments, y, groups, beta=beta, n_boot=n_boot,
+        n_permutations=n_permutations, seed=split.seed, alpha=.05)
+    result['exploratory_dictionary_pairs'] = comparison_family(
+        EXPLORATORY_PAIRS, assignments, y, groups, beta=beta, n_boot=n_boot,
+        n_permutations=n_permutations, seed=split.seed)
     result['descriptive_ranking'] = sorted(methods, key=lambda n: -result['methods'][n]['metrics']['fbeta'][0])
     result['inference'] = 'prespecified_family_holm; selected_reference_pairs_exploratory'
     result['limitations'] = ['Independent original groups and paired exchangeability required.',
