@@ -40,7 +40,7 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
         ])
 
     comparison_rows = []
-    for pair, result in aggregate['confirmatory_pairs'].items():
+    for pair, result in aggregate.get('confirmatory_pairs', {}).items():
         first, second = pair.split(' vs ')
         difference, low, high = map(format_metric, result['fbeta_difference_ci'])
         comparison_rows.append([
@@ -48,8 +48,9 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
             format_metric(result['holm']['adjusted_pvalue']),
         ])
 
+    policies = aggregate.get('three_outcomes', {})
     policy_rows = []
-    for method, scenarios in aggregate['three_outcomes'].items():
+    for method, scenarios in policies.items():
         for scenario in scenarios:
             counts = scenario['counts']
             policy_rows.append([
@@ -74,7 +75,7 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
     subgroup_rows = []
     for subgroup, title in [('banks', 'Банки и кредиты'), ('other', 'Остальные')]:
         for method, result in aggregate['methods'].items():
-            metrics = result.get('subgroups', {}).get(subgroup) or {}
+            metrics = (result.get('subgroups') or {}).get(subgroup) or {}
             n = metrics.get('n')
             n_pos = metrics.get('n_pos')
             n_neg = n - n_pos if n is not None and n_pos is not None else None
@@ -96,12 +97,17 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
 
     fig, ax = plt.subplots(figsize=(7, 4.2), layout='constrained')
     sorted_methods = sorted(aggregate['methods'].items(), key=lambda item: item[1]['metrics']['fbeta'][0])
+    left, right = .69, .96
+    for _, result in sorted_methods:
+        _, low, high = result['metrics']['fbeta']
+        left, right = min(left, low - .015), max(right, high + .015)
+    label_x = .70 if left == .69 else left
     for index, (method, result) in enumerate(sorted_methods):
         point, low, high = result['metrics']['fbeta']
         ax.errorbar(point, index, xerr=[[point - low], [high - point]],
                     fmt='o', color='#173e54', capsize=3)
-        ax.text(.70, index, NAMES[method], ha='right', va='center')
-    ax.set(xlabel='F₀․₅ и 95%-й групповой бутстреп-интервал', yticks=[], xlim=(.69, .96))
+        ax.text(label_x, index, NAMES[method], ha='right', va='center')
+    ax.set(xlabel='F₀․₅ и 95%-й групповой бутстреп-интервал', yticks=[], xlim=(left, right))
     ax.grid(axis='x', alpha=.25)
     fig.savefig(output / 'exp1-fbeta.png', dpi=300)
     plt.close(fig)
@@ -138,7 +144,7 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
     plt.close(fig)
 
     fig, axes = plt.subplots(1, 2, figsize=(7, 4.2), layout='constrained', sharex=True)
-    for method, scenarios in aggregate['three_outcomes'].items():
+    for method, scenarios in policies.items():
         if not scenarios:
             continue
         ordered = sorted(scenarios, key=lambda scenario: scenario['automatic_share'])

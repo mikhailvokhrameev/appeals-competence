@@ -14,6 +14,12 @@ FRACTIONS = (25, 50, 75, 100)
 HEADERS = ("Доля, %", "Число обращений", "Все — ЦБ", "TF-IDF + LR", "Энкодер + LR")
 CAPTION = "Таблица 1.4 — Среднее F₀․₅ при разных объёмах обучения на рабочей выборке"
 
+REDUCED_INPUT = "exp2-reduced-dev.json"
+ZERO_SHOT_INPUT = "exp2-zero-shot-dev.json"
+REDUCED_TABLE = "exp2-table.md"
+ZERO_SHOT_TABLE = "exp2-zero-shot-table.md"
+LEARNING_CURVE = "exp2-learning-curve.png"
+
 
 def render_table(result: dict) -> str:
     points = {(point["method"], point["target_percent"]): point for point in result["points"]}
@@ -63,14 +69,14 @@ def render_learning_curve(result: dict, output: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, default=Path("experiments/results/exp2-reduced-dev.json"))
-    parser.add_argument("--out", type=Path, default=Path("build/generated/exp2-table.md"))
+    parser.add_argument("--input", type=Path, default=Path("experiments/results") / REDUCED_INPUT)
+    parser.add_argument("--out", type=Path, default=Path("build/generated") / REDUCED_TABLE)
     parser.add_argument("--zero-shot-input", type=Path,
-                        default=Path("experiments/results/exp2-zero-shot-dev.json"))
+                        default=Path("experiments/results") / ZERO_SHOT_INPUT)
     parser.add_argument("--zero-shot-out", type=Path,
-                        default=Path("build/generated/exp2-zero-shot-table.md"))
+                        default=Path("build/generated") / ZERO_SHOT_TABLE)
     parser.add_argument("--curve-out", type=Path,
-                        default=Path("build/generated/exp2-learning-curve.png"))
+                        default=Path("build/generated") / LEARNING_CURVE)
     args = parser.parse_args()
     result = json.loads(args.input.read_text(encoding="utf-8"))
     args.out.parent.mkdir(parents=True, exist_ok=True)
