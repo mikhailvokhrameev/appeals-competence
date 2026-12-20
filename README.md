@@ -139,6 +139,8 @@ done
 самостоятельном применении отличается от затрат на подготовку общих оценок.
 Проверенные условия и результаты технической проверки приведены в
 [журнале воспроизводимости](docs/journal/exp1-reproducibility.md). [Задача №50](https://github.com/mikhailvokhrameev/appeals-competence/issues/50).
+Итоги проверки чистой копии, включая сборку материалов и открытые условия,
+приведены в [журнале приёмки](docs/journal/issue58-acceptance.md). [Задача №58](https://github.com/mikhailvokhrameev/appeals-competence/issues/58).
 
 Для разрешённого защищённого прогона подготовьте размеченные файлы JSONL
 или XLSX и `label_rule.yaml` согласно правилу метки и конфигу, разместите
