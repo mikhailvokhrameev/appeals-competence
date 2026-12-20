@@ -15,6 +15,9 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 experiments/results/smoke/
+# Локальные агрегаты эксперимента 1 до согласования состава публикации.
+/experiments/results/exp1-dataset-summary.json
+/experiments/results/exp1-grouped-holdout.json
 **/_state/
 .agents/
 *.md
