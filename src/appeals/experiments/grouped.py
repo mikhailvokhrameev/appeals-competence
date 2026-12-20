@@ -4,6 +4,11 @@ import numpy as np
 
 from appeals.eval.routing import RoutingPolicy, apply_routing
 
+BASE_METHODS = ("all_cb", "tfidf_lr", "encoder_lr")
+COMPONENTS = (("llm_zero", "classify_v1", 0), ("llm_few", "classify_v1", 4),
+              ("llm_verify", "verify_v1", 0))
+VOTES = 3
+MAX_OUTPUT_TOKENS = 64
 ROUTES = {"cascade": ["llm_zero", "llm_verify"], "hybrid": ["encoder_lr", "llm_few"]}
 
 
@@ -43,4 +48,4 @@ def combine_scores(methods, component_scores, records):
 def fit_route(labels, first, second, beta):
     from appeals.eval.routing import fit_routing
 
-    return fit_routing(labels, first, second, np.full(len(labels), 3), beta)
+    return fit_routing(labels, first, second, np.full(len(labels), VOTES), beta)

@@ -699,6 +699,28 @@ def _run(args: argparse.Namespace) -> None:
     for source in args.dev_sources or []:
         _path_component(source, 'dev source')
     _prepare_grouped_config(cfg)
+    if getattr(args, "api_profile", None):
+        from appeals.experiments.grouped_execution import execute
+
+        def run_base(methods):
+            _run(argparse.Namespace(**{**vars(args), "api_profile": None, "methods": methods}))
+
+        def prepare_split():
+            frame = _load_data(cfg, settings)
+            _split(cfg, frame, settings.data_dir / "splits" / "exp1.json", data_hash(frame))
+
+        try:
+            execute(args, cfg, settings, REPO_ROOT, run_base, prepare_split)
+        except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as err:
+            raise ConfigError(f"защищённый профиль: {type(err).__name__}") from None
+        return
+    if not synthetic and args.stage == "holdout":
+        version = cfg.get("protocol_version", "")
+        if cfg.get("protocol"):
+            declared = yaml.safe_load(Path(cfg["protocol"]).read_text(encoding="utf-8"))
+            version = declared.get("protocol_version", version)
+        if "grouped-votes" in str(version):
+            raise ConfigError("общий защищённый holdout требует --api-profile")
     if "curve_candidates" in cfg:
         raise ConfigError("для этого профиля используйте команду curve")
     outer_repeats = getattr(args, "plan_outer_repeats", None)
@@ -771,6 +793,12 @@ def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=No
         if not split_path.is_file():
             raise ConfigError("--stage policies requires an existing dev split")
     split = _split(cfg, df, split_path, df_hash)
+    if not synthetic and args.stage == "holdout":
+        protected_split = settings.data_dir / "splits" / "exp1.json"
+        if ((settings.data_dir / "runs" / "exp1_base").exists()
+                and protected_split.is_file()
+                and Split.load(protected_split).fingerprint() == split.fingerprint()):
+            raise ConfigError("общий защищённый holdout требует --api-profile")
     if args.stage in {"holdout", "policies"}:
         reuse_completed = getattr(args, 'reuse_completed', False)
         holdout_cfg = cfg if cfg.get("selection_space") and not reuse_completed else {**cfg, "methods": selected}
@@ -1230,6 +1258,11 @@ def main(argv: list[str] | None = None) -> int:
                        help="cycle: выполнить dev и holdout на синтетике; для полного группового профиля построить сравнение")
     p_run.add_argument("--plan-outer-repeats", type=int, choices=range(4),
                        help="в расчёте плана: 0 — только итоговый подбор на dev, по умолчанию 3 повтора")
+    p_run.add_argument("--api-profile", type=Path, help="приватный допуск группового API")
+    p_run.add_argument("--votes-dir", type=Path, help="существующий приватный каталог dev-голосов")
+    p_run.add_argument("--policies-dir", type=Path, help="приватный каталог dev-политик")
+    p_run.add_argument("--base-python", type=Path, help="интерпретатор замороженных базовых моделей")
+    p_run.add_argument("--base-source", type=Path, help="src замороженных базовых моделей")
     p_run.add_argument("--force", action="store_true",
                        help="повторно оценить отложенную выборку (пишется в overrides.log; агрегаты — в holdout-N/)")
     p_run.add_argument('--new-dev', action='store_true', help='явно выполнить новый dev вместо сохранённого')

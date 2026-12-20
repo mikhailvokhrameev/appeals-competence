@@ -56,6 +56,30 @@ Markdown-таблица в `tables/` и PNG в `figures/`. При сбое по�
 на фиксированных технических настройках. Для воспроизведения опубликованных
 результатов используется сохранённый агрегат группового исследования.
 
+Защищённый групповой профиль использует приватный базовый конфиг
+`exp1_base` с общим разбиением `exp1` и явно допущенный API-профиль
+на основе `experiments/configs/exp1_grouped_api.yaml`. Для каждой стадии
+указываются её утверждённые лимиты. Команды для допущенного будущего
+прогона:
+
+```bash
+uv run python -m appeals.cli run <base-config> --stage dev --api-profile <dev-profile> --methods hybrid
+uv run python -m appeals.cli run <base-config> --stage dev --api-profile <dev-profile>
+uv run python -m appeals.cli run <base-config> --stage policies --api-profile <dev-profile>
+uv run python -m appeals.cli run <base-config> --stage holdout --api-profile <holdout-profile> --base-python <python> --base-source <src>
+```
+
+Первый вызов выполняет dev зависимостей гибрида, второй дополняет комплект.
+Стадия `policies` подбирает пороги и фиксирует бинарные и трёхисходные
+политики. Holdout требует полный замороженный комплект и резервирует общее
+разбиение перед оценкой. Голоса, оценки и ресурсы сохраняются в
+`APPEALS_DATA_DIR`. Для dev можно указать существующие приватные
+`--votes-dir` и `--policies-dir`; по умолчанию используются
+`grouped-dev/votes` и `grouped-dev/policies` внутри каталога данных.
+Повторный holdout с тем же контекстом допускается только для незавершённой
+резервации, с проверкой остатка лимита. Неполные голоса блокируют сравнение.
+Для завершённого исследования используйте сохранённые агрегаты. [Задача №49](https://github.com/mikhailvokhrameev/appeals-competence/issues/49).
+
 Словарный `keywords` не входит в подтверждающее сравнение до установления
 происхождения правил. Его технический dev на синтетике запускается отдельно:
 

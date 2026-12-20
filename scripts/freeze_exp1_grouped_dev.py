@@ -25,7 +25,7 @@ from collect_exp1_dev_votes import COMPONENTS, schedule, vote_contract
 from fit_exp1_dev_policies import fit, load_encoder_scores, load_vote_scores
 from run_exp1_llm_exploratory import MAX_OUTPUT_TOKENS, TEMPERATURE, VOTES, positive_int, prepare_dev
 
-BASE_METHODS = ("all_cb", "tfidf_lr", "encoder_lr")
+from appeals.experiments.grouped import BASE_METHODS
 BETA = 0.5
 
 
@@ -100,22 +100,27 @@ def final_prompts(frame, split, settings, max_input_bytes):
     return blobs, specs, states
 
 
-def check_access(settings, split):
+def check_access(settings, split, *, resume_hash=None, reservation_directory=None):
     lock_dir = settings.data_dir / "locks"
     target = split.fingerprint(), split.params["data_hash"]
     reservation_key = digest([target[1], target[0]])
     for directory in (lock_dir / "reservations").glob(f"*/{reservation_key}"):
         if any((directory / name).exists() for name in ("reservation.json", "access.jsonl")):
-            raise FreezeError("для этого разбиения уже зарезервирован holdout")
+            if (directory != reservation_directory or resume_hash is None
+                    or not (directory / "reservation.json").is_file()
+                    or read_json(directory / "reservation.json").get("protocol_hash") != resume_hash):
+                raise FreezeError("для этого разбиения уже зарезервирован holdout")
     for path in lock_dir.glob("*.lock"):
         state = read_json(path)
-        if (state["split_fingerprint"], state["data_hash"]) == target:
+        if ((state["split_fingerprint"], state["data_hash"]) == target
+                and (resume_hash is None or state.get("protocol_hash") != resume_hash)):
             raise FreezeError("для этого разбиения уже зарезервирован holdout")
     log = lock_dir / "holdout_access.log"
     if log.exists():
         for line in log.read_text(encoding="utf-8").splitlines():
             fields = line.split("\t")
-            if len(fields) != 6 or tuple(fields[3:5]) == target:
+            if (len(fields) != 6 or (tuple(fields[3:5]) == target
+                    and (resume_hash is None or fields[2] != resume_hash))):
                 raise FreezeError("журнал доступа требует проверки")
 
 
@@ -128,7 +133,22 @@ def freeze(frame, split, settings, votes_dir, policy_path, max_input_bytes):
     run_dir = settings.data_dir / "runs" / "exp1_base"
     with _freeze_lock(settings):
         if output.exists():
-            raise FreezeError("комплект для этого разбиения уже существует")
+            # Reuse only the same frozen dev evidence, without refitting policies.
+            seal = read_json(output / "protocol.json")
+            config, artifacts = seal["config"], seal["artifacts"]
+            if (digest({key: value for key, value in seal.items() if key != "protocol_hash"})
+                    != seal["protocol_hash"] or config["split"] != fingerprint
+                    or config["data"] != split.params["data_hash"]
+                    or config["max_input_bytes"] != max_input_bytes
+                    or digest(read_json(policy_path)) != artifacts["policy_report"]):
+                raise FreezeError("сохранённый комплект не соответствует dev")
+            scores, contract, backend = vote_evidence(votes_dir, frame, split, settings, max_input_bytes)
+            encoder, _ = load_encoder_scores(run_dir / "encoder_lr", fingerprint, frame.index.tolist(), BETA)
+            if (contract != artifacts["votes_contract"] or backend != config["llm_backend"]
+                    or digest({**{name: score.tolist() for name, score in scores.items()},
+                               "encoder_lr": encoder.tolist()}) != artifacts["dev_scores"]):
+                raise FreezeError("сохранённые оценки dev изменились")
+            return
         check_access(settings, split)
         models, base_seals, methods, base_states = base_artifacts(run_dir, split, settings)
         scores, vote_contract, backend = vote_evidence(votes_dir, frame, split, settings, max_input_bytes)

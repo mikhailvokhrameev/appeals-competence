@@ -49,6 +49,14 @@ def run_base(args, *, request=None):
 
 def base_scores(args, reservation, bundle_hash, texts):
     binding = {"bundle": bundle_hash, "texts_sha256": digest(texts), "rows": len(texts)}
+    checkpoint = reservation.directory / "base-scores.json"
+    if checkpoint.exists():
+        saved = json.loads(checkpoint.read_text())
+        if (saved["binding"] != binding or saved["protocol_hash"] != reservation.state["protocol_hash"]
+                or saved.get("methods_hash") != digest(saved["methods"])
+                or set(saved["methods"]) != set(BASE_METHODS)):
+            raise FreezeError("базовая контрольная точка относится к другому пакету")
+        return saved["methods"]
     reservation.state["base_request"] = binding
     atomic_json(reservation.directory / "reservation.json", reservation.state)
     request = {"protocol_hash": reservation.state["protocol_hash"], "texts": texts}
@@ -57,6 +65,8 @@ def base_scores(args, reservation, bundle_hash, texts):
             or result["fixture_hash"] != binding["texts_sha256"] or result["protocol_hash"] != bundle_hash
             or result["reservation_hash"] != request["protocol_hash"] or set(result["methods"]) != set(BASE_METHODS)):
         raise FreezeError("базовые оценки не привязаны к зарезервированному пакету")
+    atomic_json(checkpoint, {"binding": binding, "protocol_hash": request["protocol_hash"],
+                             "methods": result["methods"], "methods_hash": digest(result["methods"])})
     return result["methods"]
 
 
@@ -98,7 +108,8 @@ def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, 
 
     per_method = {
         name: {"metrics": metrics(name, np.ones(n, dtype=bool)),
-               "subgroups": {"banks": metrics(name, banks), "other": metrics(name, ~banks)}}
+               "subgroups": {"banks": metrics(name, banks), "other": metrics(name, ~banks)},
+               "logical_calls_if_executed_separately": VOTES * n if name not in BASE_METHODS else 0}
         for name in methods
     }
     for name, (first, second) in ROUTES.items():
@@ -138,9 +149,15 @@ def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, 
                     "automatic_share": shares["cut"] + shares["keep"],
                     "counts": {key: int((outcomes == key).sum()) for key in shares},
                     **_quality(labels, outcomes)}
+            first, *second = ROUTES.get(name, [name])
+            calls = VOTES * n if first not in BASE_METHODS else 0
             if len(policy.boundaries) == 2:
                 low, high = policy.boundaries[0]
-                item["routes_to_second_stage"] = int(((matrix[:, 0] >= low) & (matrix[:, 0] < high)).sum())
+                routed = int(((matrix[:, 0] >= low) & (matrix[:, 0] < high)).sum())
+                item["routes_to_second_stage"] = routed
+                if second[0] not in BASE_METHODS:
+                    calls += VOTES * routed
+            item["logical_calls_if_executed_separately"] = calls
             rows.append(item)
         three_way[name] = rows
     return _clean({"methods": per_method, "confirmatory_pairs": pairs, "three_outcomes": three_way})
@@ -150,10 +167,12 @@ def lock_group(settings, split, package, methods):
     lock_dir = settings.data_dir / "locks"
     methods = sorted(set(methods) | {"keywords", "onejev"})
     with _freeze_lock(settings):
-        check_access(settings, split)
         fingerprint, data = split.fingerprint(), split.params["data_hash"]
         run_hash = package["protocol_hash"]
-        reservation = reserve_holdout(run_hash, data, fingerprint, lock_dir / "reservations" / RESERVATION_NAME)
+        root = lock_dir / "reservations" / RESERVATION_NAME
+        directory = root / digest([data, fingerprint])
+        check_access(settings, split, resume_hash=run_hash, reservation_directory=directory)
+        reservation = reserve_holdout(run_hash, data, fingerprint, root)
         locks = {}
         try:
             atomic_json(reservation.directory / "protocol.json", package)
@@ -163,7 +182,11 @@ def lock_group(settings, split, package, methods):
                 locks[path] = {"method": name, "config_hash": key, "status": "started",
                                "split_fingerprint": fingerprint, "data_hash": data, "protocol_hash": run_hash}
                 atomic_json(path, locks[path])
-            _append_access(lock_dir, RESERVATION_NAME, run_hash, fingerprint, data, False)
+            access_log = lock_dir / "holdout_access.log"
+            entries = access_log.read_text().splitlines() if access_log.exists() else []
+            if not any(line.split("\t")[1:5] == [RESERVATION_NAME, run_hash, fingerprint, data]
+                       for line in entries):
+                _append_access(lock_dir, RESERVATION_NAME, run_hash, fingerprint, data, False)
         except BaseException:
             reservation.finish("failed")
             raise
@@ -178,7 +201,10 @@ def execute(args, settings, split, seal, cfg, profiles, models, scenarios, polic
          "api_profile": {"max_input_bytes": profile.max_input_bytes, "limits": profile.limits,
                          "execution_admitted": profile.execution_admitted, "max_attempts_per_vote": 1},
          "comparison": comparison, "registry_hash": digest(protocol)},
-        {}, {"bundle_hash": seal["protocol_hash"], "three_outcomes_hash": policy_hash},
+        {}, {"bundle_hash": seal["protocol_hash"], "three_outcomes_hash": policy_hash,
+             "executor_sources": digest({name: (PROJECT_ROOT / "scripts" / name).read_bytes().hex()
+                                         for name in ("run_exp1_grouped_holdout.py", "exp1_grouped_api.py",
+                                                      "collect_exp1_dev_votes.py", "score_exp1_grouped_base.py")})},
     )
     methods = seal["selection"]["methods"]
     reservation, locks = lock_group(settings, split, package, methods)
@@ -241,7 +267,8 @@ def main():
                 or any(type(comparison[k]) is not int or comparison[k] < 1 for k in ("bootstrap", "permutations"))):
             raise FreezeError("недопустимые параметры статистического сравнения")
         comparison["alpha"] = alpha
-        check_access(settings, split)
+        if not args.execute:
+            check_access(settings, split)
         cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
         data = cfg["data"]
         base = PROJECT_ROOT / data["dir"] if data.get("dir") else settings.data_dir

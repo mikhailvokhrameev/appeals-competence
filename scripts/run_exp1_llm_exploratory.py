@@ -24,9 +24,8 @@ from appeals.models.llm.benchmark import USAGE_FIELDS
 from appeals.models.llm.client import LLMReply
 from appeals.models.llm.prompting import LLMPrompt
 
-VOTES = 3
+from appeals.experiments.grouped import VOTES, MAX_OUTPUT_TOKENS
 TEMPERATURE = 0.7
-MAX_OUTPUT_TOKENS = 64
 TIMEOUT_SECONDS = 30
 BETA = 0.5
 THRESHOLD = 0.5

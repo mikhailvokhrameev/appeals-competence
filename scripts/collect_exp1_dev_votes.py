@@ -25,8 +25,7 @@ from run_exp1_llm_exploratory import (
     MAX_OUTPUT_TOKENS, TEMPERATURE, VOTES, SyntheticCompletions, positive_int, prepare_dev,
 )
 
-COMPONENTS = (("llm_zero", "classify_v1", 0), ("llm_few", "classify_v1", 4),
-              ("llm_verify", "verify_v1", 0))
+from appeals.experiments.grouped import COMPONENTS
 
 
 @dataclass(frozen=True)
@@ -90,10 +89,10 @@ def setup_database(db, identities):
         )""")
         db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS vote_result
             ON attempts (component, position, vote) WHERE status IN ('valid', 'invalid')""")
-        row = db.execute("SELECT identity FROM contract").fetchone()
-        if row is None:
+        rows = db.execute("SELECT identity FROM contract").fetchall()
+        if not rows:
             db.execute("INSERT INTO contract VALUES (?)", (identities[0],))
-        elif row[0] not in identities:
+        elif len(rows) != 1 or rows[0][0] not in identities:
             raise ValueError("параметры, разбиение, промпты или бэкенд отличаются от контрольной точки")
 
 
@@ -139,16 +138,24 @@ def request_vote(db, transport, model, job, vote, *, record_context_rejection=Fa
                 (status, label, monotonic() - start, http_status, *counts, attempt))
 
 
-def collect(db, transport, model, jobs, args, *, record_context_rejection=False):
+def collect(db, transport, model, jobs, args, *, record_context_rejection=False, single_attempt=False, selected_components=None):
     done = set(db.execute("""SELECT component, position, vote FROM attempts
         WHERE status IN ('valid', 'invalid', 'context_rejected')"""))
+    expected = {(job.component, job.position, vote) for job in jobs for vote in range(VOTES)}
+    attempted = set(db.execute("SELECT component, position, vote FROM attempts"))
+    if not attempted <= expected or len(expected) != VOTES * len(jobs):
+        raise ValueError("контрольная точка содержит чужие или повторяющиеся задания")
     used = db.execute("SELECT count(*) FROM attempts").fetchone()[0]
-    pending = [(job, vote) for job in jobs if job.size <= args.max_input_bytes
+    if single_attempt:
+        # The admitted API profile allows one network attempt per vote, including uncertain responses.
+        done = attempted
+    selected = [job for job in jobs if selected_components is None or job.component in selected_components]
+    if any(job.size > args.max_input_bytes for job in selected):
+        raise ValueError("часть промптов превышает лимит входа; запросы не отправлены")
+    pending = [(job, vote) for job in selected
                for vote in range(VOTES) if (job.component, job.position, vote) not in done]
     if used + len(pending) > args.max_attempts:
         raise ValueError("общего лимита не хватит на оставшиеся голоса")
-    if len(pending) + len(done) < VOTES * len(jobs):
-        raise ValueError("часть промптов превышает лимит входа; запросы не отправлены")
     for job, vote in pending:
         request_vote(db, transport, model, job, vote, record_context_rejection=record_context_rejection)
 
@@ -161,14 +168,30 @@ def summary(db, jobs, args):
             SELECT position FROM attempts WHERE component=? AND status='valid'
             GROUP BY position HAVING count(*)=?
         )""", (component, VOTES)).fetchone()[0]
-        result[component] = {"planned_records": planned, "scored": scored, "coverage": scored / planned}
-    attempts, seconds = db.execute("SELECT count(*), coalesce(sum(seconds), 0) FROM attempts").fetchone()
+        result[component] = {"planned_records": planned, "scored": scored,
+                             "coverage": scored / planned if planned else None}
+        attempts, timed, seconds, incomplete = db.execute("""SELECT count(*), count(seconds),
+            sum(seconds), count(CASE WHEN status != 'valid' THEN 1 END)
+            FROM attempts WHERE component=?""", (component,)).fetchone()
+        result[component].update(attempts=attempts, seconds=seconds if timed == attempts else None,
+                                 incomplete_attempts=incomplete)
+        result[component]["usage"] = {}
+        for field in USAGE_FIELDS:
+            total, count = db.execute(f"SELECT sum({field}), count({field}) FROM attempts WHERE component=?",
+                                      (component,)).fetchone()
+            result[component]["usage"][field] = {"reported_total": total, "reporting_attempts": count}
+    attempts, seconds, timed = db.execute("SELECT count(*), sum(seconds), count(seconds) FROM attempts").fetchone()
+    logical = db.execute("SELECT count(*) FROM (SELECT DISTINCT component, position, vote FROM attempts)").fetchone()[0]
+    incomplete = db.execute("SELECT count(*) FROM attempts WHERE status != 'valid'").fetchone()[0]
     usage = {}
     for field in USAGE_FIELDS:
         total, count = db.execute(f"SELECT sum({field}), count({field}) FROM attempts").fetchone()
         usage[field] = {"reported_total": total, "reporting_attempts": count}
     return {"status": "ok" if all(item["coverage"] == 1 for item in result.values()) else "incomplete",
-            "attempts": attempts, "max_attempts": args.max_attempts, "seconds": seconds,
+            "attempts": attempts, "logical_llm_calls": logical, "max_attempts": args.max_attempts,
+            "seconds": seconds if timed == attempts else None, "reported_seconds": seconds,
+            "timed_attempts": timed, "incomplete_attempts": incomplete,
+            "incomplete_attempt_share": incomplete / attempts if attempts else None,
             "components": result, "usage": usage}
 
 
@@ -183,6 +206,7 @@ def main():
     parser.add_argument("--max-attempts", type=positive_int)
     parser.add_argument("--max-input-bytes", type=positive_int, required=True)
     parser.add_argument("--timeout-seconds", type=positive_int, default=60)
+    parser.add_argument("--methods", nargs="+", choices=[name for name, _, _ in COMPONENTS])
     args = parser.parse_args()
     output = args.out.resolve() if args.out else None
     if not args.plan and (output is None or output.is_relative_to(REPO_ROOT) or args.max_attempts is None):
@@ -200,8 +224,9 @@ def main():
         print(json.dumps(plan))
         if args.plan:
             return 0
-        if oversized or plan["votes"] > args.max_attempts:
-            raise ValueError("план выходит за пределы лимита входа или числа попыток")
+        selected = set(args.methods or [name for name, _, _ in COMPONENTS])
+        if any(job.size > args.max_input_bytes for job in jobs if job.component in selected):
+            raise ValueError("план выходит за пределы лимита входа")
         if args.synthetic:
             connection, model, backend = nullcontext(None), None, "synthetic"
         else:
@@ -227,13 +252,15 @@ def main():
                                             max_retries=0, http_client=DefaultHttpxClient(follow_redirects=False))
                     with connection as sdk:
                         transport = sdk.chat.completions if sdk is not None else SyntheticCompletions()
-                        collect(db, transport, model, jobs, args)
+                        collect(db, transport, model, jobs, args,
+                                record_context_rejection=args.admit_real, single_attempt=args.admit_real,
+                                selected_components=selected)
                 finally:
                     report = summary(db, jobs, args)
                     report.update(split_fingerprint=fingerprint, data="synthetic" if args.synthetic else "real")
                     atomic_json(output / "summary.json", report)
         print(f"Сбор dev-голосов: {report['status']}")
-        return 0 if report["status"] == "ok" else 2
+        return 0 if all(report["components"][name]["coverage"] == 1 for name in selected) else 2
     except ValueError as error:
         print(f"Сбор остановлен: {type(error).__name__}. Проверьте конфиг, разбиение и лимиты.", file=sys.stderr)
     except (Exception, KeyboardInterrupt) as error:
