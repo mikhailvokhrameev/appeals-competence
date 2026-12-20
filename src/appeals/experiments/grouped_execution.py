@@ -57,6 +57,10 @@ def validate(args, cfg, settings, root):
         raise ConfigError("защищённый профиль требует реального режима и текущих контрольных точек")
     if args.stage not in {"dev", "policies", "holdout"}:
         raise ConfigError("защищённый профиль требует явной стадии dev, policies или holdout")
+    if args.stage == "holdout" and (args.votes_dir or args.policies_dir):
+        raise ConfigError("holdout использует замороженный комплект; --votes-dir и --policies-dir относятся к dev и policies")
+    if args.stage != "dev" and args.results_dir:
+        raise ConfigError("--out в защищённом профиле относится к базовому dev; замороженный комплект и holdout хранятся в APPEALS_DATA_DIR")
     if args.methods and (args.stage != "dev" or set(args.methods) - set(METHODS)):
         raise ConfigError("выбор отдельных методов защищённого профиля допустим только на dev")
     if cfg.get("name") != "exp1_base" or cfg.get("split_name") != "exp1":
@@ -80,7 +84,10 @@ def validate(args, cfg, settings, root):
 
 
 def execute(args, cfg, settings, root, run_base, prepare_split):
-    profile = validate(args, cfg, settings, root)
+    try:
+        profile = validate(args, cfg, settings, root)
+    except APIProfileError as error:
+        raise ConfigError(f"{args.stage}: {error}") from None
     config = Path(args.config).resolve()
     directory = settings.data_dir.resolve() / "grouped-dev"
     votes = (args.votes_dir or directory / "votes").resolve()

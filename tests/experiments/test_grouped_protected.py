@@ -161,6 +161,9 @@ def test_protected_executor_reuses_scores_for_all_methods_and_resume(tmp_path, m
     assert set(result["three_outcomes"]) == set(scenarios)
     assert result["usage"]["logical_llm_calls"] == 36
     assert (directory / "votes.sqlite").is_file()
+    assert (directory / "comparison/exp1-exp3-tables.md").is_file()
+    diagnostics = (directory / "comparison/exp1-diagnostics.md").read_text(encoding="utf-8")
+    assert "| 36 | 36 |" in diagnostics
 
 
 def test_selected_dev_dispatches_only_dependencies(tmp_path, monkeypatch):

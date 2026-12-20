@@ -6,6 +6,7 @@ from pathlib import Path
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from appeals.experiments.grouped import VOTES
 
 DEFAULT_INPUT = Path('experiments/results/exp1-grouped-holdout.json')
 DEFAULT_OUTPUT = Path('build/generated')
@@ -26,8 +27,73 @@ def table(headers: list[str], rows: list[list[str]]) -> str:
     return '\n'.join('| ' + ' | '.join(row) + ' |' for row in [headers, ['---'] * len(headers), *rows])
 
 
+def standalone_calls(aggregate, method, result):
+    if 'logical_calls_if_executed_separately' in result:
+        return result['logical_calls_if_executed_separately']
+    if method in aggregate.get('base_cost', {}):
+        return aggregate['base_cost'][method].get('llm_calls')
+    scored = aggregate.get('usage', {}).get('components', {}).get(method, {}).get('scored')
+    return VOTES * scored if scored is not None else None
+
+
+def render_diagnostics(aggregate: dict, output: Path) -> None:
+    def count(value):
+        return '—' if value is None else str(value)
+
+    metrics_rows = []
+    resource_rows = []
+    usage = aggregate.get('usage', {})
+    components = usage.get('components', {})
+    for method, result in aggregate['methods'].items():
+        metrics = result['metrics']
+        negative = metrics.get('class_0', {})
+        confusion = metrics.get('confusion_counts', {})
+        average_precision = metrics.get('average_precision')
+        if isinstance(average_precision, list):
+            average_precision = average_precision[0]
+        metrics_rows.append([
+            NAMES[method], *(format_metric(negative.get(key)) for key in ('precision', 'recall', 'f1')),
+            *(count(confusion.get(key)) for key in ('tn', 'fp', 'fn', 'tp')),
+            format_metric(average_precision),
+        ])
+        base = aggregate.get('base_cost', {}).get(method, {})
+        component = components.get(method, {})
+        calls = standalone_calls(aggregate, method, result)
+        attempts = component.get('attempts')
+        incomplete = component.get('incomplete_attempts')
+        incomplete_share = incomplete / attempts if attempts and incomplete is not None else None
+        resource_rows.append([
+            NAMES[method], count(calls), format_metric(base.get('seconds', component.get('seconds'))),
+            count(base.get('network_attempts', component.get('attempts'))),
+            format_metric(incomplete_share),
+        ])
+    tokens = usage.get('usage', {})
+    prompt, completion = (tokens.get(key) for key in ('prompt_tokens', 'completion_tokens'))
+    prompt = prompt.get('reported_total') if isinstance(prompt, dict) else prompt
+    completion = completion.get('reported_total') if isinstance(completion, dict) else completion
+    logical_calls = usage.get('logical_llm_calls')
+    if logical_calls is None and components and all(item.get('scored') is not None for item in components.values()):
+        logical_calls = VOTES * sum(item['scored'] for item in components.values())
+    parts = [
+        '## Дополнительные метрики бинарной классификации',
+        table(['Метод', 'Точность не ЦБ', 'Полнота не ЦБ', 'F₁ не ЦБ', 'TN', 'FP', 'FN', 'TP', 'Average precision'],
+              metrics_rows),
+        '## Ресурсы методов',
+        table(['Метод', 'Логические вызовы отдельно', 'Время компонента, с', 'Сетевые попытки компонента',
+               'Доля неполных голосов'], resource_rows),
+        'Сетевые замеры относятся к общим компонентам. Составные методы переиспользуют их оценки.',
+        '## Ресурсы общего прохода API',
+        table(['Логические вызовы', 'Сетевые попытки', 'Время, с', 'Входные токены', 'Выходные токены'],
+              [[count(logical_calls), count(usage.get('attempts')), format_metric(usage.get('seconds')),
+                count(prompt), count(completion)]]),
+        'Учтены токены, сообщённые API. Прочерк означает отсутствие значения.',
+    ]
+    (output / 'exp1-diagnostics.md').write_text('\n\n'.join(parts) + '\n', encoding='utf-8')
+
+
 def render_grouped_holdout(aggregate: dict, output: Path) -> None:
     output.mkdir(parents=True, exist_ok=True)
+    render_diagnostics(aggregate, output)
     quality_rows = []
     for method, result in aggregate['methods'].items():
         metrics = result['metrics']
@@ -96,15 +162,19 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
     (output / 'exp1-subgroups-table.md').write_text('\n\n'.join(subgroup_table) + '\n', encoding='utf-8')
 
     fig, ax = plt.subplots(figsize=(7, 4.2), layout='constrained')
-    sorted_methods = sorted(aggregate['methods'].items(), key=lambda item: item[1]['metrics']['fbeta'][0])
+    sorted_methods = sorted(
+        ((method, result['metrics']['fbeta']) for method, result in aggregate['methods'].items()
+         if result['metrics']['fbeta'][0] is not None),
+        key=lambda item: item[1][0],
+    )
     left, right = .69, .96
-    for _, result in sorted_methods:
-        _, low, high = result['metrics']['fbeta']
-        left, right = min(left, low - .015), max(right, high + .015)
+    for _, (point, low, high) in sorted_methods:
+        left = min(left, (point if low is None else low) - .015)
+        right = max(right, (point if high is None else high) + .015)
     label_x = .70 if left == .69 else left
-    for index, (method, result) in enumerate(sorted_methods):
-        point, low, high = result['metrics']['fbeta']
-        ax.errorbar(point, index, xerr=[[point - low], [high - point]],
+    for index, (method, (point, low, high)) in enumerate(sorted_methods):
+        interval = None if low is None or high is None else [[max(0, point - low)], [max(0, high - point)]]
+        ax.errorbar(point, index, xerr=interval,
                     fmt='o', color='#173e54', capsize=3)
         ax.text(label_x, index, NAMES[method], ha='right', va='center')
     ax.set(xlabel='F₀․₅ и 95%-й групповой бутстреп-интервал', yticks=[], xlim=(left, right))
@@ -123,18 +193,12 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
     # Standalone logical API calls: one three-vote component for each LLM-only method.
     fig, ax = plt.subplots(figsize=(7, 4.2), layout='constrained')
     for method, result in aggregate['methods'].items():
-        if method in aggregate.get('base_cost', {}):
-            calls = aggregate['base_cost'][method]['llm_calls']
-        elif method in aggregate.get('usage', {}).get('components', {}):
-            calls = 3 * aggregate['usage']['components'][method]['scored']
-        elif 'logical_calls_if_executed_separately' in result:
-            calls = result['logical_calls_if_executed_separately']
-        else:
-            continue
-        if calls is None:
+        calls = standalone_calls(aggregate, method, result)
+        point = result['metrics']['fbeta'][0]
+        if calls is None or point is None:
             continue
         color, marker = styles[method]
-        ax.plot(calls, result['metrics']['fbeta'][0], marker=marker, color=color,
+        ax.plot(calls, point, marker=marker, color=color,
                 linestyle='none', markerfacecolor='none', markersize=8, label=NAMES[method])
     ax.set(xlabel='Логические вызовы API при самостоятельном применении', ylabel='F₀․₅')
     ax.grid(alpha=0.25)
@@ -168,11 +232,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', type=Path, default=DEFAULT_INPUT,
                         help='Путь к входному агрегату JSON')
+    parser.add_argument('--out-dir', type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
     if not args.input.is_file():
         parser.error(f'Входной агрегат не найден: {args.input}')
     aggregate = json.loads(args.input.read_text(encoding='utf-8'))
-    render_grouped_holdout(aggregate, DEFAULT_OUTPUT)
+    render_grouped_holdout(aggregate, args.out_dir)
 
 
 if __name__ == '__main__':

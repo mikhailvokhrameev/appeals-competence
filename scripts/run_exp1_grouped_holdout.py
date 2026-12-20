@@ -33,6 +33,7 @@ from exp1_grouped_api import APIProfile, APIProfileError, collect_api_votes, sco
 from freeze_exp1_grouped_dev import BASE_METHODS, BETA, FreezeError, check_access
 from freeze_exp1_grouped_three_outcomes import POLICY_FILE, load_bound_policies
 from plan_exp1_grouped_holdout import plan
+from render_grouped_holdout_results import render_grouped_holdout
 from score_exp1_grouped_base import RESERVATION_NAME
 
 
@@ -217,10 +218,14 @@ def execute(args, settings, split, seal, cfg, profiles, models, scenarios, polic
         banks = holdout["banks"].to_numpy(dtype=bool)
         atomic_json(reservation.directory / "scores.json",
                     {"protocol_hash": package["protocol_hash"], "scores": scores})
-        atomic_json(reservation.directory / "metrics.json",
-                    {**summarize(labels, groups, banks, scores, methods, scenarios, comparison, seed=split.seed,
-                                 dependent_rows=split.params.get('dependent_rows') is True),
-                     "usage": usage, "base_cost": {name: item["cost"] for name, item in base.items()}})
+        aggregate = {
+            **summarize(labels, groups, banks, scores, methods, scenarios, comparison, seed=split.seed,
+                        dependent_rows=split.params.get("dependent_rows") is True),
+            "usage": usage,
+            "base_cost": {name: item["cost"] for name, item in base.items()},
+        }
+        atomic_json(reservation.directory / "metrics.json", aggregate)
+        render_grouped_holdout(_clean(aggregate), reservation.directory / "comparison")
         status = "results_written"
     finally:
         reservation.finish(status)
