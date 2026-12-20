@@ -28,7 +28,8 @@ from appeals.eval.metrics import best_threshold, binary_metrics, pr_auc
 from appeals.models import registry
 from appeals.models.base import CostLog
 from appeals.experiments.protocol import (ProtocolError, artifact_identity, runtime_identity, freeze_protocol,
-    digest as protocol_digest, atomic_bytes, atomic_json, snapshot_model, restore_model, reserve_holdout)
+    digest as protocol_digest, atomic_bytes, atomic_json, snapshot_model, restore_model, reserve_holdout,
+    grouped_holdout_reserved)
 
 CI_METRICS = ("precision", "recall", "fbeta", "pr_auc")
 OVERRIDES_LOG = "overrides.log"
@@ -699,6 +700,8 @@ def _published_successor(root, state):
 
 def _check_policy_binding(spec, dev, df, split, lock_dir, beta, n_boot):
     name, fingerprint, dhash, key = _holdout_key(spec,dev,df,split)
+    if grouped_holdout_reserved(lock_dir, dhash, fingerprint):
+        raise HoldoutLockedError('cannot train policies after common holdout reservation')
     if _blocking_locks(Path(lock_dir),key,name,fingerprint,dhash):
         raise HoldoutLockedError('cannot train policies after holdout access')
     old=Path(dev.final_state['directory'])
@@ -949,6 +952,8 @@ def _has_matching_reservation(lock_dir, name, fingerprint, dhash, dev, *, recove
 def check_holdout_lock(method_spec: dict, dev: DevResult, df: pd.DataFrame, split: Split, lock_dir: Path) -> str | None:
     """Сообщение о блокирующих замках метода или None. Ничего не пишет и не обучает."""
     name, fingerprint, dhash, digest = _holdout_key(method_spec, dev, df, split)
+    if grouped_holdout_reserved(lock_dir, dhash, fingerprint):
+        return f'holdout для метода {name} зарезервирован общим проходом'
     locks = _blocking_locks(Path(lock_dir), digest, name, fingerprint, dhash)
     resumable = _has_matching_reservation(lock_dir, name, fingerprint, dhash, dev)
     return _locked_message(name, locks) if locks and not resumable else None
@@ -985,6 +990,8 @@ def prepare_holdout(
             evaluation = _validate_holdout_protocol(dev, split, settings, beta, n_boot)
             by_id = _indexed(df, split)
             name, fingerprint, dhash, digest = _holdout_key(method_spec, dev, df, split)
+            if grouped_holdout_reserved(lock_dir, dhash, fingerprint):
+                raise HoldoutLockedError(f'holdout для метода {name} зарезервирован общим проходом')
             locks = _blocking_locks(Path(lock_dir), digest, name, fingerprint, dhash)
             if locks and not force:
                 if not _has_matching_reservation(lock_dir, name, fingerprint, dhash, dev, recover_saved=recover_saved):

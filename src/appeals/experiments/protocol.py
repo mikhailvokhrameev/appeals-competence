@@ -15,6 +15,13 @@ from functools import lru_cache
 from pathlib import Path
 
 VERSION = 1
+GROUPED_RESERVATION_NAME = 'exp1-grouped'
+
+
+def grouped_holdout_reserved(lock_dir, data_hash, split_hash) -> bool:
+    directory = (Path(lock_dir) / 'reservations' / GROUPED_RESERVATION_NAME /
+                 digest([data_hash, split_hash]))
+    return any((directory / name).exists() for name in ('reservation.json', 'access.jsonl'))
 
 
 class ProtocolError(RuntimeError):

@@ -16,11 +16,9 @@ import numpy as np
 import pandas as pd
 
 from appeals.config import load_settings
-from appeals.experiments.protocol import digest
+from appeals.experiments.protocol import digest, GROUPED_RESERVATION_NAME as RESERVATION_NAME
 from check_exp1_grouped_freeze import PROJECT_ROOT, checked_seal, private_bundle, restore_checked_bundle
 from freeze_exp1_grouped_dev import BASE_METHODS, FreezeError, read_json
-
-RESERVATION_NAME = "exp1-grouped"
 
 SYNTHETIC_TEXTS = [
     "Банк начислил плату за обслуживание счёта. Прошу проверить условия договора.",

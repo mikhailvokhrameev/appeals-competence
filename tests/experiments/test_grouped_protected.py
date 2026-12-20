@@ -55,6 +55,41 @@ def test_group_reservation_resumes_only_matching_context(tmp_path):
     assert len((tmp_path / "locks/holdout_access.log").read_text().splitlines()) == 1
 
 
+def test_failed_group_setup_blocks_individual_holdout(sample_df, sample_split, settings, monkeypatch):
+    import json
+    import run_exp1_grouped_holdout as executor
+    from appeals.data.load import data_hash
+    from appeals.eval import harness
+
+    spec = {"method": "all_cb"}
+    dev = harness.run_dev(spec, sample_df, sample_split, settings, n_boot=5)
+    split = SimpleNamespace(fingerprint=sample_split.fingerprint, params={"data_hash": data_hash(sample_df)})
+    lock_dir = settings.data_dir / "locks"
+    original = executor.atomic_json
+
+    def fail_protocol(path, content):
+        if path.name == "protocol.json":
+            raise RuntimeError("synthetic failure")
+        return original(path, content)
+
+    monkeypatch.setattr(executor, "atomic_json", fail_protocol)
+    with pytest.raises(RuntimeError, match="synthetic failure"):
+        lock_group(settings, split, {"protocol_hash": "group"}, ["all_cb"])
+    reservation = next((lock_dir / "reservations").rglob("reservation.json"))
+    assert json.loads(reservation.read_text())["status"] == "failed"
+    assert not list(lock_dir.glob("*.lock"))
+    assert not (lock_dir / "holdout_access.log").exists()
+    access = reservation.with_name("access.jsonl").read_text()
+    monkeypatch.setattr(harness, "_predict", lambda *a: pytest.fail("unexpected evaluation"))
+    assert harness.check_holdout_lock(spec, dev, sample_df, sample_split, lock_dir)
+    for force in (False, True):
+        with pytest.raises(harness.HoldoutLockedError):
+            harness.run_holdout(spec, dev, sample_df, sample_split, settings, lock_dir, force=force, n_boot=5)
+    assert json.loads(reservation.read_text())["attempts"] == 1
+    assert reservation.with_name("access.jsonl").read_text() == access
+    assert not (lock_dir / "holdout_access.log").exists()
+
+
 def test_three_votes_budget_and_incomplete_usage(tmp_path):
     jobs = [Job(name, 0, [{"content": "synthetic"}]) for name, _, _ in COMPONENTS]
     limits = SimpleNamespace(max_input_bytes=100, max_attempts=9)
