@@ -12,7 +12,7 @@ from appeals.data.load import data_hash
 from appeals.eval.harness import HarnessError, _metrics_with_ci
 from appeals.eval.metrics import binary_metrics
 from appeals.eval.results import _clean, write_results
-from appeals.experiments.grouped import ROUTES, combine_scores, fit_route
+from appeals.experiments.grouped import ROUTES, combine_scores, fit_route, fit_three_outcome_scenarios
 from appeals.experiments.protocol import atomic_json, digest, runtime_identity
 
 
@@ -119,7 +119,7 @@ def _exports(directory):
 
 def publish_three_way(cfg, df, split, state_root, names, stage):
     """Freeze three-outcome policies on dev and evaluate them from shared scores."""
-    from appeals.experiments.exp3 import ThreeWayPolicy, _quality, apply_three_way, fit_three_way, flow_estimate
+    from appeals.experiments.exp3 import ThreeWayPolicy, _quality, apply_three_way, flow_estimate
 
     registry = cfg.get('three_way_registry', {})
     ids = split.dev_ids if stage == 'dev' else split.holdout_ids
@@ -143,12 +143,7 @@ def publish_three_way(cfg, df, split, state_root, names, stage):
                     raise HarnessError(f'{stage} {name}: несовместимые политики трёх исходов')
                 continue
             if stage == 'dev':
-                results = []
-                for scenario in registry['scenarios']:
-                    policy = fit_three_way(labels, matrix, **scenario).to_dict()
-                    policy['boundaries'] = [[value if np.isfinite(value) else str(value)
-                                             for value in pair] for pair in policy['boundaries']]
-                    results.append(policy)
+                results = fit_three_outcome_scenarios(labels, matrix, registry['scenarios'])
             else:
                 results = []
                 for item in dev['results']:

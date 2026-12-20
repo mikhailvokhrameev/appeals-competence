@@ -1011,7 +1011,7 @@ def compare_results(args: argparse.Namespace) -> int:
         split = Split.load(split_path)
         frames, routes, three_way = {}, {}, {}
         if cfg.get('grouped_smoke'):
-            from appeals.experiments.grouped import ROUTES
+            from appeals.experiments.grouped import ROUTES, standalone_calls
             from appeals.experiments.grouped_smoke import publish_routes, publish_three_way
 
             cfg['data_source'] = 'synthetic'
@@ -1036,12 +1036,9 @@ def compare_results(args: argparse.Namespace) -> int:
                 state = settings.data_dir / 'runs' / cfg['name'] / name
                 saved = json.loads((state / 'holdout.json').read_text())
                 routed = saved['payload']['routes_to_second_stage']
-                first, second = ROUTES[name]
                 routes[name] = {'components': ROUTES[name], 'policy': saved['policy'],
                                 'routes_to_second_stage': routed,
-                                'logical_calls_if_executed_separately': 3 * (
-                                    len(split.holdout_ids) * first.startswith('llm_')
-                                    + routed * second.startswith('llm_'))}
+                                'logical_calls_if_executed_separately': standalone_calls(name, len(split.holdout_ids), routed)}
                 frames[name] = pd.DataFrame({'id': split.holdout_ids, 'score': saved['decisions']})
         for spec in cfg['methods']:
             name = spec['method']

@@ -107,3 +107,55 @@ dev ради восстановления контрольных сумм.
 относительно каталога конфига. Без этого поля относительные пути отсчитываются
 от текущего каталога, поэтому команды запускаются из корня проекта; абсолютные
 пути также поддерживаются.
+
+## Воспроизводимость и структура
+
+Команды выполняются из корня репозитория. `src/appeals/cli.py` — точка
+входа; `src/appeals/models/` содержит реестр и реализации методов,
+`src/appeals/eval/` — оценку и защиту стадий, `src/appeals/experiments/` —
+протокол и оркестрацию. Конфигурации и протокол находятся в `experiments/configs/`,
+синтетические размеченные данные и правило метки — в `data/synthetic-sample/`.
+В `scripts/` находятся обслуживающие команды защищённого профиля и генераторы
+отчётных материалов.
+
+Для чистой копии достаточно `uv sync` и поставляемой синтетики. Проверка
+входа и два независимых полных цикла:
+
+```bash
+uv run python -m appeals.cli check-data experiments/configs/exp1_grouped_smoke.yaml --data synthetic
+export PYTHONHASHSEED=0 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+run_dir=$(mktemp -d)
+for run in a b; do
+  uv run python -m appeals.cli run experiments/configs/exp1_grouped_smoke.yaml --stage cycle --data synthetic --out "$run_dir/$run"
+done
+for method in all_cb tfidf_lr encoder_lr llm_zero llm_few llm_verify cascade hybrid; do
+  uv run python -m appeals.cli run experiments/configs/exp1_grouped_smoke.yaml --stage cycle --data synthetic --out "$run_dir/$method" --methods "$method"
+done
+```
+
+Сопоставляйте разбиения в `_state/splits/`, оценки и зафиксированные решения
+в `_state/runs/`, файлы `metrics.json` каждой стадии. Время и ресурсы — в
+`manifest.json` и в итоговом сравнении. Число вызовов для маршрута при
+самостоятельном применении отличается от затрат на подготовку общих оценок.
+Проверенные условия и результаты технической проверки приведены в
+[журнале воспроизводимости](docs/journal/exp1-reproducibility.md).
+
+Для разрешённого защищённого прогона подготовьте размеченные файлы JSONL
+или XLSX и `label_rule.yaml` согласно правилу метки и конфигу, разместите
+их в `APPEALS_DATA_DIR`, настройте локальный артефакт эмбеддера и API через
+`.env`. Выполните `uv run python -m appeals.cli check-data <base-config>` и
+проверьте допуск и лимиты согласно навыку `run-experiment`. Для восстановления
+старого замороженного комплекта сохраняйте исходную ревизию кода, окружение,
+приватные конфиги и файлы состояния. Изменение кода меняет отпечаток среды.
+
+Отчётные таблицы и рисунки для завершённого исследования строятся из уже
+разрешённых агрегатов, включая отдельно предоставленный
+`experiments/results/exp1-grouped-holdout.json`:
+
+```bash
+uv run python scripts/render_grouped_holdout_results.py --input experiments/results/exp1-grouped-holdout.json
+uv run python scripts/render_exp2_results.py
+```
+
+Выходы находятся в `build/generated/`. Агрегаты не требуют повторной оценки
+holdout. Если разрешённого агрегата нет в копии, его предоставляет автор.

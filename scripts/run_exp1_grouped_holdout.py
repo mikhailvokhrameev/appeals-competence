@@ -27,7 +27,7 @@ from appeals.eval.results import _clean
 from appeals.experiments.exp3 import _quality, apply_three_way, flow_estimate
 from appeals.experiments.protocol import atomic_json, digest, freeze_protocol, reserve_holdout
 from check_exp1_grouped_freeze import PROJECT_ROOT, checked_seal, private_bundle, restore_checked_bundle
-from appeals.experiments.grouped import ROUTES, combine_scores
+from appeals.experiments.grouped import ROUTES, combine_scores, standalone_calls
 from collect_exp1_dev_votes import COMPONENTS, VOTES, setup_database, summary
 from exp1_grouped_api import APIProfile, APIProfileError, collect_api_votes, score_jobs
 from freeze_exp1_grouped_dev import BASE_METHODS, BETA, FreezeError, check_access
@@ -109,15 +109,13 @@ def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, 
     per_method = {
         name: {"metrics": metrics(name, np.ones(n, dtype=bool)),
                "subgroups": {"banks": metrics(name, banks), "other": metrics(name, ~banks)},
-               "logical_calls_if_executed_separately": VOTES * n if name not in BASE_METHODS else 0}
+               "logical_calls_if_executed_separately": standalone_calls(name, n)}
         for name in methods
     }
-    for name, (first, second) in ROUTES.items():
+    for name in ROUTES:
         routed = decisions[name]["routed"]
         per_method[name]["routes_to_second_stage"] = routed
-        per_method[name]["logical_calls_if_executed_separately"] = VOTES * (
-            n * (first not in BASE_METHODS) + routed * (second not in BASE_METHODS)
-        )
+        per_method[name]["logical_calls_if_executed_separately"] = standalone_calls(name, n, routed)
 
     pairs = {}
     for first, second in comparison["pairs"]:
@@ -149,15 +147,12 @@ def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, 
                     "automatic_share": shares["cut"] + shares["keep"],
                     "counts": {key: int((outcomes == key).sum()) for key in shares},
                     **_quality(labels, outcomes)}
-            first, *second = ROUTES.get(name, [name])
-            calls = VOTES * n if first not in BASE_METHODS else 0
+            routed = 0
             if len(policy.boundaries) == 2:
                 low, high = policy.boundaries[0]
                 routed = int(((matrix[:, 0] >= low) & (matrix[:, 0] < high)).sum())
                 item["routes_to_second_stage"] = routed
-                if second[0] not in BASE_METHODS:
-                    calls += VOTES * routed
-            item["logical_calls_if_executed_separately"] = calls
+            item["logical_calls_if_executed_separately"] = standalone_calls(name, n, routed)
             rows.append(item)
         three_way[name] = rows
     return _clean({"methods": per_method, "confirmatory_pairs": pairs, "three_outcomes": three_way})

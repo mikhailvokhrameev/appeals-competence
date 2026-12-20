@@ -49,3 +49,25 @@ def fit_route(labels, first, second, beta):
     from appeals.eval.routing import fit_routing
 
     return fit_routing(labels, first, second, np.full(len(labels), VOTES), beta)
+
+
+def fit_three_outcome_scenarios(labels, matrix, scenarios):
+    """Fit and serialize the same scenario policies for both grouped executors."""
+    from appeals.experiments.exp3 import fit_three_way
+
+    fitted = []
+    for scenario in scenarios:
+        policy = fit_three_way(labels, matrix, **scenario).to_dict()
+        policy["boundaries"] = [[value if np.isfinite(value) else str(value) for value in pair]
+                                for pair in policy["boundaries"]]
+        fitted.append(policy)
+    return fitted
+
+
+def standalone_calls(name, records, routed=0):
+    """Logical votes for independent use of the frozen binary or three-way route."""
+    first, *second = ROUTES.get(name, [name])
+    calls = records if first not in BASE_METHODS else 0
+    if second and second[0] not in BASE_METHODS:
+        calls += routed
+    return VOTES * calls

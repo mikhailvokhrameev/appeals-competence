@@ -15,7 +15,8 @@ import yaml
 
 from appeals.config import load_settings
 from appeals.eval.harness import _freeze_lock
-from appeals.experiments.exp3 import ThreeWayPolicy, fit_three_way
+from appeals.experiments.exp3 import ThreeWayPolicy
+from appeals.experiments.grouped import fit_three_outcome_scenarios
 from appeals.experiments.protocol import atomic_json, digest, freeze_protocol, runtime_identity
 from check_exp1_grouped_freeze import PROJECT_ROOT, ROUTES, checked_seal, private_bundle
 from freeze_exp1_grouped_dev import BETA, FreezeError, check_access, read_json, vote_evidence
@@ -72,13 +73,7 @@ def fit_policies(registry, labels, scores):
     policies = {}
     for name in registry["methods"]:
         matrix = np.column_stack([scores[stage] for stage in ROUTES[name]]) if name in ROUTES else scores[name]
-        fitted = []
-        for scenario in registry["scenarios"]:
-            policy = fit_three_way(labels, matrix, **scenario).to_dict()
-            policy["boundaries"] = [[value if np.isfinite(value) else str(value) for value in pair]
-                                    for pair in policy["boundaries"]]
-            fitted.append(policy)
-        policies[name] = fitted
+        policies[name] = fit_three_outcome_scenarios(labels, matrix, registry["scenarios"])
     return policies
 
 
