@@ -103,13 +103,15 @@ def verify_votes(path, run_hash, scores, records):
         raise FreezeError("сохранённые оценки LLM расходятся с журналом голосов")
 
 
-def verify_decisions(directory, state, seal, split, holdout, scores, historical):
+def verify_decisions(directory, state, seal, split, holdout, scores, historical, *, legacy_archive):
     ids = split.holdout_ids
     binding = {"bundle": seal["protocol_hash"], "rows": len(ids),
                "texts_sha256": digest(holdout["text"].tolist())}
     if state.get("base_request") != binding or set(scores) != SCORE_METHODS:
         raise FreezeError("оценки не привязаны к полному набору упорядоченных строк и компонентов")
     base_path = directory / "base-scores.json"
+    if not base_path.is_file() and not legacy_archive:
+        raise FreezeError("отсутствует обязательная базовая контрольная точка base-scores.json")
     if base_path.exists():
         base = read_json(base_path)
         methods = base["methods"]
@@ -178,10 +180,19 @@ def compare_saved(settings, bundle, split, directory, config_path):
             & {split.groups[row_id] for row_id in split.dev_ids}):
         raise FreezeError("данные, правило метки, строки или исходные группы не совпадают с разбиением")
     holdout = frame.set_index("id").loc[ids]
+    # The original executor predates the base checkpoint and source fingerprint.
+    # Its completed reservation is the authoritative positional scores archive.
+    legacy_archive = "executor_sources" not in package["artifacts"]
     labels, groups, decisions = verify_decisions(directory, state, seal, split, holdout, saved["scores"],
-                                                historical["methods"])
-    return compare_pairs(labels, groups, decisions, run["comparison"], historical["confirmatory_pairs"],
-                         seed=split.seed, dependent_rows=split.params.get("dependent_rows") is True)
+                                                historical["methods"], legacy_archive=legacy_archive)
+    result = compare_pairs(labels, groups, decisions, run["comparison"], historical["confirmatory_pairs"],
+                           seed=split.seed, dependent_rows=split.params.get("dependent_rows") is True)
+    return {**result, "provenance": {
+        "base_scores": "legacy_completed_reservation" if legacy_archive else "verified_checkpoint",
+        "protocol_hash": state["protocol_hash"],
+        "scores_hash": digest(saved["scores"]),
+        "split_fingerprint": fingerprint,
+    }}
 
 
 def main():
@@ -209,7 +220,11 @@ def main():
         elif isinstance(error, FileNotFoundError) and error.filename:
             detail = f"отсутствует обязательный файл или каталог {Path(error.filename).name}"
         else:
-            detail = f"ошибка чтения или проверки комплекта ({type(error).__name__})"
+            # Frame and line identify the failed check without printing input values.
+            from traceback import extract_tb
+            frames = extract_tb(error.__traceback__)
+            step = next((frame for frame in reversed(frames) if frame.filename == __file__), frames[-1])
+            detail = f"ошибка проверки комплекта ({type(error).__name__}, {step.name}, строка {step.lineno})"
         if blocker is not None:
             try:
                 atomic_json(blocker, {"status": "blocked", "reason": detail})

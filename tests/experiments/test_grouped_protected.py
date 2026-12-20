@@ -270,3 +270,19 @@ def test_saved_grouped_comparison_preserves_confirmatory_family_and_adds_twenty_
 
     with pytest.raises(FreezeError, match="состав восьми исходных сравнений"):
         compare_pairs(labels, groups, decisions, comparison, {}, seed=42)
+
+
+def test_saved_comparison_requires_base_checkpoint_for_current_executor(tmp_path):
+    import pandas as pd
+
+    from compare_exp1_grouped_pairs import SCORE_METHODS, verify_decisions
+
+    split = SimpleNamespace(holdout_ids=["synthetic"])
+    frame = pd.DataFrame({"text": ["Синтетическое обращение"]})
+    seal = {"protocol_hash": "bundle"}
+    state = {"protocol_hash": "run", "base_request": {
+        "bundle": "bundle", "rows": 1, "texts_sha256": digest(frame["text"].tolist()),
+    }}
+    scores = {name: [1.] for name in SCORE_METHODS}
+    with pytest.raises(FreezeError, match="base-scores.json"):
+        verify_decisions(tmp_path, state, seal, split, frame, scores, {}, legacy_archive=False)
