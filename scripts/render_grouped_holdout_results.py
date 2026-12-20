@@ -16,8 +16,16 @@ def f(v): return '—' if v is None else f'{v:.3f}'.replace('.',',')
 def table(head,rows):return '\n'.join('| '+' | '.join(row)+' |' for row in [head,['---']*len(head),*rows])
 rows=[]
 for k,v in a['methods'].items():
- m=v['metrics']; rows.append([names[k],f(m['fbeta'][0]),'–'.join(map(f,m['fbeta'][1:])),f(m['precision'][0]),f(m['recall'][0])])
-parts=['Таблица 1.1 — Качество бинарной классификации на отложенной выборке',table(['Метод','F₀․₅','95%-й интервал','Точность','Полнота'],rows)]
+    m = v['metrics']
+    f1_cb = m.get('class_1', {}).get('f1', m.get('f1'))
+    rows.append([names[k], f(m['fbeta'][0]), '–'.join(map(f, m['fbeta'][1:])),
+                 f(m['precision'][0]), f(m['recall'][0]), f(f1_cb), f(m.get('macro_f1'))])
+parts = [
+    'Таблица 1.1 — Качество бинарной классификации на отложенной выборке',
+    table(['Метод', 'F₀․₅', '95%-й интервал F₀․₅', 'Точность ЦБ', 'Полнота ЦБ',
+           'F₁ ЦБ', 'Macro-F₁'], rows),
+    'F₁ класса «ЦБ» и macro-F₁ приведены как точечные оценки. Прочерк означает отсутствие оценки.',
+]
 rows=[]
 for k,v in a['confirmatory_pairs'].items():
  x,y=k.split(' vs '); d=v['fbeta_difference_ci']
@@ -30,6 +38,30 @@ for k,vs in a['three_outcomes'].items():
 parts+=['Таблица 1.3 — Исследовательские сценарии трёх исходов',table(['Метод','X/Y','Оставить','Отсечь','Проверить','Точн.','Доля ЦБ'],rows)]
 parts+=['В таблице 1.3 приведены числа обращений по ветвям. Прочерк означает, что соответствующая ветвь пуста.']
 Path('build/generated/exp1-exp3-tables.md').write_text('\n\n'.join(parts)+'\n')
+
+subgroup_rows = []
+for subgroup, title in [('banks', 'Банки и кредиты'), ('other', 'Остальные')]:
+    for method, result in a['methods'].items():
+        metrics = result.get('subgroups', {}).get(subgroup) or {}
+        n = metrics.get('n')
+        n_pos = metrics.get('n_pos')
+        n_neg = n - n_pos if n is not None and n_pos is not None else None
+        sizes = [str(value) if value is not None else '—'
+                 for value in (n, metrics.get('n_groups'), n_pos, n_neg)]
+        point, *bounds = metrics.get('fbeta') or [None]
+        interval = '—'
+        if len(bounds) == 2 and None not in bounds:
+            low, high = bounds
+            interval = f'[{f(low)}; {f(high)}]'
+        subgroup_rows.append([title, names[method], *sizes, f(point), interval])
+subgroup_table = [
+    'Таблица 1.6 — F₀․₅ по тематическим подгруппам',
+    table(['Подгруппа', 'Метод', 'Всего', 'Группы', 'ЦБ', 'Не ЦБ',
+           'F₀․₅', '95%-й интервал'], subgroup_rows),
+    'Интервалы получены групповым бутстрепом. Прочерк означает отсутствие значения в агрегате.',
+]
+Path('build/generated/exp1-subgroups-table.md').write_text('\n\n'.join(subgroup_table) + '\n')
+
 fig, ax=plt.subplots(figsize=(7,4.2),layout='constrained')
 for i,(k,v) in enumerate(sorted(a['methods'].items(),key=lambda item:item[1]['metrics']['fbeta'][0])):
  p,l,h=v['metrics']['fbeta'];ax.errorbar(p,i,xerr=[[p-l],[h-p]],fmt='o',color='#173e54',capsize=3);ax.text(.70,i,names[k],ha='right',va='center')
