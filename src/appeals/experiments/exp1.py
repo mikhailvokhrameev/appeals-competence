@@ -76,7 +76,7 @@ def _cascade_control_sources(manifests, declarations, identities=None):
 
 
 def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, split, *,
-            beta: float = .5, beta_robustness=(.25, 1.), n_boot: int = 2000, n_permutations: int = 99999, comparison_protocol=None, dependent_rows: bool = False) -> dict:
+            beta: float = .5, beta_robustness=(.25, 1.), n_boot: int = 2000, n_permutations: int = 99999, comparison_protocol=None, dependent_rows: bool = False, grouped_routes=None, three_way=None) -> dict:
     """Сравнить методы на одном holdout; записать comparison.json и сводные metrics/manifest.
 
     По умолчанию манифест и порог читаются из `<results_dir>/<method>/holdout/`.
@@ -130,6 +130,10 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
                     or manifest.get('score_kind') != selection['frozen']['score_kind']):
                 raise HarnessError('frozen selection contract differs from holdout results')
             identities[name] = seal['artifacts']['identity']
+        elif (grouped_routes and name in grouped_routes and manifest.get('data_source') == 'synthetic'
+              and manifest.get('components') == grouped_routes[name]['components']):
+            if manifest.get('score_kind') != 'decision' or saved.get('threshold') is not None:
+                raise HarnessError(f'holdout {name}: invalid grouped decisions')
         elif comparison_protocol is not None:
             raise HarnessError('missing frozen comparison protocol')
         expected = {'data_hash': dhash, 'split_fingerprint': fingerprint, 'beta': beta}
@@ -181,7 +185,13 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
             threshold = methods[name]['threshold_dev']
 
             def evaluate(mask):
-                return _metrics_with_ci(y[mask], p[mask], threshold, groups[mask], b, n_boot, split.seed)
+                metrics = _metrics_with_ci(y[mask], p[mask], threshold, groups[mask], b, n_boot, split.seed)
+                if grouped_routes and methods[name]['score_kind'] == 'decision':
+                    metrics['average_precision'] = None
+                    metrics['n_boot_valid'].pop('average_precision', None)
+                    metrics['interval_diagnostics'].pop('average_precision', None)
+                    metrics['average_precision_reason'] = 'binary_decision'
+                return metrics
 
             summaries[name] = {'metrics': evaluate(np.ones(len(y), dtype=bool)),
                                'subgroups': {'banks': evaluate(banks), 'other': evaluate(~banks)}}
@@ -209,6 +219,12 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
         result['methods'][name].update(methods[name])
     result['robustness'] = {str(float(b)): view(b) for b in beta_robustness}
     control_sources = _cascade_control_sources(manifests, requested_contract['controls'], identities if identities else None)
+    if grouped_routes and 'cascade' in grouped_routes:
+        first, second = grouped_routes['cascade']['components']
+        for alias, declaration in requested_contract['controls'].items():
+            expected = {'first_stage_spec': first, 'second_stage_spec': second}
+            if declaration['source'] == expected[declaration['component']]:
+                control_sources[alias] = declaration['source']
     for alias, source in control_sources.items():
         predictions[alias] = predictions[source]
     result['control_sources'] = control_sources
@@ -249,10 +265,24 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
                 'resampling_parameters_require_pre_holdout_freeze': True,
                 'bank_approved': all(m.get('bank_approved') is True for m in manifests.values()),
                 'method_config_hashes': {n: m.get('config_hash') for n, m in manifests.items()}}
+    if grouped_routes:
+        if any(pair['status'] != 'evaluated' for pair in result['confirmatory_pairs'].values()):
+            raise HarnessError('compare: неполная семья парных сравнений')
+        component_costs = [entry['cost_per_1000'] for name, entry in methods.items()
+                           if name not in grouped_routes]
+        result['shared_component_cost_per_1000'] = {
+            key: sum(cost[key] for cost in component_costs)
+            for key in set.intersection(*(set(cost) for cost in component_costs))
+        }
+        result['routing_policies'] = grouped_routes
+        result['three_outcomes'] = three_way
+        manifest['complete'] = True
+        manifest['comparison_protocol'] = requested_contract
     result['manifest'] = manifest
     check_no_raw(result, df)
     write_results(root, result, df)
     # Строгий JSON и значения None для вырожденных интервалов — как в write_results.
     serialized = _dumps(result) + '\n'
-    (root / 'comparison.json').write_text(serialized, encoding='utf-8')
+    from appeals.experiments.protocol import atomic_bytes
+    atomic_bytes(root / 'comparison.json', serialized.encode('utf-8'))
     return json.loads(serialized)

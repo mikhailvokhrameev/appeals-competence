@@ -11,8 +11,8 @@ from appeals.report import REPO_ROOT, load_report
 
 
 def build_figures(experiment: str, *, results_root=REPO_ROOT / 'experiments/results',
-                  out=REPO_ROOT / 'docs/figures') -> list[Path]:
-    data, config, synthetic = load_report(experiment, results_root)
+                  out=REPO_ROOT / 'docs/figures', report_config=None) -> list[Path]:
+    data, config, synthetic = load_report(experiment, results_root, report_config)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     marks = ' — СИНТЕТИКА, ПРОВЕРКА КОНТУРА' if synthetic else ''

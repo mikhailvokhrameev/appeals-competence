@@ -10,6 +10,7 @@ split:
 beta: 0.5
 bootstrap:
   n_boot: 50
+  n_permutations: 199
 methods:
   - method: all_cb
   - method: tfidf_lr
@@ -32,3 +33,11 @@ methods:
     max_tokens: 64
   - method: cascade
   - method: hybrid
+protocol: experiments/configs/protocol.yaml
+report:
+  figures:
+    quality_cost: '1.1'
+    precision_keep: '1.2'
+  tables:
+    metrics: '1.1'
+three_way_protocol: experiments/configs/exp1_grouped_three_outcomes.yaml

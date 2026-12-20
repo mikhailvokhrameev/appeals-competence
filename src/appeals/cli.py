@@ -213,9 +213,20 @@ def _llm_identity(spec: dict, settings: Settings) -> dict | None:
             "No verified immutable server identity; model/version names do not prove weights or tokenizer."}
 
 
+def _prepare_grouped_config(cfg):
+    if not cfg.get('grouped_smoke'):
+        return
+    try:
+        cfg['protocol'] = str(REPO_ROOT / cfg['protocol'])
+        cfg['three_way_registry'] = yaml.safe_load((REPO_ROOT / cfg['three_way_protocol']).read_text())
+        cfg['grouped_protocol_hash'] = hashlib.sha256(Path(cfg['protocol']).read_bytes()).hexdigest()
+    except (OSError, KeyError, yaml.YAMLError) as err:
+        raise ConfigError('grouped smoke: не удалось загрузить протокол') from err
+
+
 def _apply_declared_statistics(cfg):
     """Use one declared resampling budget; reject conflicting executable overrides."""
-    if not cfg.get('protocol'):
+    if not cfg.get('protocol') or cfg.get('grouped_smoke'):
         return
     protocol = yaml.safe_load(Path(cfg['protocol']).read_text(encoding='utf-8'))
     stats = protocol.get('statistics', {})
@@ -522,7 +533,10 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
             if len(candidates) != 1:
                 raise ConfigError(f"нужен ровно один источник dev для {spec['method']}")
             source = candidates[0]
-        dev, state = _load_dev(source, spec, split, df_hash, beta, settings)
+        try:
+            dev, state = _load_dev(source, spec, split, df_hash, beta, settings)
+        except CLEAN_ERRORS as err:
+            raise HarnessError(f"{'policies' if policies_only else 'holdout'} {spec['method']}: {err}") from err
         source_context = dev.final_state.get('context')
         expected_context = context
         token_context_keys = {"tokenizer_fingerprint", "context_window"}
@@ -625,19 +639,29 @@ def _holdout_all(cfg, df, split, settings, beta, results_dir, df_hash, force, de
     checked_items = source_items if dev_sources or cfg.get("selection_space") else items
     preflight_holdout_sources(((spec, dev) for spec, dev, *_ in checked_items),
                               df, split, settings, beta=beta, n_boot=n_boot)
-    pending = []
-    try:
-        for spec, dev, *_ in items:
-            pending.append(prepare_holdout(spec, dev, df, split, settings, lock_dir, force, beta=beta, n_boot=n_boot))
-        for (spec, dev, state, run_dir, out_dir), p in zip(items, pending):
-            n_eval = check_holdout_reservation(p)
-            run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            res = score_holdout(p, dev, df, split, beta, n_boot, n_eval)
-            _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir, df_hash, force, n_boot,
-                           lock_dir)
-    finally:
-        for p in pending:
-            p.reservation.finish('failed')
+    batches = ([item] for item in items) if cfg.get('grouped_smoke') else [items]
+    for batch in batches:
+        pending = []
+        try:
+            for spec, dev, *_ in batch:
+                try:
+                    pending.append(prepare_holdout(spec, dev, df, split, settings, lock_dir, force, beta=beta, n_boot=n_boot))
+                except CLEAN_ERRORS as err:
+                    raise HarnessError(f"holdout {spec['method']}: {err}") from err
+            for (spec, dev, state, run_dir, out_dir), p in zip(batch, pending):
+                try:
+                    n_eval = check_holdout_reservation(p)
+                    run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    res = score_holdout(p, dev, df, split, beta, n_boot, n_eval)
+                    _write_holdout(cfg, spec, dev, state, res, df, split, beta, run_dir, out_dir, df_hash, force, n_boot,
+                                   lock_dir)
+                except CLEAN_ERRORS as err:
+                    raise HarnessError(f"holdout {spec['method']}: {err}") from err
+                except OSError as err:
+                    raise HarnessError(f"holdout {spec['method']}: ошибка чтения или записи") from err
+        finally:
+            for p in pending:
+                p.reservation.finish('failed')
 
 
 def run(args: argparse.Namespace) -> int:
@@ -653,7 +677,8 @@ def _run(args: argparse.Namespace) -> None:
         if args.data != 'synthetic' or args.force or args.new_dev or args.dev_sources:
             raise ConfigError('--stage cycle требует --data synthetic и текущий комплект результатов')
         _run(argparse.Namespace(**{**vars(args), 'stage': 'dev'}))
-        _run(argparse.Namespace(**{**vars(args), 'stage': 'holdout', 'reuse_completed': True}))
+        _run(argparse.Namespace(**{**vars(args), 'stage': 'holdout', 'reuse_completed': True,
+                                   'finish_cycle': not args.methods}))
         return
     if args.new_dev and args.stage != 'dev':
         raise ConfigError('--new-dev допустим только с --stage dev')
@@ -673,6 +698,7 @@ def _run(args: argparse.Namespace) -> None:
     _path_component(cfg.get('name'), 'name')
     for source in args.dev_sources or []:
         _path_component(source, 'dev source')
+    _prepare_grouped_config(cfg)
     if "curve_candidates" in cfg:
         raise ConfigError("для этого профиля используйте команду curve")
     outer_repeats = getattr(args, "plan_outer_repeats", None)
@@ -714,7 +740,7 @@ def _run(args: argparse.Namespace) -> None:
         _run_config(args, cfg, settings, synthetic, results_dir, probe_context=probe_context)
 
 
-def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=None):
+def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=None, grouped_components=False):
     _apply_declared_statistics(cfg)
     cfg["data_source"] = "synthetic" if synthetic else "real"
     cfg['_frozen_context'] = {k: v for k, v in cfg.items() if k not in {'name', 'split_name', 'data_source', 'methods'}}
@@ -731,7 +757,7 @@ def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=No
                               f"доступны: {', '.join(names) or 'нет'}")
         names = list(args.methods)
     selected = [spec for spec in cfg['methods'] if spec['method'] in names]
-    if cfg.get('grouped_smoke'):
+    if cfg.get('grouped_smoke') and not grouped_components:
         _run_grouped_smoke(args, cfg, settings, synthetic, results_dir, names)
         return
     name, beta = cfg["name"], float(cfg.get("beta", 0.5))
@@ -814,11 +840,18 @@ def _run_grouped_smoke(args, cfg, settings, synthetic, results_dir, names):
     with (settings.data_dir / 'grouped-smoke.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         _grouped_smoke_stage(args, cfg, settings, results_dir, names, components)
+        if getattr(args, 'finish_cycle', False):
+            compare_results(argparse.Namespace(experiment=args.config, data='synthetic',
+                                               results_dir=results_dir, sources=None))
+            directory = results_dir / cfg['name']
+            figures(argparse.Namespace(experiment=cfg['name'], results_dir=results_dir,
+                                       out=directory / 'figures', tables_out=directory / 'tables',
+                                       report_config=cfg['report']))
 
 
 def _grouped_smoke_stage(args, cfg, settings, results_dir, names, components):
     from appeals.experiments.grouped import ROUTES
-    from appeals.experiments.grouped_smoke import publish_routes
+    from appeals.experiments.grouped_smoke import publish_routes, publish_three_way
 
     routes = [name for name in names if name in ROUTES]
     df = _load_data(cfg, settings, synthetic=True)
@@ -829,11 +862,17 @@ def _grouped_smoke_stage(args, cfg, settings, results_dir, names, components):
         if any(not (state / name / 'dev.json').is_file() for name in routes):
             raise HarnessError('для составных методов сначала выполните dev')
         publish_routes(cfg, df, split, settings.data_dir, results_dir, routes, 'dev')
+    if args.stage == 'holdout':
+        for name in set(names) & set(cfg['three_way_registry']['methods']):
+            if not (settings.data_dir / 'runs' / cfg['name'] / name / 'three-way-dev.json').is_file():
+                raise HarnessError(f'holdout {name}: сначала зафиксируйте политики на dev')
+        publish_three_way(cfg, df, split, settings.data_dir, names, 'dev')
     component_args = argparse.Namespace(**{
         **vars(args), 'methods': list(components), 'reuse_completed': True,
     })
-    _run_config(component_args, {**cfg, 'grouped_smoke': False}, settings, True, results_dir)
+    _run_config(component_args, dict(cfg), settings, True, results_dir, grouped_components=True)
     publish_routes(cfg, df, split, settings.data_dir, results_dir, routes, args.stage)
+    publish_three_way(cfg, df, split, settings.data_dir, names, args.stage)
 
 
 def curve(args: argparse.Namespace) -> int:
@@ -926,8 +965,11 @@ def compare_results(args: argparse.Namespace) -> int:
             _path_component(source, 'source')
         for spec in cfg['methods']:
             _path_component(spec.get('method'), 'method')
+        _prepare_grouped_config(cfg)
         _apply_declared_statistics(cfg)
         synthetic = args.data == 'synthetic'
+        if cfg.get('grouped_smoke') and (not synthetic or args.sources):
+            raise ConfigError('compare: групповой профиль требует локального синтетического комплекта')
         root = Path(args.results_dir or (SMOKE_RESULTS_DIR if synthetic else RESULTS_DIR))
         settings = load_settings(Path('.env'), state_dir=root / '_state' if synthetic else None)
         if synthetic:
@@ -939,9 +981,44 @@ def compare_results(args: argparse.Namespace) -> int:
         if not split_path.exists():
             split_path = settings.data_dir / 'splits' / f'{sources[0]}.json'
         split = Split.load(split_path)
-        frames = {}
+        frames, routes, three_way = {}, {}, {}
+        if cfg.get('grouped_smoke'):
+            from appeals.experiments.grouped import ROUTES
+            from appeals.experiments.grouped_smoke import publish_routes, publish_three_way
+
+            cfg['data_source'] = 'synthetic'
+            cfg['_frozen_context'] = {k: v for k, v in cfg.items() if k not in {'name', 'split_name', 'data_source', 'methods'}}
+            route_names = [spec['method'] for spec in cfg['methods'] if spec['method'] in ROUTES]
+            for name in cfg['three_way_registry']['methods']:
+                state = settings.data_dir / 'runs' / cfg['name'] / name
+                if not all((state / f'three-way-{stage}.json').is_file() for stage in ('dev', 'holdout')):
+                    raise HarnessError(f'compare {name}: отсутствуют политики трёх исходов')
+            publish_three_way(cfg, df, split, settings.data_dir, cfg['three_way_registry']['methods'], 'dev')
+            publish_three_way(cfg, df, split, settings.data_dir, cfg['three_way_registry']['methods'], 'holdout')
+            for name in cfg['three_way_registry']['methods']:
+                state = settings.data_dir / 'runs' / cfg['name'] / name
+                three_way[name] = json.loads((state / 'three-way-holdout.json').read_text())['results']
+            for name in route_names:
+                state = settings.data_dir / 'runs' / cfg['name'] / name
+                if not all((state / f'{stage}.json').is_file() for stage in ('dev', 'holdout')):
+                    raise HarnessError(f'compare {name}: отсутствует завершённый dev/holdout')
+            publish_routes(cfg, df, split, settings.data_dir, root, route_names, 'dev')
+            publish_routes(cfg, df, split, settings.data_dir, root, route_names, 'holdout')
+            for name in route_names:
+                state = settings.data_dir / 'runs' / cfg['name'] / name
+                saved = json.loads((state / 'holdout.json').read_text())
+                routed = saved['payload']['routes_to_second_stage']
+                first, second = ROUTES[name]
+                routes[name] = {'components': ROUTES[name], 'policy': saved['policy'],
+                                'routes_to_second_stage': routed,
+                                'logical_calls_if_executed_separately': 3 * (
+                                    len(split.holdout_ids) * first.startswith('llm_')
+                                    + routed * second.startswith('llm_'))}
+                frames[name] = pd.DataFrame({'id': split.holdout_ids, 'score': saved['decisions']})
         for spec in cfg['methods']:
             name = spec['method']
+            if name in routes:
+                continue
             choices = [s for s in sources if (root / s / name / 'holdout/manifest.json').is_file()]
             if len(choices) != 1:
                 raise HarnessError(f'нужен ровно один источник holdout для {name}')
@@ -968,7 +1045,7 @@ def compare_results(args: argparse.Namespace) -> int:
                 beta_robustness=cfg.get('beta_robustness', [.25, 1.]),
                 n_boot=int(cfg.get('bootstrap', {}).get('n_boot', 2000)),
                 n_permutations=int(cfg.get('bootstrap', {}).get('n_permutations', 99999)),
-                comparison_protocol=comparison_protocol(_protocol_context(cfg)))
+                comparison_protocol=comparison_protocol(_protocol_context(cfg)), grouped_routes=routes, three_way=three_way)
         print(f"сравнение {cfg['name']}: агрегаты записаны")
     except (*CLEAN_ERRORS, OSError, ValueError, KeyError) as err:
         # Путь, содержимое повреждённого CSV/JSON и значения полей могут быть закрытыми.
@@ -981,8 +1058,8 @@ def figures(args: argparse.Namespace) -> int:
     from appeals.report.tables import build_tables
 
     try:
-        paths = build_figures(args.experiment, results_root=Path(args.results_dir), out=Path(args.out))
-        paths += build_tables(args.experiment, results_root=Path(args.results_dir), out=Path(args.tables_out))
+        paths = build_figures(args.experiment, results_root=Path(args.results_dir), out=Path(args.out), report_config=getattr(args, 'report_config', None))
+        paths += build_tables(args.experiment, results_root=Path(args.results_dir), out=Path(args.tables_out), report_config=getattr(args, 'report_config', None))
         print(f'создано рисунков и таблиц: {len(paths)}')
     except (OSError, ValueError, KeyError):
         _fail('не удалось построить материалы: проверьте агрегаты, конфиг и согласование результатов')
@@ -1150,7 +1227,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser("run", help="прогнать методы из конфига")
     p_run.add_argument("config", help="YAML-конфиг эксперимента")
     p_run.add_argument("--stage", choices=["plan", "dev", "policies", "holdout", "cycle"], required=True,
-                       help="cycle: выполнить dev и holdout на синтетике")
+                       help="cycle: выполнить dev и holdout на синтетике; для полного группового профиля построить сравнение")
     p_run.add_argument("--plan-outer-repeats", type=int, choices=range(4),
                        help="в расчёте плана: 0 — только итоговый подбор на dev, по умолчанию 3 повтора")
     p_run.add_argument("--force", action="store_true",

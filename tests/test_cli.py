@@ -114,8 +114,21 @@ def test_grouped_smoke_reuses_component_results_when_adding_methods(env):
     assert len(log.read_text().splitlines()) == 2
     assert _run('cycle', out, '--data', 'synthetic', config=config) == 0
     assert len(list(root.glob('*/holdout/metrics.json'))) == 8
+    comparison = json.loads((root / 'comparison.json').read_text())
+    assert len(comparison['methods']) == 8
+    assert len(comparison['confirmatory_pairs']) == 8
+    assert len(comparison['three_outcomes']) == 6
+    assert all(len(entries) == 3 for entries in comparison['three_outcomes'].values())
+    assert comparison['manifest']['complete'] is True
+    assert all(pair['status'] == 'evaluated' for pair in comparison['confirmatory_pairs'].values())
+    assert comparison['manifest']['data_source'] == 'synthetic'
+    assert len(list((root / 'figures').glob('*.png'))) == 2
+    assert list((root / 'tables').glob('*.md'))
     assert len(log.read_text().splitlines()) == 6
     assert all(path.read_bytes() == value for path, value in before.items())
+    access = log.read_bytes()
+    assert _run('cycle', out, '--data', 'synthetic', config=config) == 0
+    assert log.read_bytes() == access
     dev = out / '_state/runs/exp1_grouped_smoke/hybrid/dev.json'
     saved = json.loads(dev.read_text())
     saved['policy']['second_threshold'] = .123
@@ -125,6 +138,33 @@ def test_grouped_smoke_reuses_component_results_when_adding_methods(env):
     assert failure.value.code == 2
     assert len(log.read_text().splitlines()) == 6
 
+
+
+def test_grouped_cycle_preserves_progress_on_export_failure(env, monkeypatch, capsys):
+    _, out = env
+    config = SMOKE.with_name('exp1_grouped_smoke.yaml')
+    root = out / 'exp1_grouped_smoke'
+    write = cli.write_results
+
+    def fail_second_holdout(directory, payload, data):
+        if payload['stage'] == 'holdout' and payload['method'] == 'tfidf_lr':
+            raise OSError('synthetic export failure')
+        return write(directory, payload, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, 'write_results', fail_second_holdout)
+        with pytest.raises(SystemExit) as failure:
+            _run('cycle', out, '--data', 'synthetic', config=config)
+    assert failure.value.code == 2
+    assert 'holdout tfidf_lr' in capsys.readouterr().err
+    assert not (root / 'comparison.json').exists()
+    first = root / 'all_cb/holdout/metrics.json'
+    before = first.read_bytes()
+    assert _run('cycle', out, '--data', 'synthetic', config=config) == 0
+    assert first.read_bytes() == before
+    assert json.loads((root / 'comparison.json').read_text())['manifest']['complete']
+    log = (out / '_state/locks/holdout_access.log').read_text()
+    assert sum('all_cb' in line for line in log.splitlines()) == 1
 
 def test_cli_holdout_twice_needs_force(env, capsys):
     data, results = env

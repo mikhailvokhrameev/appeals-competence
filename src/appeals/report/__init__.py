@@ -8,7 +8,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-def load_report(experiment, results_root):
+def load_report(experiment, results_root, report_config=None):
     """Единая проверка источника и чтение нумерации из конфига эксперимента."""
     if Path(experiment).name != experiment or experiment in {'.', '..'}:
         raise ValueError('ожидалось имя эксперимента')
@@ -19,6 +19,8 @@ def load_report(experiment, results_root):
         raise ValueError('неизвестный источник данных')
     if manifest['data_source'] == 'real' and manifest.get('bank_approved') is not True:
         raise ValueError('результаты должны быть согласованы с Банком до включения в отчёт')
+    if report_config is not None:
+        return result, report_config, manifest['data_source'] == 'synthetic'
     cfg = yaml.safe_load((REPO_ROOT / 'experiments' / 'configs' / f'{experiment}.yaml').read_text(encoding='utf-8'))
     return result, cfg['report'], manifest['data_source'] == 'synthetic'
 
