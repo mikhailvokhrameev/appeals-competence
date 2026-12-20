@@ -286,3 +286,56 @@ def test_saved_comparison_requires_base_checkpoint_for_current_executor(tmp_path
     scores = {name: [1.] for name in SCORE_METHODS}
     with pytest.raises(FreezeError, match="base-scores.json"):
         verify_decisions(tmp_path, state, seal, split, frame, scores, {}, legacy_archive=False)
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_protected_holdout_passes_selected_protocol_to_executor(tmp_path, monkeypatch, relative):
+    from appeals.experiments import grouped_execution
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("APPEALS_DATA_DIR", str(tmp_path / "private"))
+    protocol = tmp_path / "selected.yaml"
+    protocol.write_text("execution_admitted: true\n")
+    selected = "experiments/configs/protocol.yaml" if relative else str(protocol)
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump({"name": "exp1_base", "split_name": "exp1", "protocol": selected}))
+    profile = yaml.safe_load((ROOT / "experiments/configs/exp1_grouped_api.yaml").read_text())
+    profile["execution_admitted"] = True
+    profile["transport"]["stage_limits"] = {"max_logical_llm_calls": 100, "max_network_attempts": 100}
+    profile_path = tmp_path / "api.yaml"
+    profile_path.write_text(yaml.safe_dump(profile))
+    commands = []
+    monkeypatch.setattr(grouped_execution.subprocess, "run",
+                        lambda command, **kwargs: commands.append(command) or SimpleNamespace(returncode=0))
+    assert cli.main(["run", str(config), "--stage", "holdout", "--api-profile", str(profile_path),
+                     "--base-python", "/tmp/python", "--base-source", "/tmp/source"]) == 0
+    command = commands[0]
+    assert command[command.index("--protocol") + 1] == str((ROOT / selected).resolve())
+
+
+@pytest.mark.parametrize("change", ["pair", "direction", "statistics", "roster"])
+def test_holdout_plan_rejects_changes_to_frozen_comparison_before_data(change):
+    import copy
+    from appeals.experiments.grouped import ROUTES
+    from plan_exp1_grouped_holdout import plan
+
+    protocol = yaml.safe_load((ROOT / "experiments/configs/protocol.yaml").read_text())
+    methods = {name: {} for name in ("all_cb", "tfidf_lr", "encoder_lr", "llm_zero", "llm_few", "llm_verify")}
+    methods.update({name: {"components": stages} for name, stages in ROUTES.items()})
+    stats = copy.deepcopy(protocol["statistics"])
+    contract = {"methods": sorted(methods), "routes": copy.deepcopy(ROUTES),
+                "statistics": stats, "controls": copy.deepcopy(protocol["comparison_controls"])}
+    seal = {"config": {"experiment": "exp1", "stage": "grouped_dev_freeze", "split": "split",
+                       "data": "data", "beta": .5, "specs": {name: {} for name in methods if name not in ROUTES},
+                       "comparison": contract, "max_input_bytes": 100}, "selection": {"methods": methods}}
+    split = SimpleNamespace(fingerprint=lambda: "split", params={"data_hash": "data"}, holdout_ids=["synthetic"])
+    if change == "pair":
+        protocol["statistics"]["confirmatory_pairs"].pop()
+    elif change == "direction":
+        protocol["statistics"]["confirmatory_pairs"][0].reverse()
+    elif change == "statistics":
+        protocol["statistics"]["bootstrap"]["n_resamples"] += 1
+    else:
+        seal["config"]["comparison"]["methods"].pop()
+    with pytest.raises(FreezeError, match="сравнен|состав"):
+        plan(seal, split, protocol)

@@ -12,6 +12,7 @@ import yaml
 from appeals.config import ConfigError, load_settings
 from appeals.experiments.budget import build_execution_graph, summarize_budget, validate_budget
 from appeals.experiments.protocol import digest
+from appeals.experiments.grouped import comparison_plan
 from appeals.models.llm.preflight import load_research_context
 from check_exp1_grouped_freeze import PROJECT_ROOT, ROUTES, SNAPSHOTS, checked_seal, private_bundle
 from exp1_grouped_api import APIProfile, APIProfileError
@@ -34,6 +35,8 @@ def plan(seal, split, protocol, *, api_profile=None):
     for route, stages in ROUTES.items():
         if methods[route]["components"] != stages:
             raise FreezeError(f"{route}: состав маршрута изменился")
+    if config.get("comparison") != comparison_plan(methods, protocol):
+        raise FreezeError("протокол сравнения отличается от замороженного плана; требуется новая фиксация dev")
     declared_controls = protocol.get("comparison_controls", {})
     if {name: item["source"] for name, item in declared_controls.items()} != CONTROLS:
         raise FreezeError("контроли каскада расходятся с замороженными компонентами")

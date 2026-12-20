@@ -12,6 +12,12 @@ MAX_OUTPUT_TOKENS = 64
 ROUTES = {"cascade": ["llm_zero", "llm_verify"], "hybrid": ["encoder_lr", "llm_few"]}
 
 
+def comparison_plan(methods, protocol):
+    """The roster, routes and declared statistics sealed before holdout."""
+    return {"methods": sorted(methods), "routes": ROUTES,
+            "statistics": protocol["statistics"], "controls": protocol["comparison_controls"]}
+
+
 def components_for(methods):
     """Return unique components in the order they are first needed."""
     return tuple(dict.fromkeys(stage for name in methods for stage in ROUTES.get(name, [name])))

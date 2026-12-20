@@ -84,6 +84,7 @@ def validate(args, cfg, settings, root):
 
 
 def execute(args, cfg, settings, root, run_base, prepare_split):
+    cfg = {**cfg, "protocol": str((root / cfg["protocol"]).resolve())}
     try:
         profile = validate(args, cfg, settings, root)
     except APIProfileError as error:
@@ -103,6 +104,7 @@ def execute(args, cfg, settings, root, run_base, prepare_split):
 
     if args.stage == "holdout":
         step("run_exp1_grouped_holdout", "--api-profile", args.api_profile.resolve(),
+             "--protocol", Path(cfg["protocol"]).resolve(),
              "--base-python", args.base_python.resolve(), "--base-source", args.base_source.resolve(),
              "--execute")
         return

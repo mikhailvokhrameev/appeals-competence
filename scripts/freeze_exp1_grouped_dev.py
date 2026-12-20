@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
+import yaml
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
@@ -25,7 +26,7 @@ from collect_exp1_dev_votes import COMPONENTS, schedule, vote_contract
 from fit_exp1_dev_policies import fit, load_encoder_scores, load_vote_scores
 from run_exp1_llm_exploratory import MAX_OUTPUT_TOKENS, TEMPERATURE, VOTES, positive_int, prepare_dev
 
-from appeals.experiments.grouped import BASE_METHODS
+from appeals.experiments.grouped import BASE_METHODS, ROUTES, comparison_plan
 BETA = 0.5
 
 
@@ -124,7 +125,7 @@ def check_access(settings, split, *, resume_hash=None, reservation_directory=Non
                 raise FreezeError("журнал доступа требует проверки")
 
 
-def freeze(frame, split, settings, votes_dir, policy_path, max_input_bytes):
+def freeze(frame, split, settings, votes_dir, policy_path, max_input_bytes, protocol):
     fingerprint = split.fingerprint()
     root = settings.data_dir.resolve() / "frozen"
     output = root / f"exp1-grouped-{fingerprint}"
@@ -140,6 +141,7 @@ def freeze(frame, split, settings, votes_dir, policy_path, max_input_bytes):
                     != seal["protocol_hash"] or config["split"] != fingerprint
                     or config["data"] != split.params["data_hash"]
                     or config["max_input_bytes"] != max_input_bytes
+                    or config.get("comparison") != comparison_plan(seal["selection"]["methods"], protocol)
                     or digest(read_json(policy_path)) != artifacts["policy_report"]):
                 raise FreezeError("сохранённый комплект не соответствует dev")
             scores, contract, backend = vote_evidence(votes_dir, frame, split, settings, max_input_bytes)
@@ -171,10 +173,14 @@ def freeze(frame, split, settings, votes_dir, policy_path, max_input_bytes):
             raise FreezeError("базовый dev изменился во время фиксации")
         models.update(blobs)
         specs.update({name: seal["config"]["selected"] for name, seal in base_seals.items()})
-        routes = {"cascade": ["llm_zero", "llm_verify"], "hybrid": ["encoder_lr", "llm_few"]}
+        for source in base_seals.values():
+            declared = source["config"].get("experiment", {}).get("declared_protocol", {})
+            if (declared.get("statistics") != protocol.get("statistics")
+                    or declared.get("comparison_controls") != protocol.get("comparison_controls")):
+                raise FreezeError("базовый dev и выбранный протокол сравнения расходятся")
         methods.update({name: {"threshold": policies[name]["threshold"]} for name, _, _ in COMPONENTS})
         methods.update({name: {"components": stages, "policy": policies[name]["policy"], "threshold": 0.5}
-                        for name, stages in routes.items()})
+                        for name, stages in ROUTES.items()})
         current_runtime = runtime_identity()
         # Base snapshots are copied as bytes. Their own seals govern restoration.
         runtime_differences = {
@@ -184,7 +190,8 @@ def freeze(frame, split, settings, votes_dir, policy_path, max_input_bytes):
         seal = freeze_protocol(
             {"experiment": "exp1", "stage": "grouped_dev_freeze", "holdout_admitted": False,
              "split": fingerprint, "data": split.params["data_hash"], "beta": BETA, "specs": specs,
-             "llm_backend": backend, "max_input_bytes": max_input_bytes},
+             "llm_backend": backend, "max_input_bytes": max_input_bytes,
+             "comparison": comparison_plan(methods, protocol)},
             {"methods": methods, "prompts": prompt_states},
             {"snapshots": {name: hashlib.sha256(blob).hexdigest() for name, blob in models.items()},
              "base_protocols": {name: source["protocol_hash"] for name, source in base_seals.items()},
@@ -219,7 +226,13 @@ def main():
         split = Split.load(settings.data_dir / "splits" / "exp1.json")
         if fingerprint != split.fingerprint():
             raise FreezeError("разбиение изменилось при чтении")
-        freeze(frame, split, settings, votes_dir, policy_path, args.max_input_bytes)
+        from appeals.config import load_experiment_config
+        config = load_experiment_config(args.config)
+        protocol_path = Path(config["protocol"])
+        if not protocol_path.is_absolute():
+            protocol_path = REPO_ROOT / protocol_path
+        protocol = yaml.safe_load(protocol_path.read_text(encoding="utf-8"))
+        freeze(frame, split, settings, votes_dir, policy_path, args.max_input_bytes, protocol)
     except Exception as error:
         detail = f" {error}" if type(error) is FreezeError else ""
         print(f"Фиксация остановлена: {type(error).__name__}.{detail}", file=sys.stderr)
