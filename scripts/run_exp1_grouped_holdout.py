@@ -52,12 +52,20 @@ def base_scores(args, reservation, bundle_hash, texts):
     binding = {"bundle": bundle_hash, "texts_sha256": digest(texts), "rows": len(texts)}
     checkpoint = reservation.directory / "base-scores.json"
     if checkpoint.exists():
-        saved = json.loads(checkpoint.read_text())
-        if (saved["binding"] != binding or saved["protocol_hash"] != reservation.state["protocol_hash"]
-                or saved.get("methods_hash") != digest(saved["methods"])
-                or set(saved["methods"]) != set(BASE_METHODS)):
+        try:
+            saved = json.loads(checkpoint.read_text())
+            valid = (reservation.state.get("base_request") == binding
+                     and reservation.state.get("base_checkpoint_hash") == digest(saved)
+                     and saved["binding"] == binding and saved["protocol_hash"] == reservation.state["protocol_hash"]
+                     and saved.get("methods_hash") == digest(saved["methods"])
+                     and set(saved["methods"]) == set(BASE_METHODS))
+        except (ValueError, KeyError, TypeError):
+            valid = False
+        if not valid:
             raise FreezeError("базовая контрольная точка относится к другому пакету")
         return saved["methods"]
+    if "base_request" in reservation.state or "base_checkpoint_hash" in reservation.state:
+        raise FreezeError("неопределённый исход базовой оценки; повторное вычисление запрещено")
     reservation.state["base_request"] = binding
     atomic_json(reservation.directory / "reservation.json", reservation.state)
     request = {"protocol_hash": reservation.state["protocol_hash"], "texts": texts}
@@ -66,8 +74,11 @@ def base_scores(args, reservation, bundle_hash, texts):
             or result["fixture_hash"] != binding["texts_sha256"] or result["protocol_hash"] != bundle_hash
             or result["reservation_hash"] != request["protocol_hash"] or set(result["methods"]) != set(BASE_METHODS)):
         raise FreezeError("базовые оценки не привязаны к зарезервированному пакету")
-    atomic_json(checkpoint, {"binding": binding, "protocol_hash": request["protocol_hash"],
-                             "methods": result["methods"], "methods_hash": digest(result["methods"])})
+    saved = {"binding": binding, "protocol_hash": request["protocol_hash"],
+             "methods": result["methods"], "methods_hash": digest(result["methods"])}
+    atomic_json(checkpoint, saved)
+    reservation.state["base_checkpoint_hash"] = digest(saved)
+    atomic_json(reservation.directory / "reservation.json", reservation.state)
     return result["methods"]
 
 

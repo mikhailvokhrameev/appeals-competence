@@ -374,3 +374,65 @@ def test_holdout_plan_rejects_changes_to_frozen_comparison_before_data(change):
         seal["config"]["comparison"]["methods"].pop()
     with pytest.raises(FreezeError, match="сравнен|состав"):
         plan(seal, split, protocol)
+
+
+def test_uncertain_base_request_never_runs_twice(tmp_path, monkeypatch):
+    import json
+    import run_exp1_grouped_holdout as executor
+
+    settings = Settings(tmp_path, tmp_path / "cache")
+    split = SimpleNamespace(fingerprint=lambda: "split", params={"data_hash": "data"})
+    calls = []
+
+    def interrupted(*args, **kwargs):
+        calls.append(1)
+        raise RuntimeError("synthetic interruption")
+
+    monkeypatch.setattr(executor, "run_base", interrupted)
+    reservation, _ = lock_group(settings, split, {"protocol_hash": "run"}, ["all_cb"])
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        executor.base_scores(None, reservation, "bundle", ["synthetic"])
+    reservation.finish("failed")
+    resumed, _ = lock_group(settings, split, {"protocol_hash": "run"}, ["all_cb"])
+    with pytest.raises(FreezeError, match="неопредел"):
+        executor.base_scores(None, resumed, "bundle", ["synthetic"])
+    resumed.finish("failed")
+    assert len(calls) == 1
+    assert json.loads((resumed.directory / "reservation.json").read_text())["status"] == "failed"
+    assert len((tmp_path / "locks/holdout_access.log").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("damage", ["checkpoint", "binding", "missing_hash"])
+def test_base_checkpoint_rejects_incompatible_reservation(tmp_path, monkeypatch, damage):
+    import json
+    import run_exp1_grouped_holdout as executor
+
+    settings = Settings(tmp_path, tmp_path / "cache")
+    split = SimpleNamespace(fingerprint=lambda: "split", params={"data_hash": "data"})
+    calls = []
+
+    def run_base(args, *, request):
+        calls.append(1)
+        return json.dumps({"data": "real", "records": 1, "fixture_hash": digest(request["texts"]),
+                           "protocol_hash": "bundle", "reservation_hash": request["protocol_hash"],
+                           "methods": {name: {"scores": [1.], "cost": {}} for name in executor.BASE_METHODS}})
+
+    monkeypatch.setattr(executor, "run_base", run_base)
+    reservation, _ = lock_group(settings, split, {"protocol_hash": "run"}, ["all_cb"])
+    executor.base_scores(None, reservation, "bundle", ["synthetic"])
+    if damage == "checkpoint":
+        path = reservation.directory / "base-scores.json"
+        saved = json.loads(path.read_text())
+        saved["methods"][executor.BASE_METHODS[0]]["scores"] = [0.]
+        saved["methods_hash"] = digest(saved["methods"])
+        path.write_text(json.dumps(saved))
+    elif damage == "binding":
+        reservation.state["base_request"]["rows"] = 2
+    else:
+        del reservation.state["base_checkpoint_hash"]
+    reservation.finish("failed")
+    resumed, _ = lock_group(settings, split, {"protocol_hash": "run"}, ["all_cb"])
+    with pytest.raises(FreezeError, match="контрольная точка"):
+        executor.base_scores(None, resumed, "bundle", ["synthetic"])
+    resumed.finish("failed")
+    assert len(calls) == 1
