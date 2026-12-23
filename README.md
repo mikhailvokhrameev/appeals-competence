@@ -83,15 +83,7 @@ uv run python -m appeals.cli run <base-config> --stage holdout --api-profile <ho
 `comparison/` внутри защищённой резервации.
 Для завершённого исследования используйте сохранённые агрегаты. [Задача №49](https://github.com/mikhailvokhrameev/appeals-competence/issues/49).
 
-Словарный `keywords` не входит в подтверждающее сравнение до установления
-происхождения правил. Его технический dev на синтетике запускается отдельно:
-
-```bash
-uv run python -m appeals.cli run experiments/configs/keywords_smoke.yaml --stage dev --data synthetic --out /tmp/appeals-keywords
-```
-
-Это проверка контура, её показатели не являются результатами исследования.
-OneJev также не входит в обязательное сравнение; условия и команда отдельного
+OneJev не входит в обязательное сравнение; условия и команда отдельного
 синтетического пилота приведены в [описании пилота](docs/methods/onejev-pilot.md).
 Прежние подходы с тематическими LLM-признаками и CatBoost, кластеризацией
 эмбеддингов и синонимической аугментацией в этот контур не перенесены;

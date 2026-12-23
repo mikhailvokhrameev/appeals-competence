@@ -42,14 +42,6 @@ methods:
     candidates:
     - decision: 1
     basis: deterministic_majority_control_not_trained
-  keywords:
-    admitted: false
-    candidates:
-    - lexicon: experiments/configs/keywords_lexicon.yaml
-      weights: equal
-      aggregation: sigmoid_count_difference
-    basis: author_rule_provenance_pending
-    score_type: heuristic_sigmoid_not_probability
   tfidf_lr:
     candidates:
     - C: 0.01

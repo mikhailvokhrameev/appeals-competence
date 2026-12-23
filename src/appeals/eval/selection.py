@@ -140,7 +140,7 @@ def declared_candidates(name: str, protocol: dict) -> list[dict]:
             raise HarnessError("unsupported declared parameters: " + ", ".join(sorted(set(params) - allowed)))
         if name in {"llm_zero", "llm_few", "llm_verify"} and "prompt_sha" not in params:
             from hashlib import sha256
-            from appeals.models.keywords import REPO_ROOT
+            from appeals.models.registry import REPO_ROOT
             params["prompt_sha"] = sha256((REPO_ROOT / params["prompt"]).read_bytes()).hexdigest()
         if set(definition.get("required_fields", [])) - set(params):
             raise HarnessError("incomplete declared parameter specification")

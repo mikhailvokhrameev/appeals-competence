@@ -31,8 +31,6 @@ CONFIRMATORY_PAIRS = (
     ('tfidf_lr', 'all_cb'), ('encoder_lr', 'all_cb'), ('encoder_lr', 'tfidf_lr'),
     ('llm_few', 'llm_zero'), ('cascade', 'cascade_first_stage'),
     ('cascade', 'cascade_verify_all'), ('hybrid', 'encoder_lr'), ('hybrid', 'llm_few'))
-EXPLORATORY_PAIRS = tuple(('keywords', m) for m in
-    ('all_cb', 'tfidf_lr', 'encoder_lr', 'llm_zero', 'llm_few', 'cascade', 'hybrid'))
 
 
 def comparison_family(pairs, assignments, labels, groups, *, beta, n_boot, n_permutations, seed, alpha=None):
@@ -257,11 +255,8 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
     result['confirmatory_pairs'] = comparison_family(
         requested_contract['pairs'], assignments, y, groups, beta=beta, n_boot=n_boot,
         n_permutations=n_permutations, seed=split.seed, alpha=.05)
-    result['exploratory_dictionary_pairs'] = comparison_family(
-        EXPLORATORY_PAIRS, assignments, y, groups, beta=beta, n_boot=n_boot,
-        n_permutations=n_permutations, seed=split.seed)
     result['descriptive_ranking'] = sorted(methods, key=lambda n: -result['methods'][n]['metrics']['fbeta'][0])
-    result['inference'] = 'prespecified_family_holm; selected_reference_pairs_exploratory'
+    result['inference'] = 'prespecified_family_holm'
     result['limitations'] = ['Independent original groups and paired exchangeability required.',
                             'No population quality guarantee; nonsignificance is not equivalence.',
                             'Beta robustness keeps final predictions fixed; no holdout retuning.']

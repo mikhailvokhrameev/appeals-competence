@@ -493,33 +493,33 @@ def test_cli_failed_method_retains_audit_and_resumes(env, tmp_path):
 
 def test_cli_all_locked_methods_named(env, capsys, tmp_path):
     data, results = env
-    cfg = _config(tmp_path, methods=[{"method": "all_cb"}, {"method": "keywords"}])
+    cfg = _config(tmp_path, methods=[{"method": "all_cb"}, {"method": "tfidf_lr"}])
     _run("dev", results, config=cfg)
     _run("holdout", results, config=cfg)
     err = _refused(capsys, "holdout", results, config=cfg)
-    assert "all_cb" in err and "keywords" in err
+    assert "all_cb" in err and "tfidf_lr" in err
 
 
 def test_cli_partially_locked_names_only_locked(env, capsys, tmp_path):
     data, results = env
     _run("dev", results)
     _run("holdout", results)
-    cfg = _config(tmp_path, methods=[{"method": "all_cb"}, {"method": "keywords"}])
+    cfg = _config(tmp_path, methods=[{"method": "all_cb"}, {"method": "tfidf_lr"}])
     _run("dev", results, config=cfg)
     err = _refused(capsys, "holdout", results, config=cfg)
-    assert "all_cb" in err and "keywords" not in err
+    assert "all_cb" in err and "tfidf_lr" not in err
     assert len(list((data / "locks").glob("*.lock"))) == 1
 
 
 def test_cli_force_two_methods(env, tmp_path):
     data, results = env
-    cfg = _config(tmp_path, methods=[{"method": "all_cb"}, {"method": "keywords"}])
+    cfg = _config(tmp_path, methods=[{"method": "all_cb"}, {"method": "tfidf_lr"}])
     _run("dev", results, config=cfg)
     _run("holdout", results, config=cfg)
     assert _run("holdout", results, "--force", config=cfg) == 0
     log = (data / "locks" / "overrides.log").read_text(encoding="utf-8").strip().splitlines()
     assert len(log) == 2
-    for m in ("all_cb", "keywords"):
+    for m in ("all_cb", "tfidf_lr"):
         assert (results / "smoke" / m / "holdout-2" / "metrics.json").exists()
 
 
@@ -641,11 +641,11 @@ def test_fake_hybrid_learned_policy_dev_then_holdout(env, tmp_path, capsys):
 
 def test_holdout_methods_filter_resumes_unlocked_methods(env, tmp_path):
     data, results = env
-    cfg = _config(tmp_path, methods=[{'method': 'all_cb'}, {'method': 'keywords'}])
+    cfg = _config(tmp_path, methods=[{'method': 'all_cb'}, {'method': 'tfidf_lr'}])
     _run('dev', results, config=cfg)
     assert _run('holdout', results, '--methods', 'all_cb', config=cfg) == 0
     before = (results / 'smoke/all_cb/holdout/metrics.json').read_bytes()
-    assert _run('holdout', results, '--methods', 'keywords', config=cfg) == 0
+    assert _run('holdout', results, '--methods', 'tfidf_lr', config=cfg) == 0
     assert (results / 'smoke/all_cb/holdout/metrics.json').read_bytes() == before
     assert len((data / 'locks/holdout_access.log').read_text().splitlines()) == 2
     assert not (data / 'locks/overrides.log').exists()
@@ -660,7 +660,7 @@ def test_state_is_gitignored_in_arbitrary_output(tmp_path):
 
 
 def test_compare_and_figures_cli(env, tmp_path):
-    cfg = _config(tmp_path, name='exp1', methods=[{'method': 'all_cb'}, {'method': 'keywords'}])
+    cfg = _config(tmp_path, name='exp1', methods=[{'method': 'all_cb'}, {'method': 'tfidf_lr'}])
     _, results = env
     for stage in ['dev', 'holdout']:
         _run(stage, results, '--data', 'synthetic', '--fake', config=cfg)
@@ -676,49 +676,50 @@ def test_holdout_can_reuse_separate_dev_runs(env, tmp_path, shared):
     _, results = env
     base = _config(tmp_path, name='base', methods=[{'method': 'all_cb'}])
     base = base.rename(tmp_path / 'base.yaml')
-    llm = _config(tmp_path, name='llm', methods=[{'method': 'keywords'}])
-    for config in (base, llm):
+    lexical = _config(tmp_path, name='lexical', methods=[{'method': 'tfidf_lr'}])
+    for config in (base, lexical):
         if shared:
             config.write_text(yaml.safe_dump({**yaml.safe_load(config.read_text()), 'split_name': 'exp1'}))
         _run('dev', results, config=config)
     if shared:
         assert {path.name for path in (env[0] / 'splits').glob('*.json')} == {'exp1.json'}
-    complete = _config(tmp_path, name='exp1', methods=[{'method': 'all_cb'}, {'method': 'keywords'}])
-    assert _run('holdout', results, '--dev-sources', 'base', 'llm', config=complete) == 0
+    complete = _config(tmp_path, name='exp1', methods=[{'method': 'all_cb'}, {'method': 'tfidf_lr'}])
+    assert _run('holdout', results, '--dev-sources', 'base', 'lexical', config=complete) == 0
     assert (results / 'exp1/all_cb/holdout/metrics.json').is_file()
-    assert (results / 'exp1/keywords/holdout/metrics.json').is_file()
+    assert (results / 'exp1/tfidf_lr/holdout/metrics.json').is_file()
 
 
 def test_compare_separate_runs_checks_shared_split(env, tmp_path):
     _, results = env
-    for name, method in [('base', 'all_cb'), ('llm', 'keywords')]:
+    for name, method in [('base', 'all_cb'), ('lexical', 'tfidf_lr')]:
         cfg = _config(tmp_path, name=name, methods=[{'method': method}])
         for stage in ['dev', 'holdout']:
             _run(stage, results, '--data', 'synthetic', '--fake', config=cfg)
-    complete = _config(tmp_path, name='exp1', methods=[{'method': 'all_cb'}, {'method': 'keywords'}])
+    complete = _config(tmp_path, name='exp1', methods=[{'method': 'all_cb'}, {'method': 'tfidf_lr'}])
     assert cli.main(['compare', str(complete), '--data', 'synthetic', '--out', str(results),
-                     '--sources', 'base', 'llm']) == 0
+                     '--sources', 'base', 'lexical']) == 0
 
 
 def test_late_write_failure_keeps_all_reservations_resumable(env, tmp_path, monkeypatch):
-    data, results = env
-    cfg = _config(tmp_path, methods=[{'method': 'all_cb'}, {'method': 'keywords'}, {'method': 'tfidf_lr'}])
-    _run('dev', results, config=cfg)
+    _, results = env
+    data = results / "_state"
+    cfg = _config(tmp_path, methods=[{'method': 'all_cb'}, {'method': 'encoder_lr'}, {'method': 'tfidf_lr'}])
+    _run('dev', results, "--data", "synthetic", config=cfg)
     original = cli._write_holdout
 
     def broken(cfg, spec, *args):
-        if spec['method'] == 'keywords':
+        if spec['method'] == 'encoder_lr':
             raise cli.HarnessError('проверка отказа записи')
         return original(cfg, spec, *args)
 
     with monkeypatch.context() as patch:
         patch.setattr(cli, '_write_holdout', broken)
         with pytest.raises(SystemExit):
-            _run('holdout', results, config=cfg)
+            _run('holdout', results, "--data", "synthetic", config=cfg)
     assert len(list((data / 'locks').glob('*.lock'))) == 3
-    assert _run('holdout', results, '--methods', 'tfidf_lr', config=cfg) == 0
+    assert _run('holdout', results, '--data', 'synthetic', '--methods', 'tfidf_lr', config=cfg) == 0
     assert not (data / 'locks/overrides.log').exists()
-    assert _run('holdout', results, '--methods', 'keywords', '--force', config=cfg) == 0
+    assert _run('holdout', results, '--data', 'synthetic', '--methods', 'encoder_lr', '--force', config=cfg) == 0
     assert not (data / 'locks/overrides.log').exists()  # identical interrupted protocol resumed
 
 
@@ -823,11 +824,11 @@ def test_compare_refuses_protocol_edits_after_frozen_holdout(env, tmp_path, monk
     protocol = tmp_path / 'comparison-protocol.yaml'
     declared = {'execution_admitted': False, 'statistics': {
         'bootstrap': {'n_resamples': 5}, 'test': {'n_resamples': 7},
-        'confirmatory_pairs': [['all_cb', 'keywords']], 'alpha': .05, 'correction': 'holm'},
+        'confirmatory_pairs': [['all_cb', 'tfidf_lr']], 'alpha': .05, 'correction': 'holm'},
         'comparison_controls': {'stage': {'source': 'all_cb', 'component': 'first_stage_spec'}}}
     protocol.write_text(yaml.safe_dump(declared))
     config = _config(tmp_path, name='sealed', protocol=str(protocol), bootstrap={},
-                     methods=[{'method': 'all_cb'}, {'method': 'keywords'}])
+                     methods=[{'method': 'all_cb'}, {'method': 'tfidf_lr'}])
     out = tmp_path / 'synthetic-only'
     for stage in ['dev', 'holdout']:
         assert _run(stage, out, '--data', 'synthetic', '--fake', config=config) == 0
@@ -839,9 +840,9 @@ def test_compare_refuses_protocol_edits_after_frozen_holdout(env, tmp_path, monk
     monkeypatch.setattr(AllCB, 'predict_proba', forbidden)
     if change == 'bootstrap': declared['statistics']['bootstrap']['n_resamples'] = 6
     elif change == 'permutation': declared['statistics']['test']['n_resamples'] = 8
-    elif change == 'family': declared['statistics']['confirmatory_pairs'] = [['keywords', 'all_cb']]
+    elif change == 'family': declared['statistics']['confirmatory_pairs'] = [['tfidf_lr', 'all_cb']]
     elif change == 'delete_controls': del declared['comparison_controls']
-    else: declared['comparison_controls']['stage']['source'] = 'keywords'
+    else: declared['comparison_controls']['stage']['source'] = 'tfidf_lr'
     protocol.write_text(yaml.safe_dump(declared))
     with pytest.raises(SystemExit) as error:
         cli.main(args)

@@ -163,7 +163,7 @@ def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, 
 
 def lock_group(settings, split, package, methods):
     lock_dir = settings.data_dir / "locks"
-    methods = sorted(set(methods) | {"keywords", "onejev"})
+    methods = sorted(set(methods) | {"onejev"})
     with _freeze_lock(settings):
         fingerprint, data = split.fingerprint(), split.params["data_hash"]
         run_hash = package["protocol_hash"]

@@ -6,10 +6,9 @@ import pytest
 from appeals import cli
 
 CONFIGS = sorted((Path(__file__).resolve().parents[1] / "experiments" / "configs").glob("*.yaml"))
-# Словарь, протокол и профили отдельных скриптов не передаются в CLI run.
+# Протокол и профили отдельных скриптов не передаются в CLI run.
 # Исследовательские конфиги проверяются отдельными тестами.
 NOT_EXPERIMENTS = {
-    "keywords_lexicon.yaml",
     "protocol.yaml",
     "exp1.yaml",
     "exp1_base.yaml",
@@ -71,7 +70,6 @@ def test_agreed_design_and_confirmatory_family():
     assert protocol["execution_admitted"] is False and protocol["stage_limits"] == {}
     for name in ("exp1", "exp1_base", "exp1_llm"):
         assert (files[name]["split"]["n_folds"], files[name]["split"]["n_repeats"]) == (5, 1)
-        assert "keywords" not in {spec["method"] for spec in files[name]["methods"]}
     for name in ("tfidf_lr", "encoder_lr"):
         grid = declared_candidates(name, protocol)
         assert len(grid) == 10

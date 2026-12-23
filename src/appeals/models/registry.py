@@ -12,13 +12,14 @@ from appeals.models.base import Method
 from appeals.models.embeddings import Embedder, FakeEmbedder
 from appeals.models.encoder import EncoderLR
 from appeals.models.hybrid import Hybrid
-from appeals.models.keywords import REPO_ROOT, Keywords
 from appeals.models.onejev import synthetic_onejev
 from appeals.models.llm.cascade import Cascade
 from appeals.models.llm.client import FakeLLM, LLMClient
 from appeals.models.llm.prompting import LLMPrompt
 from appeals.models.tfidf import TfidfLR
 from appeals.models.trivial import AllCB
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 # Значение — фабрика `(settings=..., **параметры) -> Method`; класс, конструктор которого
 # принимает `settings=None`, сам является фабрикой.
@@ -152,7 +153,6 @@ def _hybrid(settings: Settings, cheap: dict, llm: dict, n_splits: int = 3,
 _METHODS: dict[str, Callable[..., Method]] = {
     "onejev": synthetic_onejev,
     "all_cb": AllCB,
-    "keywords": Keywords,
     "tfidf_lr": TfidfLR,
     "encoder_lr": _encoder_lr,
     "llm_zero": _llm_zero,

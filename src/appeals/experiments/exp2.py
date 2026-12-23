@@ -182,7 +182,7 @@ def evaluate_learning_curve(prepared, *, selection_protocol, beta=.5, protocol=N
     _check_prepared(prepared, selection_protocol)
     if isinstance(selection_protocol, GroupedSelectionProtocol):
         if protocol is None:
-            from appeals.models.keywords import REPO_ROOT
+            from appeals.models.registry import REPO_ROOT
             import yaml
             protocol = yaml.safe_load((REPO_ROOT / 'experiments/configs/protocol.yaml').read_text())
         return evaluate_learning_curves([prepared], protocol=protocol, beta=beta)[0]

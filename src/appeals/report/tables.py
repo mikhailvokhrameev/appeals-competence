@@ -55,10 +55,9 @@ def build_tables(experiment: str, *, results_root=REPO_ROOT / 'experiments/resul
                                ('Прочие', entry['subgroups']['other'])]:
             for metric, diag in metrics.get('interval_diagnostics', {}).items():
                 lines.append(f"| {name} | {title} | {metric} | {diag['denominator']} | {diag.get('denominator_definition', '—')} | {diag['n_groups']} | {diag['n_valid']} | {diag['degenerate']} |")
-    for key, title in [('confirmatory_pairs', 'Подтверждающие сравнения Fβ (Holm)'),
-                       ('exploratory_dictionary_pairs', 'Разведочные сравнения словаря')]:
-        lines.extend(['', title, '', '| Пара | Статус | Разность / ДИ | p | p Holm |', '|---|---|---|---|---|'])
-        for pair, record in data.get(key, {}).items():
+    if 'confirmatory_pairs' in data:
+        lines.extend(['', 'Подтверждающие сравнения Fβ (Holm)', '', '| Пара | Статус | Разность / ДИ | p | p Holm |', '|---|---|---|---|---|'])
+        for pair, record in data['confirmatory_pairs'].items():
             lines.append(f"| {pair} | {record['status']} | {_cell(record.get('diff_fbeta_ci'))} | {_cell(record.get('permutation', {}).get('pvalue'))} | {_cell(record.get('holm', {}).get('adjusted_pvalue'))} |")
     if data.get('routing_policies') and data.get('three_outcomes'):
         lines.extend(['', '| Метод | X | Y max | Keep | Cut | Review | Precision keep | Доля ЦБ среди cut |',

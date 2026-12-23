@@ -291,10 +291,7 @@ def _private_identity(spec, settings):
             return
         for key, value in obj.items():
             where = f'{path}.{key}'
-            if key in {'prompt', 'verify_prompt', 'lexicon_path'}:
-                if value is None and key == 'lexicon_path':
-                    from appeals.models.keywords import DEFAULT_LEXICON
-                    value = DEFAULT_LEXICON
+            if key in {'prompt', 'verify_prompt'}:
                 if value is not None:
                     location = Path(value)
                     if not location.is_absolute():
