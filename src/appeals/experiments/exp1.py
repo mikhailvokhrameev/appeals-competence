@@ -215,15 +215,10 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
             threshold = methods[name]['threshold_dev']
 
             def evaluate(mask):
-                metrics = _metrics_with_ci(y[mask], p[mask], threshold, groups[mask], b, n_boot, split.seed)
-                if grouped_routes and methods[name]['score_kind'] == 'decision':
-                    metrics['average_precision'] = None
-                    metrics['n_boot_valid'].pop('average_precision', None)
-                    metrics['interval_diagnostics'].pop('average_precision', None)
-                    metrics['average_precision_reason'] = 'binary_decision'
-                return metrics
+                return _metrics_with_ci(y[mask], p[mask], threshold, groups[mask], b, n_boot, split.seed)
 
-            summaries[name] = {'metrics': evaluate(np.ones(len(y), dtype=bool)),
+            summaries[name] = {'score_kind': methods[name]['score_kind'],
+                               'metrics': evaluate(np.ones(len(y), dtype=bool)),
                                'subgroups': {'banks': evaluate(banks), 'other': evaluate(~banks)}}
         best = max(sorted(summaries), key=lambda m: summaries[m]['metrics']['fbeta'][0])
         pairs = {}

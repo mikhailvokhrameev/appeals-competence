@@ -1,0 +1,14 @@
+{
+  "aggregate_sha256": "b128c7d0723ceea3a5e8ff8b61e750eebcf4db0a2631f9bb29f2f24c86cc1de9",
+  "score_kinds": {
+    "all_cb": "decision",
+    "cascade": "decision",
+    "encoder_lr": "uncalibrated_score",
+    "hybrid": "decision",
+    "llm_few": "uncalibrated_score",
+    "llm_verify": "uncalibrated_score",
+    "llm_zero": "uncalibrated_score",
+    "tfidf_lr": "uncalibrated_score"
+  },
+  "average_precision": "Рассчитана по исходным оценкам; для бинарных решений отражает двухуровневое ранжирование."
+}

@@ -119,7 +119,8 @@ def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, 
                                 groups[mask], BETA, samples, seed)
 
     per_method = {
-        name: {"metrics": metrics(name, np.ones(n, dtype=bool)),
+        name: {"score_kind": "decision" if name in ROUTES or name == "all_cb" else "uncalibrated_score",
+               "metrics": metrics(name, np.ones(n, dtype=bool)),
                "subgroups": {"banks": metrics(name, banks), "other": metrics(name, ~banks)},
                "logical_calls_if_executed_separately": standalone_calls(name, n)}
         for name in methods

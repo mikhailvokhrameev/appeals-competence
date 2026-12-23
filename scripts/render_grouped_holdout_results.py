@@ -1,6 +1,7 @@
 """Render experiments 1 and 3 from the grouped holdout aggregate."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import matplotlib
@@ -10,6 +11,19 @@ from appeals.experiments.grouped import VOTES
 
 DEFAULT_INPUT = Path('experiments/results/exp1-grouped-holdout.json')
 DEFAULT_OUTPUT = Path('build/generated')
+
+
+def load_aggregate(path: Path) -> dict:
+    raw = path.read_bytes()
+    result = json.loads(raw)
+    metadata_path = path.with_suffix('.metadata.json')
+    if metadata_path.exists():
+        metadata = json.loads(metadata_path.read_text(encoding='utf-8'))
+        if metadata['aggregate_sha256'] != hashlib.sha256(raw).hexdigest():
+            raise ValueError('Метаданные не соответствуют агрегату')
+        for name, kind in metadata['score_kinds'].items():
+            result['methods'][name]['score_kind'] = kind
+    return result
 
 NAMES = {
     'all_cb': 'Все — ЦБ', 'tfidf_lr': 'TF-IDF + LR', 'encoder_lr': 'Энкодер + LR',
@@ -52,7 +66,10 @@ def render_diagnostics(aggregate: dict, output: Path) -> None:
         if isinstance(average_precision, list):
             average_precision = average_precision[0]
         metrics_rows.append([
-            NAMES[method], *(format_metric(negative.get(key)) for key in ('precision', 'recall', 'f1')),
+            NAMES[method], result.get('score_kind', 'не указан'),
+            *(format_metric(negative.get(key)) for key in ('precision', 'recall', 'f1')),
+            *(format_metric(metrics.get('class_1', {}).get(key)) for key in ('precision', 'recall', 'f1')),
+            format_metric(metrics.get('macro_f1')),
             *(count(confusion.get(key)) for key in ('tn', 'fp', 'fn', 'tp')),
             format_metric(average_precision),
         ])
@@ -76,8 +93,9 @@ def render_diagnostics(aggregate: dict, output: Path) -> None:
         logical_calls = VOTES * sum(item['scored'] for item in components.values())
     parts = [
         '## Дополнительные метрики бинарной классификации',
-        table(['Метод', 'Точность не ЦБ', 'Полнота не ЦБ', 'F₁ не ЦБ', 'TN', 'FP', 'FN', 'TP', 'Average precision'],
+        table(['Метод', 'Тип оценки', 'Точность не ЦБ', 'Полнота не ЦБ', 'F₁ не ЦБ', 'Точность ЦБ', 'Полнота ЦБ', 'F₁ ЦБ', 'macro-F1', 'TN', 'FP', 'FN', 'TP', 'Average precision'],
               metrics_rows),
+        'Average precision рассчитывается по исходным оценкам; для бинарных решений она характеризует только двухуровневое ранжирование. При отсутствии положительного класса показатель не определён.',
         '## Ресурсы методов',
         table(['Метод', 'Логические вызовы отдельно', 'Время компонента, с', 'Сетевые попытки компонента',
                'Доля неполных голосов'], resource_rows),
@@ -236,7 +254,7 @@ def main() -> None:
     args = parser.parse_args()
     if not args.input.is_file():
         parser.error(f'Входной агрегат не найден: {args.input}')
-    aggregate = json.loads(args.input.read_text(encoding='utf-8'))
+    aggregate = load_aggregate(args.input)
     render_grouped_holdout(aggregate, args.out_dir)
 
 

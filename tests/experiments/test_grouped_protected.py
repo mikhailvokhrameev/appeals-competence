@@ -193,12 +193,18 @@ def test_protected_executor_reuses_scores_for_all_methods_and_resume(tmp_path, m
     import json
     result = json.loads((directory / "metrics.json").read_text())
     assert set(result["methods"]) == set(methods)
+    for name in ("cascade", "hybrid"):
+        assert result["methods"][name]["score_kind"] == "decision"
+        assert result["methods"][name]["metrics"]["average_precision"][0] is not None
+    assert result["methods"]["encoder_lr"]["score_kind"] == "uncalibrated_score"
     assert set(result["three_outcomes"]) == set(scenarios)
     assert result["usage"]["logical_llm_calls"] == 36
     assert (directory / "votes.sqlite").is_file()
     assert (directory / "comparison/exp1-exp3-tables.md").is_file()
     diagnostics = (directory / "comparison/exp1-diagnostics.md").read_text(encoding="utf-8")
     assert "| 36 | 36 |" in diagnostics
+    assert "Точность ЦБ" in diagnostics and "macro-F1" in diagnostics
+    assert "двухуровневое ранжирование" in diagnostics
 
 
 def test_selected_dev_dispatches_only_dependencies(tmp_path, monkeypatch):

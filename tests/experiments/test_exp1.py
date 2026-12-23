@@ -29,6 +29,27 @@ def test_compare_reports_pairs_against_best(comparison_inputs):
     check_no_raw(saved, df)
 
 
+def test_compare_reports_average_precision_for_decisions_and_scores(comparison_inputs):
+    from appeals.experiments.exp1 import compare
+    from sklearn.metrics import average_precision_score
+
+    root, scores, df, split = comparison_inputs
+    path = root / 'baseline' / 'holdout'
+    manifest = json.loads((path / 'manifest.json').read_text())
+    metrics = json.loads((path / 'metrics.json').read_text())
+    manifest['score_kind'] = 'decision'
+    metrics['threshold'] = None
+    (path / 'manifest.json').write_text(json.dumps(manifest))
+    (path / 'metrics.json').write_text(json.dumps(metrics))
+    scores['baseline']['score'] = (scores['baseline']['score'] >= .5).astype(int)
+    result = compare(root, scores, df, split, n_boot=10, n_permutations=10)
+    labels = df.set_index('id').loc[split.holdout_ids, 'label'].to_numpy()
+    for name in ('baseline', 'accurate'):
+        aligned = scores[name].set_index('id').loc[split.holdout_ids, 'score']
+        assert result['methods'][name]['metrics']['average_precision'][0] == pytest.approx(
+            average_precision_score(labels, aligned))
+
+
 def test_compare_aligns_scores_by_id(comparison_inputs):
     from appeals.experiments.exp1 import compare
 
