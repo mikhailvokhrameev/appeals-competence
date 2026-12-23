@@ -1,0 +1,61 @@
+profile_version: exp1-onejev-1
+weights:
+  repository: mradermacher/OneJev-9B-GGUF
+  revision: f4cf774ae26e4d2282883e3e2eed847c08b697e2
+  file: OneJev-9B.Q4_K_M.gguf
+  sha256: ad8fa7853de17610bb32cfd54bdc1c41bbcd409c16886420b4e74ca559ac5602
+  quantization: Q4_K_M
+tokenizer:
+  repository: OmniJev/OneJev-9B
+  revision: 2a9e0e85e7b7a35718c0b498dcc3706824b9158e
+  files:
+    chat_template.jinja: a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715
+    config.json: 7f17b77fc58f2da43a3b342725cae0c4d34dd1ffa8a2678527572d94690c904c
+    tokenizer.json: b6d27c11283798debbfbcb1bd3bbdbcebac6c9b20d0be0c5b79231c97de97501 # gitleaks:allow public file SHA-256
+    tokenizer_config.json: 7488550a894dcf741616126e322ea31d66cf9457b59ec5825f4c7efdced421f8 # gitleaks:allow public file SHA-256
+engine:
+  qev: 0.1.4
+  qev_revision: dc8fed15b5a6e98f42c0338e8b0f85379f621fa2
+  qev_python_sources_sha256: bb680df824e8ceefbcfd05828bde875fd2c161476bff777ae4b1e92ea5ce498e
+  transformers: 5.27.1
+  prompt_version: qev-labels-v2
+  enable_thinking: false
+  debias: 1
+  calibration: qev_default
+  llama_cpp: b13467
+  llama_cpp_commit: ef5421c58
+  llama_server_sha256: 980de9f7c0314e897b165f5b05bd943510b5cb567967c72e8d57861b29f8909c
+  cuda: '12.8'
+  kv_cache: f16
+  gpu_layers: all
+  context_shift: false
+  seed: 20261022
+  prompt_cache_ram_mib: 0
+  reset_slot_per_text: true
+input:
+  max_chars: 4096
+  max_branch_tokens: 4095
+  max_request_tokens: 4095
+  context_tokens: 4096
+transport:
+  port: 8000
+  llama_port: 18025
+  timeout_seconds: 120
+  attempts_per_text: 1
+  parallel: 1
+threshold:
+  beta: 0.5
+  rule: best_threshold_on_full_dev
+  decision: score_gte_threshold
+budget:
+  gpu_count: 1
+  max_gpu_used_mib: 8192
+  dev_passes: 2
+  dev_time_seconds: 1800
+  # One synthetic warmup per pass. The holdout budget excludes synthetic
+  # probes performed as a separate preflight and allows one attempt per row.
+  warmup_per_dev_pass: 1
+  holdout_passes: 1
+  holdout_time_seconds: 1200
+  max_llama_calls_per_text: 3
+  max_generated_tokens_per_llama_call: 1

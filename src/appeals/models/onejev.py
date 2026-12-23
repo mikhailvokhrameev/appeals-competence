@@ -14,6 +14,11 @@ QUESTION = 'Относится ли рассмотрение обращения 
 CRITERIA = {'cb': 'Да, относится к компетенции Банка России', 'other': 'Нет, не относится'}
 
 
+def system_one_request(text: str) -> dict:
+    return {'state': {'appeal': text}, 'questions': {'competence': {
+        'type': 'choice', 'instructions': QUESTION, 'criteria': CRITERIA}}}
+
+
 class OneJevError(RuntimeError):
     """The local server failed or returned an invalid response."""
 
@@ -21,10 +26,13 @@ class OneJevError(RuntimeError):
 class OneJev:
     name = 'onejev'
 
-    def __init__(self, port: int = 8000, timeout: float = 120, max_chars: int = 4096, *, connection_factory=None):
-        if not 1 <= port <= 65535 or timeout <= 0 or max_chars <= 0:
+    def __init__(self, port: int = 8000, timeout: float = 120, max_chars: int = 4096, *,
+                 llama_port: int | None = None, connection_factory=None):
+        if (not 1 <= port <= 65535 or timeout <= 0 or max_chars <= 0
+                or llama_port is not None and (llama_port == port or not 1 <= llama_port <= 65535)):
             raise ValueError('invalid OneJev local connection or input limit')
         self.port, self.timeout, self.max_chars = port, timeout, max_chars
+        self.llama_port = llama_port
         self.cost = CostLog()
         self.connection_factory = connection_factory or http.client.HTTPConnection
 
@@ -32,19 +40,35 @@ class OneJev:
         return self
 
     def frozen_state(self):
-        return {'question': QUESTION, 'criteria': CRITERIA, 'max_chars': self.max_chars,
-                'overflow': 'reject', 'score': 'choice.cb'}
+        state = {'question': QUESTION, 'criteria': CRITERIA, 'max_chars': self.max_chars,
+                 'overflow': 'reject', 'score': 'choice.cb'}
+        if self.llama_port is not None:
+            state['cache_reset'] = 'llama.cpp slot 0 before each appeal'
+        return state
+
+    def _reset_slot(self):
+        connection = self.connection_factory('127.0.0.1', self.llama_port, timeout=self.timeout)
+        try:
+            self.cost.network_attempts += 1
+            connection.request('POST', '/slots/0?action=erase', b'{}', {'Content-Type': 'application/json'})
+            response = connection.getresponse()
+            raw = response.read(1048577)
+            if response.status != 200 or len(raw) > 1048576 or json.loads(raw)['id_slot'] != 0:
+                raise OneJevError('llama.cpp prompt cache reset failed')
+        finally:
+            connection.close()
 
     def predict_proba(self, texts, meta):
         scores = []
         for text in texts:
             if not isinstance(text, str) or len(text) > self.max_chars:
                 raise OneJevError('input exceeds character limit or is not text')
-            payload = {'state': {'appeal': text}, 'questions': {'competence': {
-                'type': 'choice', 'instructions': QUESTION, 'criteria': CRITERIA}}}
+            payload = system_one_request(text)
             connection = self.connection_factory('127.0.0.1', self.port, timeout=self.timeout)
             started = time.monotonic()
             try:
+                if self.llama_port is not None:
+                    self._reset_slot()
                 self.cost.llm_calls += 1
                 self.cost.network_attempts += 1
                 connection.request('POST', '/v1/systemone', json.dumps(payload, ensure_ascii=False).encode('utf-8'),

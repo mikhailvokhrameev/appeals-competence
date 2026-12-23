@@ -1,4 +1,5 @@
 import json
+from collections.abc import Iterator
 
 import pytest
 
@@ -16,7 +17,7 @@ class Response:
 
 
 class Connection:
-    scores = iter(())
+    scores: Iterator[float] = iter(())
     requests = []
 
     def __init__(self, host, port, timeout):
@@ -92,3 +93,40 @@ def test_pilot_rejects_malformed_scores(tmp_path, monkeypatch):
         cli.main(['onejev-pilot', '--out', str(out), '--model-revision', 'v1',
                   '--engine-revision', 'v2', '--quantization', 'Q4_K_M', '--context-limit', '4096'])
     assert json.loads(out.read_text())['status'] == 'failed'
+
+
+@pytest.mark.parametrize("erase_status", [200, 500])
+def test_onejev_resets_slot_before_scoring_each_text(erase_status):
+    from appeals.models.onejev import OneJev, OneJevError
+
+    requests = []
+
+    class EraseResponse:
+        status = erase_status
+
+        def read(self, _limit):
+            return b'{"id_slot":0,"n_erased":10}'
+
+    class LocalConnection:
+        def __init__(self, host, port, timeout):
+            assert host == "127.0.0.1"
+            self.port = port
+
+        def request(self, method, path, body, headers):
+            requests.append((self.port, method, path))
+
+        def getresponse(self):
+            return EraseResponse() if self.port == 18025 else Response(0.7)
+
+        def close(self):
+            pass
+
+    model = OneJev(llama_port=18025, connection_factory=LocalConnection)
+    if erase_status != 200:
+        with pytest.raises(OneJevError, match="cache reset failed"):
+            model.predict_proba(["Первое синтетическое обращение."], None)
+        assert requests == [(18025, "POST", "/slots/0?action=erase")]
+    else:
+        scores = model.predict_proba(["Первое синтетическое обращение.", "Второе синтетическое обращение."], None)
+        assert scores.tolist() == [0.7, 0.7]
+        assert requests == [(18025, "POST", "/slots/0?action=erase"), (8000, "POST", "/v1/systemone")] * 2
