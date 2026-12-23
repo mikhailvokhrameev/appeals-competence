@@ -18,4 +18,24 @@ experiments/results/smoke/
 **/_state/
 .agents/
 *.md
+
+# Technical documentation reviewed for publication
+!docs/README.md
+!docs/data.md
+!docs/experiment-inventory.md
+!docs/refs.md
 !docs/server-preparation.md
+!docs/chapter1/*.md
+!docs/decisions/*.md
+!docs/journal/*.md
+!docs/methods/*.md
+!docs/report/*.md
+!docs/sources/*.md
+!docs/tz/*.md
+
+# Local admission materials and form details
+/docs/journal/exp1-admission.md
+/docs/report/front-matter.md
+**/private/
+**/drafts/
+.scratch/
