@@ -16,10 +16,8 @@ import yaml
 from appeals.cli import _load_data
 from appeals.config import load_settings
 from appeals.data.load import data_hash
-from appeals.eval.bootstrap import mcnemar
 from appeals.eval.metrics import average_precision, binary_metrics
-from appeals.eval.results import _clean
-from appeals.experiments.exp1 import CONFIRMATORY_PAIRS, comparison_family
+from appeals.experiments.exp1 import CONFIRMATORY_PAIRS, grouped_comparison_family
 from appeals.experiments.grouped import BASE_METHODS, COMPONENTS, ROUTES, VOTES, combine_scores, valid_base_checkpoint
 from appeals.experiments.protocol import atomic_json, digest
 from check_exp1_grouped_freeze import PROJECT_ROOT, checked_seal, private_bundle
@@ -35,35 +33,32 @@ METHODS = SCORE_METHODS | ROUTES.keys()
 
 
 def compare_pairs(labels, groups, decisions, comparison, original, *, seed, dependent_rows=False):
-    """Preserve historical results and compute a separate exploratory family."""
+    """Reproduce archived families from verified, aligned decisions.
+
+    Callers supplying OneJev decisions must verify their provenance and row ordering
+    against the same split before invoking this calculation.
+    """
     confirmatory = [tuple(pair) for pair in comparison["pairs"]]
     if (confirmatory != list(CONFIRMATORY_PAIRS) or comparison["controls"] != CONTROLS
-            or set(decisions) != METHODS or set(comparison["methods"]) != METHODS
+            or set(decisions) - {"onejev"} != METHODS or set(comparison["methods"]) != METHODS
             or comparison["beta"] != BETA or comparison["correction"] != "holm"
             or not 0 < comparison["alpha"] < 1
             or any(type(comparison[key]) is not int or comparison[key] < 1
                    for key in ("bootstrap", "permutations"))):
         raise FreezeError("состав процедур или протокол подтверждающих сравнений изменился")
-    assignments = {**decisions, **{alias: decisions[source] for alias, source in CONTROLS.items()}}
+    if "onejev" in decisions:
+        onejev = np.asarray(decisions["onejev"])
+        if onejev.shape != labels.shape or not np.isin(onejev, [0, 1]).all():
+            raise FreezeError("решения OneJev должны покрывать все строки и быть двоичными")
+        decisions = {**decisions, "onejev": onejev}
     # The control labels refer to the same decisions as their standalone components.
     confirmed_keys = {frozenset(CONTROLS.get(name, name) for name in pair) for pair in confirmatory}
     exploratory = [pair for pair in combinations(sorted(METHODS), 2)
                    if frozenset(pair) not in confirmed_keys]
 
     def evaluate(pairs):
-        records = comparison_family(pairs, assignments, labels, groups, beta=BETA,
-                                    n_boot=comparison["bootstrap"], n_permutations=comparison["permutations"],
-                                    seed=seed, alpha=comparison["alpha"])
-        result = {}
-        for first, second in pairs:
-            key = f"{first} vs {second}"
-            entry = records[key]
-            result[key] = {"fbeta_difference_ci": entry["diff_fbeta_ci"],
-                           "n_boot_valid": entry["n_boot_valid"], "permutation": entry["permutation"],
-                           "mcnemar": mcnemar(labels, assignments[first], assignments[second],
-                                              groups=groups, dependent=dependent_rows),
-                           "holm": entry["holm"]}
-        return _clean(result)
+        return grouped_comparison_family(pairs, decisions, labels, groups, comparison,
+                                         beta=BETA, seed=seed, dependent_rows=dependent_rows)
 
     reproduced = evaluate(confirmatory)
     if reproduced.keys() != original.keys():
@@ -79,10 +74,13 @@ def compare_pairs(labels, groups, decisions, comparison, original, *, seed, depe
             raise FreezeError(f"{key}: прогнозы не воспроизводят исходное сравнение и поправку Холма")
         # Legacy summaries may have applied the row-level test to dependent rows.
         confirmed[key] = {**historical, "mcnemar": mcn}
-    return {"beta": BETA, "confidence_level": 0.95,
-            "effect_direction": "F_beta(first) - F_beta(second)",
-            "control_aliases": CONTROLS, "confirmatory_pairs": confirmed,
-            "exploratory_pairs": evaluate(exploratory)}
+    result = {"beta": BETA, "confidence_level": 0.95,
+              "effect_direction": "F_beta(first) - F_beta(second)",
+              "control_aliases": CONTROLS, "confirmatory_pairs": confirmed,
+              "exploratory_pairs": evaluate(exploratory)}
+    if "onejev" in decisions:
+        result["additional_exploratory_pairs"] = evaluate([("onejev", name) for name in sorted(METHODS)])
+    return result
 
 
 def verify_votes(path, run_hash, scores, records):

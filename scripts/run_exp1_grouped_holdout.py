@@ -20,10 +20,9 @@ import yaml
 from appeals.cli import _load_data
 from appeals.config import load_settings
 from appeals.data.load import data_hash
-from appeals.eval.bootstrap import mcnemar
 from appeals.eval.harness import _append_access, _freeze_lock, _metrics_with_ci
 from appeals.eval.results import _clean
-from appeals.experiments.exp1 import comparison_family
+from appeals.experiments.exp1 import grouped_comparison_family
 from appeals.experiments.exp3 import evaluate_three_way
 from appeals.experiments.protocol import atomic_json, digest, freeze_protocol, reserve_holdout
 from check_exp1_grouped_freeze import PROJECT_ROOT, checked_seal, private_bundle, restore_checked_bundle
@@ -108,8 +107,6 @@ def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, 
         thresholds[name] = None
     samples = comparison["bootstrap"]
     assignments = {name: np.asarray(item["decisions"]) for name, item in decisions.items()}
-    for alias, source in comparison["controls"].items():
-        assignments[alias] = assignments[source]
 
     def metrics(name, mask):
         return _metrics_with_ci(labels[mask], scores[name][mask], thresholds[name],
@@ -127,18 +124,8 @@ def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, 
         per_method[name]["routes_to_second_stage"] = routed
         per_method[name]["logical_calls_if_executed_separately"] = standalone_calls(name, n, routed)
 
-    family = comparison_family(comparison["pairs"], assignments, labels, groups, beta=BETA,
-                               n_boot=samples, n_permutations=comparison["permutations"],
-                               seed=seed, alpha=comparison["alpha"])
-    pairs = {}
-    for first, second in comparison["pairs"]:
-        key = f"{first} vs {second}"
-        result = family[key]
-        pairs[key] = {"fbeta_difference_ci": result["diff_fbeta_ci"],
-                      "n_boot_valid": result["n_boot_valid"], "permutation": result["permutation"],
-                      "mcnemar": mcnemar(labels, assignments[first], assignments[second],
-                                         groups=groups, dependent=dependent_rows),
-                      "holm": result["holm"]}
+    pairs = grouped_comparison_family(comparison["pairs"], assignments, labels, groups, comparison,
+                                      beta=BETA, seed=seed, dependent_rows=dependent_rows)
 
     three_way = {}
     for name, policies in scenarios.items():

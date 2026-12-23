@@ -17,7 +17,7 @@ from appeals.data.load import data_hash
 from appeals.eval.bootstrap import mcnemar, paired_bootstrap_diff, paired_group_permutation, holm_adjust
 from appeals.eval.harness import HarnessError, _metrics_with_ci
 from appeals.eval.metrics import binary_metrics
-from appeals.eval.results import _dumps, check_no_raw, write_results
+from appeals.eval.results import _clean, _dumps, check_no_raw, write_results
 
 
 def _read(path: Path) -> dict:
@@ -61,6 +61,37 @@ def comparison_family(pairs, assignments, labels, groups, *, beta, n_boot, n_per
             entry['supports_fbeta_difference'] = bool(entry['status'] == 'evaluated'
                 and entry['diff_fbeta_ci'][1] > 0 and correction[key]['reject'])
     return records
+
+
+def grouped_comparison_family(
+    pairs, decisions, labels, groups, comparison, *, beta: float, seed: int, dependent_rows: bool = False,
+) -> dict:
+    """Serialize one grouped holdout family with its own Holm correction.
+
+    `confirmatory_pairs` records the frozen protocol, `exploratory_pairs` the remaining
+    historical pairs, and `additional_exploratory_pairs` the OneJev extension.
+    All three use the same record format.
+    """
+    assignments = {**decisions, **{alias: decisions[source]
+                                   for alias, source in comparison["controls"].items()}}
+    family = comparison_family(
+        pairs, assignments, labels, groups, beta=beta,
+        n_boot=comparison["bootstrap"], n_permutations=comparison["permutations"],
+        seed=seed, alpha=comparison["alpha"],
+    )
+    records = {}
+    for first, second in pairs:
+        key = f"{first} vs {second}"
+        entry = family[key]
+        records[key] = {
+            "fbeta_difference_ci": entry["diff_fbeta_ci"],
+            "n_boot_valid": entry["n_boot_valid"],
+            "permutation": entry["permutation"],
+            "mcnemar": mcnemar(labels, assignments[first], assignments[second],
+                               groups=groups, dependent=dependent_rows),
+            "holm": entry["holm"],
+        }
+    return _clean(records)
 
 
 def _validate_comparison_contract(frozen, requested):

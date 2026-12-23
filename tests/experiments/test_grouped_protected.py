@@ -269,7 +269,7 @@ def test_partial_dev_resumes_other_components_with_remaining_budget(tmp_path):
         assert summary(db, jobs, limits)["attempts"] == 9
 
 
-def test_saved_grouped_comparison_preserves_confirmatory_family_and_adds_twenty_pairs():
+def test_saved_grouped_comparison_preserves_three_separate_families():
     from itertools import combinations
 
     from appeals.eval.bootstrap import holm_adjust
@@ -299,6 +299,10 @@ def test_saved_grouped_comparison_preserves_confirmatory_family_and_adds_twenty_
     original = summarize(labels, groups, banks, scores, methods, {}, comparison, seed=42)["confirmatory_pairs"]
     decisions = {name: np.asarray(item["decisions"])
                  for name, item in combine_scores(methods, scores, len(labels)).items()}
+    first = original["tfidf_lr vs all_cb"]
+    assert first["fbeta_difference_ci"] == pytest.approx([4 / 9, 0, .8])
+    assert first["permutation"]["exact"] and first["permutation"]["pvalue"] == .5
+    assert (first["mcnemar"]["b"], first["mcnemar"]["c"], first["mcnemar"]["pvalue"]) == (3, 0, None)
     # Older saved aggregates used a row-level McNemar p-value even with repeated groups.
     legacy = {key: {**value, "mcnemar": {
         **value["mcnemar"], "pvalue": 1.0, "reason": None, "valid_group_evidence": None,
@@ -323,6 +327,19 @@ def test_saved_grouped_comparison_preserves_confirmatory_family_and_adds_twenty_
                               for key, value in exploratory.items()}, .05)
     assert {key: value["holm"] for key, value in exploratory.items()} == correction
 
+    extended = compare_pairs(labels, groups, {**decisions, "onejev": labels}, comparison,
+                             legacy, seed=42)
+    assert extended["confirmatory_pairs"] == original
+    assert extended["exploratory_pairs"] == exploratory
+    additional = extended["additional_exploratory_pairs"]
+    assert set(additional) == {f"onejev vs {name}" for name in decisions}
+    assert {key: pair["holm"] for key, pair in additional.items()} == holm_adjust(
+        {key: pair["permutation"]["pvalue"] for key, pair in additional.items()}, .05)
+    assert additional["onejev vs tfidf_lr"]["fbeta_difference_ci"] == [0, 0, 0]
+    assert all(pair["mcnemar"]["pvalue"] is None for pair in additional.values())
+
+    with pytest.raises(FreezeError, match="решения OneJev"):
+        compare_pairs(labels, groups, {**decisions, "onejev": labels[:-1]}, comparison, legacy, seed=42)
     with pytest.raises(FreezeError, match="состав восьми исходных сравнений"):
         compare_pairs(labels, groups, decisions, comparison, {}, seed=42)
 
