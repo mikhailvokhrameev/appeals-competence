@@ -135,7 +135,8 @@ def _cascade_control_sources(manifests, declarations, identities=None):
 
 
 def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, split, *,
-            beta: float = .5, beta_robustness=(.25, 1.), n_boot: int = 2000, n_permutations: int = 99999, comparison_protocol=None, dependent_rows: bool = False, grouped_routes=None, three_way=None) -> dict:
+            beta: float = .5, beta_robustness=(.25, 1.), n_boot: int = 2000, n_permutations: int = 99999, comparison_protocol=None, dependent_rows: bool = False, grouped_routes=None, three_way=None,
+            synthetic_archive: Path | None = None) -> dict:
     """Сравнить методы на одном holdout; записать comparison.json и сводные metrics/manifest.
 
     По умолчанию манифест и порог читаются из `<results_dir>/<method>/holdout/`.
@@ -311,6 +312,33 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
         manifest['complete'] = True
         manifest['comparison_protocol'] = requested_contract
     result['manifest'] = manifest
+    if synthetic_archive is not None:
+        if sources != {'synthetic'} or not grouped_routes:
+            raise HarnessError('архив для синтетического дополнения требует групповой прогон с заглушками')
+        from appeals.experiments.protocol import atomic_json
+
+        contract = {
+            'methods': sorted(methods), 'pairs': requested_contract['pairs'], 'controls': control_sources,
+            'beta': beta, 'bootstrap': n_boot, 'permutations': n_permutations,
+            'alpha': requested_contract['alpha'], 'correction': requested_contract['correction'],
+        }
+        original = grouped_comparison_family(
+            contract['pairs'], assignments, y, groups, contract,
+            beta=beta, seed=split.seed, dependent_rows=dependent_rows,
+        )
+        cohort = [dict(id=row_id, label=int(label), group=group)
+                  for row_id, label, group in zip(split.holdout_ids, y, groups.tolist(), strict=True)]
+        atomic_json(synthetic_archive, _clean({
+            'manifest': manifest, 'contract': contract, 'confirmatory_pairs': original,
+            'predictions': {name: [{**row, 'decision': int(decision)}
+                                   for row, decision in zip(cohort, predictions[name][1], strict=True)]
+                            for name in methods},
+            'methods': {
+                name: {**{key: result['methods'][name][key] for key in ('metrics', 'subgroups', 'score_kind')},
+                       'coverage': 1.0}
+                for name in methods
+            },
+        }))
     check_no_raw(result, df)
     write_results(root, result, df)
     # Строгий JSON и значения None для вырожденных интервалов — как в write_results.

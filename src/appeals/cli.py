@@ -1070,7 +1070,8 @@ def compare_results(args: argparse.Namespace) -> int:
                 beta_robustness=cfg.get('beta_robustness', [.25, 1.]),
                 n_boot=int(cfg.get('bootstrap', {}).get('n_boot', 2000)),
                 n_permutations=int(cfg.get('bootstrap', {}).get('n_permutations', 99999)),
-                comparison_protocol=comparison_protocol(_protocol_context(cfg)), grouped_routes=routes, three_way=three_way)
+                comparison_protocol=comparison_protocol(_protocol_context(cfg)), grouped_routes=routes, three_way=three_way,
+                synthetic_archive=getattr(args, 'synthetic_archive', None))
         print(f"сравнение {cfg['name']}: агрегаты записаны")
     except (*CLEAN_ERRORS, OSError, ValueError, KeyError) as err:
         # Путь, содержимое повреждённого CSV/JSON и значения полей могут быть закрытыми.

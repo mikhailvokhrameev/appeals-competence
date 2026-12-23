@@ -28,7 +28,7 @@ def load_aggregate(path: Path) -> dict:
 NAMES = {
     'all_cb': 'Все — ЦБ', 'tfidf_lr': 'TF-IDF + LR', 'encoder_lr': 'Энкодер + LR',
     'llm_zero': 'LLM zero-shot', 'llm_few': 'LLM few-shot', 'llm_verify': 'LLM-проверка',
-    'cascade': 'Каскад', 'hybrid': 'Гибрид',
+    'cascade': 'Каскад', 'hybrid': 'Гибрид', 'onejev': 'OneJev',
     'cascade_first_stage': 'Первый этап каскада', 'cascade_verify_all': 'Проверка всех обращений',
 }
 
@@ -72,6 +72,7 @@ def render_diagnostics(aggregate: dict, output: Path) -> None:
             format_metric(metrics.get('macro_f1')),
             *(count(confusion.get(key)) for key in ('tn', 'fp', 'fn', 'tp')),
             format_metric(average_precision),
+            count(metrics.get('n')), format_metric(result.get('coverage')),
         ])
         base = aggregate.get('base_cost', {}).get(method, {})
         component = components.get(method, {})
@@ -93,7 +94,7 @@ def render_diagnostics(aggregate: dict, output: Path) -> None:
         logical_calls = VOTES * sum(item['scored'] for item in components.values())
     parts = [
         '## Дополнительные метрики бинарной классификации',
-        table(['Метод', 'Тип оценки', 'Точность не ЦБ', 'Полнота не ЦБ', 'F₁ не ЦБ', 'Точность ЦБ', 'Полнота ЦБ', 'F₁ ЦБ', 'macro-F1', 'TN', 'FP', 'FN', 'TP', 'Average precision'],
+        table(['Метод', 'Тип оценки', 'Точность не ЦБ', 'Полнота не ЦБ', 'F₁ не ЦБ', 'Точность ЦБ', 'Полнота ЦБ', 'F₁ ЦБ', 'macro-F1', 'TN', 'FP', 'FN', 'TP', 'Average precision', 'Всего', 'Покрытие'],
               metrics_rows),
         'Average precision рассчитывается по исходным оценкам; для бинарных решений она характеризует только двухуровневое ранжирование. При отсутствии положительного класса показатель не определён.',
         '## Ресурсы методов',
@@ -123,14 +124,16 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
             format_metric(f1_cb), format_metric(metrics.get('macro_f1')),
         ])
 
-    comparison_rows = []
-    for pair, result in aggregate.get('confirmatory_pairs', {}).items():
-        first, second = pair.split(' vs ')
-        difference, low, high = map(format_metric, result['fbeta_difference_ci'])
-        comparison_rows.append([
-            f'{NAMES[first]} / {NAMES[second]}', difference, f'[{low}; {high}]',
-            format_metric(result['holm']['adjusted_pvalue']),
-        ])
+    def pair_table(family):
+        rows = []
+        for pair, result in aggregate.get(family, {}).items():
+            first, second = pair.split(' vs ')
+            difference, low, high = map(format_metric, result['fbeta_difference_ci'])
+            rows.append([
+                f'{NAMES[first]} / {NAMES[second]}', difference, f'[{low}; {high}]',
+                format_metric(result['holm']['adjusted_pvalue']),
+            ])
+        return table(['Пара', 'Разность', '95%-й интервал', 'p Холма'], rows)
 
     policies = aggregate.get('three_outcomes', {})
     policy_rows = []
@@ -149,11 +152,19 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
                'F₁ ЦБ', 'Macro-F₁'], quality_rows),
         'F₁ класса «ЦБ» и macro-F₁ приведены как точечные оценки. Прочерк означает отсутствие оценки.',
         'Таблица 1.2 — Парные разности F₀․₅ и скорректированные p-значения',
-        table(['Пара', 'Разность', '95%-й интервал', 'p Холма'], comparison_rows),
-        'Таблица 1.3 — Исследовательские сценарии трёх исходов',
-        table(['Метод', 'X/Y', 'Оставить', 'Отсечь', 'Проверить', 'Точн.', 'Доля ЦБ'], policy_rows),
-        'В таблице 1.3 приведены числа обращений по ветвям. Прочерк означает, что соответствующая ветвь пуста.',
+        pair_table('confirmatory_pairs'),
     ]
+    for family, title in (
+            ('exploratory_pairs', 'Исходные разведочные сравнения'),
+            ('additional_exploratory_pairs', 'Дополнительные разведочные сравнения OneJev')):
+        if family in aggregate:
+            parts.extend([title, pair_table(family)])
+    if policies:
+        parts.extend([
+            'Таблица 1.3 — Исследовательские сценарии трёх исходов',
+            table(['Метод', 'X/Y', 'Оставить', 'Отсечь', 'Проверить', 'Точн.', 'Доля ЦБ'], policy_rows),
+            'В таблице 1.3 приведены числа обращений по ветвям. Прочерк означает, что соответствующая ветвь пуста.',
+        ])
     (output / 'exp1-exp3-tables.md').write_text('\n\n'.join(parts) + '\n', encoding='utf-8')
 
     subgroup_rows = []
@@ -204,7 +215,7 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
     styles = {
         'all_cb': ('C0', 's'), 'tfidf_lr': ('C1', 'D'), 'encoder_lr': ('C2', 'o'),
         'llm_zero': ('C3', 'x'), 'llm_few': ('C4', '+'), 'llm_verify': ('C5', '^'),
-        'cascade': ('C6', 'o'), 'hybrid': ('C7', 'v'),
+        'cascade': ('C6', 'o'), 'hybrid': ('C7', 'v'), 'onejev': ('C8', 'P'),
         'cascade_first_stage': ('C8', 's'), 'cascade_verify_all': ('C9', '^'),
     }
 
