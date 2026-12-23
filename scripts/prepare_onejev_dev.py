@@ -132,7 +132,7 @@ def gpu_budget(samples, budget):
     return peak
 
 
-def run(args, out, dev, profile, env):
+def run(args, out, dev, profile, env, *, score=score_dev):
     engine, limits, transport = (profile[key] for key in ("engine", "input", "transport"))
     port, llama_port = transport["port"], transport["llama_port"]
     for local_port in (port, llama_port):
@@ -177,21 +177,12 @@ def run(args, out, dev, profile, env):
                 health = wait_ready(children[name], port)
                 if health.get("prompt_version") != engine["prompt_version"] or health.get("fork_mode") != "llama.cpp":
                     raise ValueError("шаблон запроса или бэкенд отличается от профиля")
-        # A synthetic overflow probe tests qev's token gate independently of the client character gate.
-        status, response = request(port, "/v1/systemone", system_one_request("Банк. " * 4600))
-        atomic_json(out / "synthetic-overflow.json", {"status": status, "response": response})
-        overflow = re.search(r"state plus longest question is (\d+) tokens, limit is (\d+)",
-                             json.dumps(response.get("detail")))
-        if (status != 422 or overflow is None or int(overflow[2]) != limits["max_branch_tokens"]
-                or int(overflow[1]) <= int(overflow[2])):
-            raise RuntimeError("нет подтверждения отказа при переполнении контекста")
         model = OneJev(port=port, timeout=transport["timeout_seconds"], max_chars=limits["max_chars"],
                        llama_port=llama_port if engine["reset_slot_per_text"] else None)
-        signal.alarm(profile["budget"]["dev_time_seconds"])
-        try:
-            result = score_dev(model, dev, profile)
-        finally:
-            signal.alarm(0)
+        if score is not score_dev:
+            result = score(model, dev, profile)
+        else:
+            result = validate_and_score_dev(port, limits, out, model, dev, profile)
         if any(process.poll() is not None for process in children.values()):
             raise RuntimeError("сбор ресурсов или локальный сервер остановился")
     finally:
@@ -209,6 +200,23 @@ def run(args, out, dev, profile, env):
     result["gpu"] = {"name": samples[0][1].strip(), "driver": samples[0][2].strip(),
                      "samples": len(samples), "peak_device_mib": peak, "llama_mib_after_load": gpu_mib}
     result["request_contract"] = model.frozen_state()
+    return result
+
+
+def validate_and_score_dev(port, limits, out, model, dev, profile):
+    # A synthetic overflow probe tests qev's token gate independently of the client character gate.
+    status, response = request(port, "/v1/systemone", system_one_request("Банк. " * 4600))
+    atomic_json(out / "synthetic-overflow.json", {"status": status, "response": response})
+    overflow = re.search(r"state plus longest question is (\d+) tokens, limit is (\d+)",
+                         json.dumps(response.get("detail")))
+    if (status != 422 or overflow is None or int(overflow[2]) != limits["max_branch_tokens"]
+            or int(overflow[1]) <= int(overflow[2])):
+        raise RuntimeError("нет подтверждения отказа при переполнении контекста")
+    signal.alarm(profile["budget"]["dev_time_seconds"])
+    try:
+        result = score_dev(model, dev, profile)
+    finally:
+        signal.alarm(0)
     result["server_rejected_overflow"] = True
     return result
 

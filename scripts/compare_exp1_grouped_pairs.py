@@ -143,7 +143,7 @@ def verify_decisions(directory, state, seal, split, holdout, scores, historical,
     return labels, groups, decisions
 
 
-def compare_saved(settings, bundle, split, directory, config_path):
+def load_verified_archive(settings, bundle, split, directory, config_path, *, read_only=False):
     state = read_json(directory / "reservation.json")
     package = checked_seal(directory / "protocol.json", state["protocol_hash"])
     run = package["config"]
@@ -159,7 +159,10 @@ def compare_saved(settings, bundle, split, directory, config_path):
             or seal["config"]["stage"] != "grouped_dev_freeze" or seal["config"]["beta"] != BETA
             or policy["config"]["parent_protocol_hash"] != seal["protocol_hash"]):
         raise FreezeError("резервация, данные, разбиение или замороженный комплект расходятся")
-    check_access(settings, split, resume_hash=state["protocol_hash"], reservation_directory=directory)
+    # A new inference pass must check the global access guard. Archived
+    # comparisons can be reproduced after an authorized later pass.
+    if not read_only:
+        check_access(settings, split, resume_hash=state["protocol_hash"], reservation_directory=directory)
     access = settings.data_dir / "locks/holdout_access.log"
     access_key = [RESERVATION_NAME, state["protocol_hash"], fingerprint, data, "forced=no"]
     if sum(line.split("\t")[1:] == access_key for line in access.read_text().splitlines()) != 1:
@@ -182,14 +185,23 @@ def compare_saved(settings, bundle, split, directory, config_path):
     legacy_archive = "executor_sources" not in package["artifacts"]
     labels, groups, decisions = verify_decisions(directory, state, seal, split, holdout, saved["scores"],
                                                 historical["methods"], legacy_archive=legacy_archive)
-    result = compare_pairs(labels, groups, decisions, run["comparison"], historical["confirmatory_pairs"],
-                           seed=split.seed, dependent_rows=split.params.get("dependent_rows") is True)
-    return {**result, "provenance": {
+    provenance = {
         "base_scores": "legacy_completed_reservation" if legacy_archive else "verified_checkpoint",
         "protocol_hash": state["protocol_hash"],
         "scores_hash": digest(saved["scores"]),
         "split_fingerprint": fingerprint,
-    }}
+    }
+    return frame, holdout, labels, groups, decisions, run["comparison"], historical, provenance
+
+
+def compare_saved(settings, bundle, split, directory, config_path):
+    _, _, labels, groups, decisions, comparison, historical, provenance = load_verified_archive(
+        settings, bundle, split, directory, config_path, read_only=True,
+    )
+    result = compare_pairs(labels, groups, decisions, comparison, historical["confirmatory_pairs"],
+                           seed=split.seed, dependent_rows=split.params.get("dependent_rows") is True)
+    return {**result, "provenance": provenance}
+
 
 
 def main():
