@@ -157,7 +157,7 @@ def test_rejects_report_path_inside_repo(benchmark, capsys, tmp_path):
     assert "вне репозитория" in capsys.readouterr().err
 
 
-def test_rejects_case_alias_of_repo_on_case_insensitive_filesystem(benchmark, tmp_path, monkeypatch):
+def test_rejects_case_alias_of_repo_on_case_insensitive_filesystem(benchmark, capsys, tmp_path, monkeypatch):
     from appeals import cli
 
     repo = tmp_path / "repo"
@@ -173,6 +173,8 @@ def test_rejects_case_alias_of_repo_on_case_insensitive_filesystem(benchmark, tm
     with pytest.raises(SystemExit) as exc:
         benchmark(respond, "--out", "REPO/benchmark-report.json")
     assert exc.value.code == 2
+    assert "вне репозитория" in capsys.readouterr().err
+    assert not (repo / "benchmark-report.json").exists()
 
 
 def test_allows_relative_report_in_distinct_case_sensitive_directory(benchmark, tmp_path, monkeypatch):
