@@ -978,7 +978,7 @@ def _check_data(args: argparse.Namespace) -> None:
     print(f"разбиение {path.name}: {state}")
 
 
-def compare_results(args: argparse.Namespace) -> int:
+def compare_results(args: argparse.Namespace, *, synthetic_archive: Path | None = None) -> int:
     from appeals.experiments.exp1 import compare
     from appeals.experiments.protocol import comparison_protocol
 
@@ -1071,8 +1071,9 @@ def compare_results(args: argparse.Namespace) -> int:
                 n_boot=int(cfg.get('bootstrap', {}).get('n_boot', 2000)),
                 n_permutations=int(cfg.get('bootstrap', {}).get('n_permutations', 99999)),
                 comparison_protocol=comparison_protocol(_protocol_context(cfg)), grouped_routes=routes, three_way=three_way,
-                synthetic_archive=getattr(args, 'synthetic_archive', None))
-        print(f"сравнение {cfg['name']}: агрегаты записаны")
+                synthetic_archive=synthetic_archive)
+        if synthetic_archive is None:
+            print(f"сравнение {cfg['name']}: агрегаты записаны")
     except (*CLEAN_ERRORS, OSError, ValueError, KeyError) as err:
         # Путь, содержимое повреждённого CSV/JSON и значения полей могут быть закрытыми.
         _fail(str(err) if isinstance(err, CLEAN_ERRORS) else 'не удалось прочитать входы сравнения')

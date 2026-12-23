@@ -1,6 +1,8 @@
 import json
 import socket
 
+import yaml
+
 
 from appeals import cli
 from appeals.eval.bootstrap import holm_adjust
@@ -14,9 +16,18 @@ def test_grouped_onejev_smoke(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(socket.socket, 'connect', no_network)
     out = tmp_path / 'smoke'
+    cfg = yaml.safe_load(smoke.CONFIG.read_text())
+    protocol = tmp_path / 'protocol.yaml'
+    protocol.write_bytes((cli.REPO_ROOT / cfg['protocol']).read_bytes())
+    config = tmp_path / smoke.CONFIG.name
+    config.write_text(yaml.safe_dump({**cfg, 'protocol': str(protocol)}))
+    monkeypatch.setattr(smoke, 'CONFIG', config)
     assert cli.main(['run', str(smoke.CONFIG), '--stage', 'cycle', '--data', 'synthetic',
                      '--out', str(out)]) == 0
+    historical_path = out / 'exp1_grouped_smoke/comparison.json'
+    historical_bytes = historical_path.read_bytes()
     assert smoke.main(['freeze', '--out', str(out)]) == 0
+    assert historical_path.read_bytes() == historical_bytes
     state = out / '_state/onejev-extension'
     archive = state / 'historical.json'
     original = archive.read_bytes()
@@ -54,6 +65,15 @@ def test_grouped_onejev_smoke(tmp_path, monkeypatch, capsys):
     assert log.read_bytes() == original_access
     seal_path.write_bytes(seal_bytes)
 
+    protocol_bytes = protocol.read_bytes()
+    registry = yaml.safe_load(protocol_bytes)
+    registry['statistics']['confirmatory_pairs'].reverse()
+    protocol.write_text(yaml.safe_dump(registry))
+    assert smoke.main(['holdout', '--out', str(out)]) == 2
+    assert 'замороженная конфигурация' in capsys.readouterr().err
+    assert log.read_bytes() == original_access
+    protocol.write_bytes(protocol_bytes)
+
     predict = OneJev.predict_proba
     seen = []
 
@@ -77,7 +97,7 @@ def test_grouped_onejev_smoke(tmp_path, monkeypatch, capsys):
     assert smoke.main(['holdout', '--out', str(out)]) == 0
     assert log.read_bytes() == access
     assert archive.read_bytes() == original
-    historical = json.loads((out / 'exp1_grouped_smoke/comparison.json').read_text())
+    historical = json.loads(historical_bytes)
     for name, old in historical['confirmatory_pairs'].items():
         current = aggregate['confirmatory_pairs'][name]
         assert current['holm'] == old['holm']

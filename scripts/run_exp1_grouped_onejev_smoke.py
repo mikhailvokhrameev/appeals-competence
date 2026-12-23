@@ -132,6 +132,7 @@ def execute(stage, out):
     with (state / 'lease').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         cfg = load_experiment_config(CONFIG)
+        cli._prepare_grouped_config(cfg)
         frame = cli._load_data(cfg, settings, synthetic=True)
         split = cli._split(cfg, frame, state.parent / 'splits' / f"{cfg['name']}.json",
                            data_hash(frame), create=False)
@@ -141,7 +142,7 @@ def execute(stage, out):
         model = synthetic_onejev(settings)
         if stage == 'freeze' and not seal.exists():
             cli.compare_results(Namespace(experiment=str(CONFIG), data='synthetic', results_dir=out,
-                                          sources=None, synthetic_archive=path))
+                                          sources=None), synthetic_archive=path)
             archive = read(path)
             aligned_decisions(archive, holdout, split)
             dev = by_id.loc[split.dev_ids]

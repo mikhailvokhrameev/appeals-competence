@@ -79,6 +79,10 @@ def grouped_comparison_family(
         n_boot=comparison["bootstrap"], n_permutations=comparison["permutations"],
         seed=seed, alpha=comparison["alpha"],
     )
+    return _grouped_pair_records(pairs, family, assignments, labels, groups, dependent_rows)
+
+
+def _grouped_pair_records(pairs, family, assignments, labels, groups, dependent_rows):
     records = {}
     for first, second in pairs:
         key = f"{first} vs {second}"
@@ -322,9 +326,8 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
             'beta': beta, 'bootstrap': n_boot, 'permutations': n_permutations,
             'alpha': requested_contract['alpha'], 'correction': requested_contract['correction'],
         }
-        original = grouped_comparison_family(
-            contract['pairs'], assignments, y, groups, contract,
-            beta=beta, seed=split.seed, dependent_rows=dependent_rows,
+        original = _grouped_pair_records(
+            contract['pairs'], result['confirmatory_pairs'], assignments, y, groups, dependent_rows,
         )
         cohort = [dict(id=row_id, label=int(label), group=group)
                   for row_id, label, group in zip(split.holdout_ids, y, groups.tolist(), strict=True)]
@@ -339,6 +342,7 @@ def compare(results_dir: Path, holdout_scores: dict[str, pd.DataFrame], df, spli
                 for name in methods
             },
         }))
+        return _clean(result)
     check_no_raw(result, df)
     write_results(root, result, df)
     # Строгий JSON и значения None для вырожденных интервалов — как в write_results.

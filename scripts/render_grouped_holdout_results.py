@@ -124,16 +124,27 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
             format_metric(f1_cb), format_metric(metrics.get('macro_f1')),
         ])
 
-    def pair_table(family):
-        rows = []
+    families = {
+        'confirmatory_pairs': 'Подтверждающие',
+        'exploratory_pairs': 'Исходные разведочные',
+        'additional_exploratory_pairs': 'Дополнительные разведочные OneJev',
+    }
+    extended = any(family in aggregate for family in families if family != 'confirmatory_pairs')
+    comparison_headers = ['Пара', 'Разность', '95%-й интервал', 'p Холма']
+    if extended:
+        comparison_headers.insert(0, 'Семейство')
+    comparison_rows = []
+    for family, title in families.items():
         for pair, result in aggregate.get(family, {}).items():
             first, second = pair.split(' vs ')
             difference, low, high = map(format_metric, result['fbeta_difference_ci'])
-            rows.append([
+            row = [
                 f'{NAMES[first]} / {NAMES[second]}', difference, f'[{low}; {high}]',
                 format_metric(result['holm']['adjusted_pvalue']),
-            ])
-        return table(['Пара', 'Разность', '95%-й интервал', 'p Холма'], rows)
+            ]
+            if extended:
+                row.insert(0, title)
+            comparison_rows.append(row)
 
     policies = aggregate.get('three_outcomes', {})
     policy_rows = []
@@ -152,13 +163,8 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
                'F₁ ЦБ', 'Macro-F₁'], quality_rows),
         'F₁ класса «ЦБ» и macro-F₁ приведены как точечные оценки. Прочерк означает отсутствие оценки.',
         'Таблица 1.2 — Парные разности F₀․₅ и скорректированные p-значения',
-        pair_table('confirmatory_pairs'),
+        table(comparison_headers, comparison_rows),
     ]
-    for family, title in (
-            ('exploratory_pairs', 'Исходные разведочные сравнения'),
-            ('additional_exploratory_pairs', 'Дополнительные разведочные сравнения OneJev')):
-        if family in aggregate:
-            parts.extend([title, pair_table(family)])
     if policies:
         parts.extend([
             'Таблица 1.3 — Исследовательские сценарии трёх исходов',
