@@ -2,7 +2,7 @@
 
 Задача [№ 73](https://github.com/mikhailvokhrameev/appeals-competence/issues/73).
 Исходный запуск восьми процедур и его подтверждающие пары зафиксированы.
-OneJev готовится к дополнительному описательному проходу по прежнему
+OneJev прошёл дополнительный описательный проход по прежнему
 разбиению по отдельному решению автора в
 [задаче № 70](https://github.com/mikhailvokhrameev/appeals-competence/issues/70).
 Ограничение [решения 0005](../decisions/0005-research-protocol.md) относится
@@ -90,3 +90,5 @@ llama.cpp для префилла общего
 пики между отсчётами могут быть пропущены.
 
 [Интерфейс очистки слота llama.cpp](https://github.com/ggml-org/llama.cpp/blob/b13467/tools/server/README.md#post-slotsid_slotactionerase-erase-the-prompt-cache-of-the-specified-slot).
+
+Дополнительный проход завершён. [Журнал №76](../journal/issue76-onejev-holdout.md) описывает проверку происхождения и согласованный агрегат.

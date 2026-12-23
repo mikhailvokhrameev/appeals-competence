@@ -100,17 +100,55 @@ def render_diagnostics(aggregate: dict, output: Path) -> None:
         '## Ресурсы методов',
         table(['Метод', 'Логические вызовы отдельно', 'Время компонента, с', 'Сетевые попытки компонента',
                'Доля неполных голосов'], resource_rows),
-        'Сетевые замеры относятся к общим компонентам. Составные методы переиспользуют их оценки.',
+        'Сетевые замеры относятся к общим компонентам. Составные методы переиспользуют их оценки. '
+        'Для OneJev указаны локальные запросы System One и очистки слота.',
         '## Ресурсы общего прохода API',
         table(['Логические вызовы', 'Сетевые попытки', 'Время, с', 'Входные токены', 'Выходные токены'],
               [[count(logical_calls), count(usage.get('attempts')), format_metric(usage.get('seconds')),
                 count(prompt), count(completion)]]),
         'Учтены токены, сообщённые API. Прочерк означает отсутствие значения.',
     ]
+    for family, title in PAIR_FAMILIES.items():
+        rows = []
+        for pair, result in aggregate.get(family, {}).items():
+            first, second = pair.split(' vs ')
+            diff, low, high = map(format_metric, result['fbeta_difference_ci'])
+            mc = result.get('mcnemar', {})
+            rows.append([f'{NAMES[first]} / {NAMES[second]}', diff, f'[{low}; {high}]',
+                         format_metric(result['holm']['adjusted_pvalue']),
+                         count(mc.get('b')), count(mc.get('c')), format_metric(mc.get('pvalue'))])
+        if rows:
+            parts.extend([f'## {title}', table(['Пара', 'Разность', '95%-й интервал', 'p Холма',
+                                               'b', 'c', 'p МакНемара'], rows)])
+    if aggregate.get("confirmatory_pairs"):
+        parts.append("b — первая процедура верна, вторая ошибочна; c — первая ошибочна, вторая верна. "
+                     "При повторяющихся группах p МакНемара отсутствует. Первый этап каскада соответствует "
+                     "zero-shot, проверка всех обращений — проверочной инструкции.")
+    resources = aggregate.get('onejev_resources')
+    if resources:
+        gpu = resources['gpu']
+        parts.extend([
+            '## Локальный проход OneJev',
+            table(['Запросы System One', 'HTTP-запросы локально', 'Время, с',
+                   'Верхняя оценка вызовов llama.cpp', 'Пиковая занятая память GPU, МиБ'],
+                  [[count(resources['requests']), count(resources['transport_requests']),
+                    format_metric(resources['elapsed_seconds']),
+                    count(resources['calculated_llama_calls_upper_bound']), count(gpu['peak_device_mib'])]]),
+            f"Устройство: {gpu['name']}, драйвер {gpu['driver']}. Последовательный проход, "
+            'время включает запросы и контрольные точки. Память устройства измерена с частотой 1 Гц; '
+            'внутренние вызовы оценены по профилю, токены не измерялись.',
+        ])
     (output / 'exp1-diagnostics.md').write_text('\n\n'.join(parts) + '\n', encoding='utf-8')
 
 
-def render_grouped_holdout(aggregate: dict, output: Path) -> None:
+PAIR_FAMILIES = {
+    'confirmatory_pairs': 'Подтверждающие',
+    'exploratory_pairs': 'Исходные разведочные',
+    'additional_exploratory_pairs': 'Дополнительные разведочные OneJev',
+}
+
+
+def render_grouped_holdout(aggregate: dict, output: Path, *, report: bool = False) -> None:
     output.mkdir(parents=True, exist_ok=True)
     render_diagnostics(aggregate, output)
     quality_rows = []
@@ -124,11 +162,7 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
             format_metric(f1_cb), format_metric(metrics.get('macro_f1')),
         ])
 
-    families = {
-        'confirmatory_pairs': 'Подтверждающие',
-        'exploratory_pairs': 'Исходные разведочные',
-        'additional_exploratory_pairs': 'Дополнительные разведочные OneJev',
-    }
+    families = {'confirmatory_pairs': PAIR_FAMILIES['confirmatory_pairs']} if report else PAIR_FAMILIES
     extended = any(family in aggregate for family in families if family != 'confirmatory_pairs')
     comparison_headers = ['Пара', 'Разность', '95%-й интервал', 'p Холма']
     if extended:
@@ -159,7 +193,7 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
 
     parts = [
         'Таблица 1.1 — Качество бинарной классификации на отложенной выборке',
-        table(['Метод', 'F₀․₅', '95%-й интервал F₀․₅', 'Точность ЦБ', 'Полнота ЦБ',
+        table(['Метод', 'F₀․₅', '95%-й интервал F₀․₅', 'Точн. ЦБ', 'Полнота ЦБ',
                'F₁ ЦБ', 'Macro-F₁'], quality_rows),
         'F₁ класса «ЦБ» и macro-F₁ приведены как точечные оценки. Прочерк означает отсутствие оценки.',
         'Таблица 1.2 — Парные разности F₀․₅ и скорректированные p-значения',
@@ -190,7 +224,7 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
             subgroup_rows.append([title, NAMES[method], *sizes, format_metric(point), interval])
     subgroup_table = [
         'Таблица 1.6 — F₀․₅ по тематическим подгруппам',
-        table(['Подгруппа', 'Метод', 'Всего', 'Группы', 'ЦБ', 'Не ЦБ',
+        table(['Подгруппа', 'Метод', 'Всего', 'Групп', 'ЦБ', 'Не ЦБ',
                'F₀․₅', '95%-й интервал'], subgroup_rows),
         'Интервалы получены групповым бутстрепом. Прочерк означает отсутствие значения в агрегате.',
     ]
@@ -206,13 +240,13 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
     for _, (point, low, high) in sorted_methods:
         left = min(left, (point if low is None else low) - .015)
         right = max(right, (point if high is None else high) + .015)
-    label_x = .70 if left == .69 else left
     for index, (method, (point, low, high)) in enumerate(sorted_methods):
         interval = None if low is None or high is None else [[max(0, point - low)], [max(0, high - point)]]
         ax.errorbar(point, index, xerr=interval,
                     fmt='o', color='#173e54', capsize=3)
-        ax.text(label_x, index, NAMES[method], ha='right', va='center')
-    ax.set(xlabel='F₀․₅ и 95%-й групповой бутстреп-интервал', yticks=[], xlim=(left, right))
+    ax.set(xlabel='F₀․₅ и 95%-й групповой бутстреп-интервал',
+           yticks=range(len(sorted_methods)),
+           yticklabels=[NAMES[method] for method, _ in sorted_methods], xlim=(left, right))
     ax.grid(axis='x', alpha=.25)
     fig.savefig(output / 'exp1-fbeta.png', dpi=300)
     plt.close(fig)
@@ -228,6 +262,8 @@ def render_grouped_holdout(aggregate: dict, output: Path) -> None:
     # Standalone logical API calls: one three-vote component for each LLM-only method.
     fig, ax = plt.subplots(figsize=(7, 4.2), layout='constrained')
     for method, result in aggregate['methods'].items():
+        if method == 'onejev':
+            continue  # Local System One requests are a different resource measure.
         calls = standalone_calls(aggregate, method, result)
         point = result['metrics']['fbeta'][0]
         if calls is None or point is None:
