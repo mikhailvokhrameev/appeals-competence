@@ -15,6 +15,7 @@ NOT_EXPERIMENTS = {
     "exp1_llm.yaml",
     "exp1_grouped_api.yaml",
     "exp1_grouped_three_outcomes.yaml",
+    "exp1_onejev.yaml",
     "exp2.yaml",
     "exp2_reduced.yaml",
 }
