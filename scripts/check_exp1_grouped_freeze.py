@@ -21,7 +21,7 @@ from appeals.eval.harness import _score_contract
 from appeals.eval.routing import RoutingPolicy
 from appeals.experiments.protocol import artifact_identity, digest, restore_model, runtime_identity
 from collect_exp1_dev_votes import COMPONENTS
-from freeze_exp1_grouped_dev import BASE_METHODS, BETA, FreezeError, read_json
+from freeze_exp1_grouped_dev import BASE_METHODS, BETA, FreezeError, check_routes, read_json
 
 PROMPTS = {name for name, _, _ in COMPONENTS}
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -55,10 +55,11 @@ def restore_checked_bundle(bundle, split, settings, *, base_only=False, llm_only
             continue
         if type(threshold) not in (int, float) or not math.isfinite(threshold):
             raise FreezeError(f"{name}: недопустимый порог")
-    for name, stages in ROUTES.items():
+    check_routes(methods)
+    for name in ROUTES:
         method = methods[name]
-        if method["components"] != stages or method["threshold"] != 0.5:
-            raise FreezeError(f"{name}: недопустимый состав маршрута")
+        if method["threshold"] != 0.5:
+            raise FreezeError(f"{name}: недопустимый порог маршрута")
         RoutingPolicy(**{key: float(value) for key, value in method["policy"].items()})
 
     if settings.fake_backends:

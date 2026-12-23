@@ -34,6 +34,12 @@ class FreezeError(ValueError):
     """Ошибка проверки, текст которой можно печатать в консоли."""
 
 
+def check_routes(methods):
+    for route, stages in ROUTES.items():
+        if methods.get(route, {}).get("components") != stages:
+            raise FreezeError(f"{route}: состав маршрута изменился")
+
+
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -137,6 +143,7 @@ def freeze(frame, split, settings, votes_dir, policy_path, max_input_bytes, prot
             # Reuse only the same frozen dev evidence, without refitting policies.
             seal = read_json(output / "protocol.json")
             config, artifacts = seal["config"], seal["artifacts"]
+            check_routes(seal["selection"]["methods"])
             if (digest({key: value for key, value in seal.items() if key != "protocol_hash"})
                     != seal["protocol_hash"] or config["split"] != fingerprint
                     or config["data"] != split.params["data_hash"]

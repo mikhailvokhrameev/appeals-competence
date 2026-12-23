@@ -3,6 +3,7 @@
 import numpy as np
 
 from appeals.eval.routing import RoutingPolicy, apply_routing
+from appeals.experiments.protocol import digest
 
 BASE_METHODS = ("all_cb", "tfidf_lr", "encoder_lr")
 COMPONENTS = (("llm_zero", "classify_v1", 0), ("llm_few", "classify_v1", 4),
@@ -16,6 +17,16 @@ def comparison_plan(methods, protocol):
     """The roster, routes and declared statistics sealed before holdout."""
     return {"methods": sorted(methods), "routes": ROUTES,
             "statistics": protocol["statistics"], "controls": protocol["comparison_controls"]}
+
+
+def valid_base_checkpoint(saved, state, binding):
+    """Check that the checkpoint was published for this reserved scoring request."""
+    return (state.get("base_request") == binding
+            and state.get("base_checkpoint_hash") == digest(saved)
+            and saved.get("binding") == binding
+            and saved.get("protocol_hash") == state["protocol_hash"]
+            and saved.get("methods_hash") == digest(saved["methods"])
+            and set(saved["methods"]) == set(BASE_METHODS))
 
 
 def components_for(methods):

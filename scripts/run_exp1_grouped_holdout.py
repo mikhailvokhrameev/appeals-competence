@@ -27,7 +27,7 @@ from appeals.experiments.exp1 import comparison_family
 from appeals.experiments.exp3 import evaluate_three_way
 from appeals.experiments.protocol import atomic_json, digest, freeze_protocol, reserve_holdout
 from check_exp1_grouped_freeze import PROJECT_ROOT, checked_seal, private_bundle, restore_checked_bundle
-from appeals.experiments.grouped import ROUTES, combine_scores, standalone_calls
+from appeals.experiments.grouped import ROUTES, combine_scores, standalone_calls, valid_base_checkpoint
 from collect_exp1_dev_votes import COMPONENTS, VOTES, setup_database, summary
 from exp1_grouped_api import APIProfile, APIProfileError, collect_api_votes, score_jobs
 from freeze_exp1_grouped_dev import BASE_METHODS, BETA, FreezeError, check_access
@@ -54,11 +54,7 @@ def base_scores(args, reservation, bundle_hash, texts):
     if checkpoint.exists():
         try:
             saved = json.loads(checkpoint.read_text())
-            valid = (reservation.state.get("base_request") == binding
-                     and reservation.state.get("base_checkpoint_hash") == digest(saved)
-                     and saved["binding"] == binding and saved["protocol_hash"] == reservation.state["protocol_hash"]
-                     and saved.get("methods_hash") == digest(saved["methods"])
-                     and set(saved["methods"]) == set(BASE_METHODS))
+            valid = valid_base_checkpoint(saved, reservation.state, binding)
         except (ValueError, KeyError, TypeError):
             valid = False
         if not valid:
@@ -76,9 +72,10 @@ def base_scores(args, reservation, bundle_hash, texts):
         raise FreezeError("базовые оценки не привязаны к зарезервированному пакету")
     saved = {"binding": binding, "protocol_hash": request["protocol_hash"],
              "methods": result["methods"], "methods_hash": digest(result["methods"])}
-    atomic_json(checkpoint, saved)
+    # Publish the expected digest first so the checkpoint rename completes the handoff.
     reservation.state["base_checkpoint_hash"] = digest(saved)
     atomic_json(reservation.directory / "reservation.json", reservation.state)
+    atomic_json(checkpoint, saved)
     return result["methods"]
 
 
@@ -267,11 +264,6 @@ def main():
         if planned["blockers"]:
             raise FreezeError("бюджет или допуск не подтверждены")
         comparison = planned["comparison"]
-        alpha = protocol["statistics"]["alpha"]
-        if (comparison["correction"] != "holm" or not 0 < alpha < 1
-                or any(type(comparison[k]) is not int or comparison[k] < 1 for k in ("bootstrap", "permutations"))):
-            raise FreezeError("недопустимые параметры статистического сравнения")
-        comparison["alpha"] = alpha
         if not args.execute:
             check_access(settings, split)
         cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))

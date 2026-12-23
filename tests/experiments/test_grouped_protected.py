@@ -1,5 +1,6 @@
 """Isolated checks of the protected API executor and the common command."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import sqlite3
@@ -122,7 +123,8 @@ def test_three_votes_budget_and_incomplete_usage(tmp_path):
             setup_database(db, ("changed",))
 
 
-def test_protected_executor_reuses_scores_for_all_methods_and_resume(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interrupt_after", ["checkpoint", "votes"])
+def test_protected_executor_reuses_scores_for_all_methods_and_resume(tmp_path, monkeypatch, interrupt_after):
     import pandas as pd
     import run_exp1_grouped_holdout as executor
     from appeals.experiments.exp3 import fit_three_way
@@ -180,13 +182,25 @@ def test_protected_executor_reuses_scores_for_all_methods_and_resume(tmp_path, m
 
     monkeypatch.setattr(executor, "run_base", run_base)
     monkeypatch.setattr(executor, "collect_api_votes", fake_collect)
-    summarize_real = executor.summarize
-    monkeypatch.setattr(executor, "summarize", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("simulated failure")))
-    args = (None, settings, split, seal, {}, ({}, profile, comparison), prompts, scenarios, "policy")
-    with pytest.raises(RuntimeError):
-        executor.execute(*args)
-    assert calls == {"base": 1, "llm": 36}
-    monkeypatch.setattr(executor, "summarize", summarize_real)
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("simulated failure")
+
+    atomic_json = executor.atomic_json
+
+    def interrupt_after_checkpoint(path, content):
+        atomic_json(path, content)
+        if path.name == "base-scores.json":
+            interrupt()
+
+    with monkeypatch.context() as fault:
+        if interrupt_after == "checkpoint":
+            fault.setattr(executor, "atomic_json", interrupt_after_checkpoint)
+        else:
+            fault.setattr(executor, "summarize", interrupt)
+        args = (None, settings, split, seal, {}, ({}, profile, comparison), prompts, scenarios, "policy")
+        with pytest.raises(RuntimeError, match="simulated failure"):
+            executor.execute(*args)
+        assert calls == {"base": 1, "llm": 0 if interrupt_after == "checkpoint" else 36}
     executor.execute(*args)
     assert calls == {"base": 1, "llm": 36}
     directory = next((tmp_path / "locks/reservations").glob("*/*"))
@@ -313,10 +327,11 @@ def test_saved_grouped_comparison_preserves_confirmatory_family_and_adds_twenty_
         compare_pairs(labels, groups, decisions, comparison, {}, seed=42)
 
 
-def test_saved_comparison_requires_base_checkpoint_for_current_executor(tmp_path):
+@pytest.mark.parametrize("checkpoint_exists", [False, True])
+def test_saved_comparison_requires_base_checkpoint_for_current_executor(tmp_path, checkpoint_exists):
     import pandas as pd
 
-    from compare_exp1_grouped_pairs import SCORE_METHODS, verify_decisions
+    from compare_exp1_grouped_pairs import BASE_METHODS, SCORE_METHODS, verify_decisions
 
     split = SimpleNamespace(holdout_ids=["synthetic"])
     frame = pd.DataFrame({"text": ["Синтетическое обращение"]})
@@ -325,7 +340,13 @@ def test_saved_comparison_requires_base_checkpoint_for_current_executor(tmp_path
         "bundle": "bundle", "rows": 1, "texts_sha256": digest(frame["text"].tolist()),
     }}
     scores = {name: [1.] for name in SCORE_METHODS}
-    with pytest.raises(FreezeError, match="base-scores.json"):
+    if checkpoint_exists:
+        methods = {name: {"scores": scores[name]} for name in BASE_METHODS}
+        (tmp_path / "base-scores.json").write_text(json.dumps({
+            "binding": state["base_request"], "protocol_hash": "run",
+            "methods": methods, "methods_hash": digest(methods),
+        }))
+    with pytest.raises(FreezeError, match="base-scores.json|контрольн"):
         verify_decisions(tmp_path, state, seal, split, frame, scores, {}, legacy_archive=False)
 
 
@@ -354,11 +375,13 @@ def test_protected_holdout_passes_selected_protocol_to_executor(tmp_path, monkey
     assert command[command.index("--protocol") + 1] == str((ROOT / selected).resolve())
 
 
-@pytest.mark.parametrize("change", ["pair", "direction", "statistics", "roster"])
-def test_holdout_plan_rejects_changes_to_frozen_comparison_before_data(change):
+@pytest.mark.parametrize("change", ["pair", "direction", "statistics", "roster", "confidence"])
+def test_protected_cli_rejects_changes_to_frozen_comparison_before_data(change, tmp_path, monkeypatch, capsys):
     import copy
+    import sys
+    import run_exp1_grouped_holdout as executor
+    from appeals.experiments import grouped_execution
     from appeals.experiments.grouped import ROUTES
-    from plan_exp1_grouped_holdout import plan
 
     protocol = yaml.safe_load((ROOT / "experiments/configs/protocol.yaml").read_text())
     methods = {name: {} for name in ("all_cb", "tfidf_lr", "encoder_lr", "llm_zero", "llm_few", "llm_verify")}
@@ -376,10 +399,44 @@ def test_holdout_plan_rejects_changes_to_frozen_comparison_before_data(change):
         protocol["statistics"]["confirmatory_pairs"][0].reverse()
     elif change == "statistics":
         protocol["statistics"]["bootstrap"]["n_resamples"] += 1
+    elif change == "confidence":
+        protocol["statistics"]["confidence_level"] = stats["confidence_level"] = 0.90
     else:
         seal["config"]["comparison"]["methods"].pop()
-    with pytest.raises(FreezeError, match="сравнен|состав"):
-        plan(seal, split, protocol)
+    protocol_path = tmp_path / "selected.yaml"
+    protocol_path.write_text(yaml.safe_dump(protocol))
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump({
+        "name": "exp1_base", "split_name": "exp1", "protocol": str(protocol_path),
+    }))
+    profile = yaml.safe_load((ROOT / "experiments/configs/exp1_grouped_api.yaml").read_text())
+    profile["execution_admitted"] = True
+    profile["transport"]["stage_limits"] = {"max_logical_llm_calls": 100, "max_network_attempts": 100}
+    profile_path = tmp_path / "api.yaml"
+    profile_path.write_text(yaml.safe_dump(profile))
+    seal["config"]["max_input_bytes"] = profile["input"]["max_input_bytes"]
+    monkeypatch.setenv("APPEALS_DATA_DIR", str(tmp_path / "private"))
+    monkeypatch.setattr(executor, "private_bundle", lambda _: (tmp_path, split))
+    monkeypatch.setattr(executor, "checked_seal", lambda _: seal)
+    accessed = []
+
+    def data_access(*args):
+        accessed.append(True)
+        pytest.fail("protected holdout must stop before accessing the data")
+
+    def launch(command, **kwargs):
+        monkeypatch.setattr(sys, "argv", command[1:])
+        return SimpleNamespace(returncode=executor.main())
+
+    monkeypatch.setattr(executor, "_load_data", data_access)
+    monkeypatch.setattr(grouped_execution.subprocess, "run", launch)
+    with pytest.raises(SystemExit) as error:
+        cli.main(["run", str(config), "--stage", "holdout", "--api-profile", str(profile_path),
+                  "--base-python", "/tmp/python", "--base-source", "/tmp/source"])
+    assert error.value.code == 2
+    assert "сравнен" in capsys.readouterr().err
+    assert not accessed
+    assert not (tmp_path / "private" / "locks").exists()
 
 
 def test_uncertain_base_request_never_runs_twice(tmp_path, monkeypatch):

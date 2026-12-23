@@ -20,7 +20,7 @@ from appeals.eval.bootstrap import mcnemar
 from appeals.eval.metrics import average_precision, binary_metrics
 from appeals.eval.results import _clean
 from appeals.experiments.exp1 import CONFIRMATORY_PAIRS, comparison_family
-from appeals.experiments.grouped import BASE_METHODS, COMPONENTS, ROUTES, VOTES, combine_scores
+from appeals.experiments.grouped import BASE_METHODS, COMPONENTS, ROUTES, VOTES, combine_scores, valid_base_checkpoint
 from appeals.experiments.protocol import atomic_json, digest
 from check_exp1_grouped_freeze import PROJECT_ROOT, checked_seal, private_bundle
 from freeze_exp1_grouped_dev import BETA, FreezeError, check_access, read_json
@@ -115,8 +115,7 @@ def verify_decisions(directory, state, seal, split, holdout, scores, historical,
     if base_path.exists():
         base = read_json(base_path)
         methods = base["methods"]
-        if (base["binding"] != binding or base["protocol_hash"] != state["protocol_hash"]
-                or base["methods_hash"] != digest(methods) or set(methods) != set(BASE_METHODS)
+        if (not valid_base_checkpoint(base, state, binding)
                 or any(methods[name]["scores"] != scores[name] for name in BASE_METHODS)):
             raise FreezeError("сохранённые базовые оценки расходятся с контрольной точкой")
     verify_votes(directory / "votes.sqlite", state["protocol_hash"], scores, len(ids))

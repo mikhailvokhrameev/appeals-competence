@@ -17,7 +17,7 @@ from appeals.models.llm.preflight import load_research_context
 from check_exp1_grouped_freeze import PROJECT_ROOT, ROUTES, SNAPSHOTS, checked_seal, private_bundle
 from exp1_grouped_api import APIProfile, APIProfileError
 from collect_exp1_dev_votes import COMPONENTS, VOTES
-from freeze_exp1_grouped_dev import BETA, FreezeError, check_access
+from freeze_exp1_grouped_dev import BETA, FreezeError, check_access, check_routes
 from freeze_exp1_grouped_three_outcomes import POLICY_FILE, load_bound_policies
 from run_exp1_llm_exploratory import MAX_OUTPUT_TOKENS
 
@@ -32,15 +32,30 @@ def plan(seal, split, protocol, *, api_profile=None):
         raise FreezeError("комплект не соответствует текущему разбиению exp1")
     if set(methods) != SNAPSHOTS | ROUTES.keys() or set(config["specs"]) != SNAPSHOTS:
         raise FreezeError("состав комплекта не соответствует общему сравнению")
-    for route, stages in ROUTES.items():
-        if methods[route]["components"] != stages:
-            raise FreezeError(f"{route}: состав маршрута изменился")
+    check_routes(methods)
     if config.get("comparison") != comparison_plan(methods, protocol):
         raise FreezeError("протокол сравнения отличается от замороженного плана; требуется новая фиксация dev")
     declared_controls = protocol.get("comparison_controls", {})
     if {name: item["source"] for name, item in declared_controls.items()} != CONTROLS:
         raise FreezeError("контроли каскада расходятся с замороженными компонентами")
     stats = protocol["statistics"]
+    bootstrap, test = stats["bootstrap"], stats["test"]
+    samples, permutations = bootstrap["n_resamples"], test["n_resamples"]
+    # Exact enumeration sizes are powers of two. Both limits must allow the same sizes.
+    exact_limit = test["exact_enumeration_limit"]
+    alpha = stats["alpha"]
+    if (stats["metric"] != "fbeta_difference" or stats["confidence_level"] != 0.95
+            or stats["sampling_unit"] != "original_group" or stats["correction"] != "holm"
+            or bootstrap["method"] != "paired_group" or bootstrap["interval_method"] != "paired_group_percentile"
+            or bootstrap["invalid_resample_policy"] != "report_undefined_metrics_and_valid_draw_count_no_silent_replacement"
+            or test["method"] != "paired_group_permutation" or test["alternative"] != "two_sided"
+            or test["monte_carlo_correction"] != "(extreme+1)/(draws+1)"
+            or stats["additional_analysis"] != "mcnemar_if_assumptions_hold"
+            or stats["equivalence_margin"] is not None
+            or type(alpha) not in (int, float) or not 0 < alpha < 1
+            or any(type(value) is not int or value < 1 for value in (samples, permutations, exact_limit))
+            or exact_limit.bit_length() != permutations.bit_length()):
+        raise FreezeError("недопустимые параметры статистического сравнения")
     pairs = stats["confirmatory_pairs"]
     available = set(methods) | CONTROLS.keys()
     if (not pairs or any(len(pair) != 2 or pair[0] == pair[1] or set(pair) - available for pair in pairs)
@@ -100,8 +115,8 @@ def plan(seal, split, protocol, *, api_profile=None):
         "proposed_max_input_tokens_per_call": max_input_tokens,
         "logical_calls_by_component": calls_by_component,
         "comparison": {"methods": sorted(methods), "controls": CONTROLS, "pairs": pairs,
-                       "beta": BETA, "bootstrap": stats["bootstrap"]["n_resamples"],
-                       "permutations": stats["test"]["n_resamples"], "correction": stats["correction"]},
+                       "beta": BETA, "bootstrap": samples, "permutations": permutations,
+                       "correction": stats["correction"], "alpha": alpha},
         "blockers": blockers,
     }
 
