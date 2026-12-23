@@ -1,6 +1,7 @@
 """Зафиксировать план и провести отдельную оценку OneJev для задачи №76."""
 
 import argparse
+import csv
 import fcntl
 from hashlib import file_digest
 import math
@@ -24,8 +25,8 @@ from compare_exp1_grouped_pairs import (
     BETA, METHODS, RESERVATION_NAME, compare_pairs, load_verified_archive,
 )
 from check_exp1_grouped_freeze import PROJECT_ROOT, private_bundle
-from freeze_exp1_grouped_dev import FreezeError, read_json
-from prepare_onejev_dev import PROFILE_PATH, check_artifacts, run, time_limit
+from freeze_exp1_grouped_dev import FreezeError, check_access, read_json
+from prepare_onejev_dev import PROFILE_PATH, check_artifacts, gpu_budget, run, time_limit
 from render_grouped_holdout_results import render_grouped_holdout
 
 RUN = "exp1-grouped-onejev-issue76"
@@ -65,47 +66,154 @@ def evaluate(args, settings, split, package, holdout, saved_dev, planned):
     reservation = None
     work_dir = root / digest([data, fingerprint])
     work_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    original_dir = locks / "reservations" / RESERVATION_NAME / work_dir.name
+    original_hash = read_json(original_dir / "reservation.json")["protocol_hash"]
+
+    def previous_gpu_samples():
+        samples = []
+        for attempt in range(1, reservation.state["attempts"]):
+            log = work_dir / f"attempt-{attempt}-gpu.log"
+            if not log.exists():
+                # A process killed before its finally block leaves its
+                # temporary backend directory and original measurement log.
+                manifest = work_dir / f"attempt-{attempt}-backend.json"
+                if not manifest.exists():
+                    # The reservation was interrupted before any request
+                    # could be made in this attempt.
+                    continue
+                name = read_json(manifest)["directory"]
+                if Path(name).name != name or not name.startswith("backend-"):
+                    raise FreezeError("недопустимый каталог измерений")
+                log = work_dir / name / "gpu.log"
+            with log.open(newline="", encoding="utf-8") as stream:
+                attempt_samples = list(csv.reader(stream))
+            gpu_budget(attempt_samples, budget)
+            samples.extend(attempt_samples)
+        return samples
+
+    def acquire():
+        nonlocal reservation
+        with _freeze_lock(settings):
+            if read_json(settings.data_dir / f"{RUN}-plan.json") != package:
+                raise FreezeError("план дополнительного прохода изменился после фиксации")
+            existing = (work_dir / "reservation.json").exists()
+            check_access(settings, split, resume_hash=original_hash, reservation_directory=original_dir,
+                         additional_reservation=(work_dir, run_hash) if existing else None)
+            entries = (locks / "holdout_access.log").read_text().splitlines()
+            access_key = [RUN, run_hash, fingerprint, data, "forced=no"]
+            related = [line.split("\t")[1:] for line in entries
+                       if line.split("\t")[3:5] == [fingerprint, data]]
+            expected = [[RESERVATION_NAME, original_hash, fingerprint, data, "forced=no"]]
+            logged = access_key in related
+            if logged and existing:
+                expected.append(access_key)
+            if sorted(related) != sorted(expected):
+                raise FreezeError("журнал доступа не соответствует резервациям")
+            path = work_dir / "predictions.json"
+            reason = {"issue": 76, "reason": args.reason}
+            if existing:
+                state = read_json(work_dir / "reservation.json")
+                if (state["forced"] or state["data_hash"] != data or state["split_hash"] != fingerprint
+                        or read_json(work_dir / "plan.json") != package
+                        or read_json(work_dir / "reason.json") != reason):
+                    raise FreezeError("резервация, план или основание допуска изменились")
+            else:
+                atomic_json(work_dir / "plan.json", package)
+                atomic_json(work_dir / "reason.json", reason)
+                atomic_json(path, {"plan_hash": run_hash, "rows": [], "pending": None, "elapsed_seconds": 0.0})
+            if not logged and read_json(path) != {"plan_hash": run_hash, "rows": [], "pending": None, "elapsed_seconds": 0.0}:
+                raise FreezeError("начальная контрольная точка не соответствует журналу доступа")
+            reservation = reserve_holdout(run_hash, data, fingerprint, root)
+            if not logged:
+                _append_access(locks, RUN, run_hash, fingerprint, data, False)
+        return path
 
     def score(model, rows, _profile):
-        nonlocal reservation
         if model.frozen_state() != saved_dev["result"]["request_contract"]:
             raise FreezeError("контракт запросов отличается от dev")
-        with _freeze_lock(settings):
-            if (work_dir / "reservation.json").exists():
-                raise FreezeError("отдельный проход уже зарезервирован, повторная оценка запрещена")
-            reservation = reserve_holdout(run_hash, data, fingerprint, root)
-            atomic_json(reservation.directory / "plan.json", package)
-            atomic_json(reservation.directory / "reason.json", {"issue": 76, "reason": args.reason})
-            _append_access(locks, RUN, run_hash, fingerprint, data, False)
+        path = acquire()
+        checkpoint = read_json(path)
+        predictions = checkpoint["rows"]
+        previous_count = len(predictions)
+        elapsed = checkpoint["elapsed_seconds"]
+        if (checkpoint["plan_hash"] != run_hash or checkpoint["pending"] is not None
+                or [row["id"] for row in predictions] != rows.index.tolist()[:previous_count]
+                or not all(math.isfinite(row["score"]) and 0 <= row["score"] <= 1 for row in predictions)
+                or not math.isfinite(elapsed) or not 0 <= elapsed < budget["holdout_time_seconds"]):
+            raise FreezeError("контрольная точка повреждена, бюджет исчерпан или исход запроса неизвестен")
+        if reservation.resumed:
+            samples = previous_gpu_samples()
+            with (Path(backend) / "gpu.log").open(newline="", encoding="utf-8") as stream:
+                samples.extend(csv.reader(stream))
+            gpu_budget(samples, budget)
+            if len({(row[1].strip(), row[2].strip()) for row in samples}) != 1:
+                raise FreezeError("условия замера GPU изменились")
+        atomic_json(work_dir / f"attempt-{reservation.state['attempts']}-backend.json",
+                    {"directory": Path(backend).name})
         started = time.monotonic()
-        predictions = []
-        signal.alarm(budget["holdout_time_seconds"])
+        signal.alarm(math.ceil(budget["holdout_time_seconds"] - elapsed))
         try:
-            for row_id, text in rows["text"].items():
+            for row_id, text in rows["text"].iloc[previous_count:].items():
+                # Persist the intent before invoking the model. An ambiguous
+                # request cannot be retried under the one-attempt budget.
+                atomic_json(path, {**checkpoint, "pending": row_id})
                 value, = model.predict_proba([text], None)
+                calls = len(predictions) + 1 - previous_count
+                if (not math.isfinite(value) or not 0 <= value <= 1 or model.cost.failures
+                        or model.cost.llm_calls != calls or model.cost.network_attempts != 2 * calls):
+                    raise FreezeError("недопустимая оценка или число запросов OneJev")
                 predictions.append({"id": row_id, "score": float(value)})
-                atomic_json(reservation.directory / "predictions.json",
-                            {"plan_hash": run_hash, "rows": predictions})
+                checkpoint.update(pending=None, elapsed_seconds=elapsed + time.monotonic() - started)
+                atomic_json(path, checkpoint)
         finally:
             signal.alarm(0)
         count = len(rows)
-        if (model.cost.llm_calls != count or model.cost.network_attempts != 2 * count
+        remaining = count - previous_count
+        seconds = elapsed + time.monotonic() - started
+        if (model.cost.llm_calls != remaining or model.cost.network_attempts != 2 * remaining
+                or seconds > budget["holdout_time_seconds"]
                 or model.cost.failures):
             raise FreezeError("число запросов отличается от допущенного бюджета")
-        return {"elapsed_seconds": time.monotonic() - started, "requests": count,
-                "transport_requests": model.cost.network_attempts,
+        return {"elapsed_seconds": seconds, "requests": count,
+                "transport_requests": 2 * count,
                 "calculated_llama_calls_upper_bound": budget["max_llama_calls_per_text"] * count}
 
     status = "failed"
     try:
+        resources_path = work_dir / "resources.json"
+        if resources_path.exists():
+            # The inference and its measurement were committed. Recover only
+            # the report, preserving the original resource profile exactly.
+            checkpoint = read_json(acquire())
+            resources = read_json(resources_path)
+            if (checkpoint["plan_hash"] != run_hash or checkpoint["pending"] is not None
+                    or [row["id"] for row in checkpoint["rows"]] != holdout.index.tolist()
+                    or resources["requests"] != len(holdout)
+                    or resources["transport_requests"] != 2 * len(holdout)
+                    or resources["request_contract"] != saved_dev["result"]["request_contract"]):
+                raise FreezeError("сохранённые прогнозы или ресурсы не соответствуют плану")
+            planned(reservation.directory, resources)
+            status = "results_written"
+            return
         with TemporaryDirectory(prefix="backend-", dir=work_dir) as backend:
             try:
                 resources = run(args, Path(backend), holdout, profile, env, score=score)
             finally:
                 if reservation is not None:
                     for log in Path(backend).glob("*.log"):
-                        log.replace(reservation.directory / log.name)
-        atomic_json(reservation.directory / "resources.json", resources)
+                        log.replace(reservation.directory / f"attempt-{reservation.state['attempts']}-{log.name}")
+        if reservation.resumed:
+            # Include measurements from every attempt, keeping log files
+            # distinct for auditing the cumulative resource budget.
+            samples = previous_gpu_samples()
+            with (work_dir / f"attempt-{reservation.state['attempts']}-gpu.log").open(newline="", encoding="utf-8") as stream:
+                samples.extend(csv.reader(stream))
+            gpu = resources["gpu"]
+            if {(row[1].strip(), row[2].strip()) for row in samples} != {(gpu["name"], gpu["driver"])}:
+                raise FreezeError("условия замера GPU изменились")
+            gpu.update(samples=len(samples), peak_device_mib=gpu_budget(samples, budget))
+            resources["resumed_attempts"] = reservation.state["attempts"]
+        atomic_json(resources_path, resources)
         planned(reservation.directory, resources)
         status = "results_written"
     finally:
@@ -129,7 +237,7 @@ def execute(args):
     if directory.resolve() != directory or directory.stat().st_mode & 0o077:
         raise FreezeError("исходная резервация должна быть приватной")
     frame, holdout, labels, groups, decisions, comparison, historical, provenance = load_verified_archive(
-        settings, bundle, split, directory, args.config, read_only=args.stage == "summarize",
+        settings, bundle, split, directory, args.config, read_only=args.stage != "freeze",
     )
     profile = yaml.safe_load(PROFILE_PATH.read_text())
     threshold, saved = dev_threshold(args.dev_profile, profile, split)
@@ -143,7 +251,8 @@ def execute(args):
         "resource_conditions": "one CUDA GPU; serial cold pass; 1 Hz device samples; inference and checkpoint wall time",
         "executor_sha256": digest({
             name: (PROJECT_ROOT / "scripts" / name).read_text(encoding="utf-8")
-            for name in ("run_exp1_grouped_onejev.py", "prepare_onejev_dev.py", "compare_exp1_grouped_pairs.py")
+            for name in ("run_exp1_grouped_onejev.py", "prepare_onejev_dev.py", "compare_exp1_grouped_pairs.py",
+                         "freeze_exp1_grouped_dev.py")
         }),
     }
     plan_path = root / f"{RUN}-plan.json"

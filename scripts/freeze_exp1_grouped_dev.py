@@ -107,15 +107,21 @@ def final_prompts(frame, split, settings, max_input_bytes):
     return blobs, specs, states
 
 
-def check_access(settings, split, *, resume_hash=None, reservation_directory=None):
+def check_access(settings, split, *, resume_hash=None, reservation_directory=None,
+                 additional_reservation=None):
     lock_dir = settings.data_dir / "locks"
     target = split.fingerprint(), split.params["data_hash"]
     reservation_key = digest([target[1], target[0]])
+    allowed = {reservation_directory: resume_hash}
+    if additional_reservation is not None:
+        directory, protocol_hash = additional_reservation
+        allowed[directory] = protocol_hash
+    allowed_hashes = {value for value in allowed.values() if value is not None}
     for directory in (lock_dir / "reservations").glob(f"*/{reservation_key}"):
         if any((directory / name).exists() for name in ("reservation.json", "access.jsonl")):
-            if (directory != reservation_directory or resume_hash is None
+            if (allowed.get(directory) is None
                     or not (directory / "reservation.json").is_file()
-                    or read_json(directory / "reservation.json").get("protocol_hash") != resume_hash):
+                    or read_json(directory / "reservation.json").get("protocol_hash") != allowed[directory]):
                 raise FreezeError("для этого разбиения уже зарезервирован holdout")
     for path in lock_dir.glob("*.lock"):
         state = read_json(path)
@@ -127,7 +133,7 @@ def check_access(settings, split, *, resume_hash=None, reservation_directory=Non
         for line in log.read_text(encoding="utf-8").splitlines():
             fields = line.split("\t")
             if (len(fields) != 6 or (tuple(fields[3:5]) == target
-                    and (resume_hash is None or fields[2] != resume_hash))):
+                    and fields[2] not in allowed_hashes)):
                 raise FreezeError("журнал доступа требует проверки")
 
 
