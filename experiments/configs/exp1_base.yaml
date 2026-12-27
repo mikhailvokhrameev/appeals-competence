@@ -1,0 +1,25 @@
+# Эксп. 1: базовые методы. Данные — выгрузки в APPEALS_DATA_DIR (имена ниже), вне git.
+# Дымовой прогон этого же конфига: --data synthetic --fake --out <каталог> (числа — не результаты).
+name: exp1_base
+data:
+  labeled: [labeled-appeals.xlsx]   # без dir: каталог — APPEALS_DATA_DIR
+  rule: label_rule.yaml
+split:                                # docs/decisions/0002-split.md
+  holdout_n_splits: 2
+  n_folds: 5
+  n_repeats: 1
+  seed: 20261022
+beta: 0.5                             # docs/decisions/0003-beta-and-thresholds.md
+methods:
+  - method: all_cb
+  - method: tfidf_lr
+  - method: encoder_lr
+# Общий holdout: парные групповые интервалы и перестановочный тест с поправкой Холма.
+hypotheses:
+  - "Различается ли F₀․₅ у пары tfidf_lr и all_cb?"
+  - "Различается ли F₀․₅ у пары encoder_lr и all_cb?"
+  - "Различается ли F₀․₅ у пары encoder_lr и tfidf_lr?"
+protocol: experiments/configs/protocol.yaml
+protocol_version: 2026-12-06.grouped-votes.2
+execution_admitted: false
+selection_space: protocol.methods

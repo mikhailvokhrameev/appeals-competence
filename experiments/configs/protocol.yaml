@@ -1,0 +1,427 @@
+# Research execution requires explicit author admission and numerical stage_limits.
+protocol_version: 2026-12-06.grouped-votes.2
+status: design_agreed_execution_pending
+execution_admitted: false
+seed: 20261022
+primary_metric:
+  name: fbeta
+  beta: 0.5
+  positive_class: cb
+secondary_metrics:
+- precision_both_classes
+- recall_both_classes
+- f1_both_classes
+- confusion_matrix
+- macro_f1
+- average_precision
+selection:
+  data: inner_train_group_oof
+  order:
+  - maximize_fbeta
+  - minimize_logical_llm_calls
+  - canonical_spec_order
+  fbeta_tolerance: 0
+  canonical_spec_order: sorted_canonical_json_utf8
+  optimality_scope: declared_finite_space_only
+search:
+  strategy: exhaustive_finite_grid
+  budget:
+    max_candidates_per_method: 30
+    max_input_tokens_per_call: 16384
+    max_output_tokens_per_call: 64
+    capacity_max_records: 512
+    on_exceed: do_not_start_or_abort_without_claiming_completed_search
+  rationale: Log-spaced C across four orders; unweighted versus balanced; small even few-shot sizes. Resource envelope
+    is a proposal, not data evidence.
+  stop_rule: no_search_until_registry_complete
+  exhaustive_or_budgeted_schedule: canonical_order_full_enumeration_no_quality_early_stop
+  budget_scope: Experiment 1 dev selection and final freeze only; excludes technical probes, network retries, holdout,
+    learning curve, and experiment 3; each needs separate budget before admission.
+methods:
+  all_cb:
+    candidates:
+    - decision: 1
+    basis: deterministic_majority_control_not_trained
+  tfidf_lr:
+    candidates:
+    - C: 0.01
+      class_weight: null
+    - C: 0.01
+      class_weight: balanced
+    - C: 0.1
+      class_weight: null
+    - C: 0.1
+      class_weight: balanced
+    - C: 1.0
+      class_weight: null
+    - C: 1.0
+      class_weight: balanced
+    - C: 10.0
+      class_weight: null
+    - C: 10.0
+      class_weight: balanced
+    - C: 100.0
+      class_weight: null
+    - C: 100.0
+      class_weight: balanced
+    required_fields:
+    - C
+    - class_weight
+    - word_ngrams
+    - char_ngrams
+    - sublinear_tf
+    - max_iter
+    - seed
+    range_rationale: 'Design basis: log-scale weak-to-strong regularization, five levels; compare no class
+      reweighting with standard inverse-frequency weighting without assuming class counts. No claim of optimum beyond
+      grid.'
+    fixed_proposal:
+      word_ngrams:
+      - 1
+      - 2
+      char_ngrams:
+      - 3
+      - 5
+      sublinear_tf: true
+      max_iter: 2000
+      seed: 20261022
+  encoder_lr:
+    candidates:
+    - C: 0.01
+      class_weight: null
+    - C: 0.01
+      class_weight: balanced
+    - C: 0.1
+      class_weight: null
+    - C: 0.1
+      class_weight: balanced
+    - C: 1.0
+      class_weight: null
+    - C: 1.0
+      class_weight: balanced
+    - C: 10.0
+      class_weight: null
+    - C: 10.0
+      class_weight: balanced
+    - C: 100.0
+      class_weight: null
+    - C: 100.0
+      class_weight: balanced
+    required_fields:
+    - C
+    - class_weight
+    - max_iter
+    - seed
+    - embedder_artifact
+    - max_length
+    - batch_size
+    - device
+    range_rationale: 'Design basis: log-scale weak-to-strong regularization, five levels; compare no class
+      reweighting with standard inverse-frequency weighting without assuming class counts. No claim of optimum beyond
+      grid.'
+    fixed_proposal:
+      max_iter: 2000
+      seed: 20261022
+      max_length: 8192
+      batch_size: 16
+      device: cpu
+      embedder_artifact: TODO_private_verified_fingerprint
+  llm_zero:
+    candidates:
+    - k_shot: 0
+    required_fields:
+    - prompt_sha
+    - scoring
+    - n_runs
+    - temperature
+    - max_chars
+    - max_tokens
+    - seed
+    - parser_version
+    - render_version
+    range_rationale: 'Fixed zero-shot prompt with no demonstration examples.'
+    fixed_proposal:
+      scoring: votes
+      n_runs: 3
+      temperature: 0.7
+      max_chars: null
+      max_tokens: 64
+      seed: 20261022
+      prompt: experiments/prompts/classify_v1.md
+      parser_version: a8bba52345f9a4e93913ec186396f2c6d5823b210409c855c82e65fabdb11c1b
+      render_version: 2
+  llm_verify:
+    candidates:
+    - k_shot: 0
+    required_fields:
+    - prompt_sha
+    - scoring
+    - n_runs
+    - temperature
+    - max_chars
+    - max_tokens
+    - seed
+    - parser_version
+    - render_version
+    range_rationale: 'Fixed zero-shot prompt with no demonstration examples.'
+    fixed_proposal:
+      scoring: votes
+      n_runs: 3
+      temperature: 0.7
+      max_chars: null
+      max_tokens: 64
+      seed: 20261022
+      prompt: experiments/prompts/verify_v1.md
+      parser_version: a8bba52345f9a4e93913ec186396f2c6d5823b210409c855c82e65fabdb11c1b
+      render_version: 2
+  llm_few:
+    candidates:
+    - k_shot: 2
+    - k_shot: 4
+    - k_shot: 8
+    required_fields:
+    - prompt_sha
+    - scoring
+    - k_shot
+    - selection_policy
+    - n_runs
+    - temperature
+    - max_chars
+    - max_tokens
+    - seed
+    - parser_version
+    - render_version
+    range_rationale: 'Design basis: one balanced pair, two pairs, four pairs; requires at least four examples
+      per class in every inner train and verified context capacity; no assumption this holds.'
+    fixed_proposal:
+      scoring: votes
+      n_runs: 3
+      temperature: 0.7
+      max_chars: null
+      max_tokens: 64
+      seed: 20261022
+      prompt: experiments/prompts/classify_v1.md
+      parser_version: a8bba52345f9a4e93913ec186396f2c6d5823b210409c855c82e65fabdb11c1b
+      render_version: 2
+      selection_policy: seeded_equal_classes_without_replacement_train_only
+  cascade:
+    candidates:
+    - first_stage: llm_zero_candidate_0
+      second_stage: verify_votes_3
+      routing: exact_group_oof
+    required_fields:
+    - first_stage_spec
+    - second_stage_spec
+    - routing_optimizer
+    - failure_policy
+    range_rationale: Single agreed architecture, stage 1 reused from zero; stage 2 votes fixed in advance; learned
+      thresholds not a manual band.
+    fixed_proposal:
+      verify_prompt: experiments/prompts/verify_v1.md
+      verify_scoring: votes
+      verify_runs: 3
+      verify_temperature: 0.7
+      verify_max_tokens: 64
+      failure_policy: abort_incomplete_scores
+  hybrid:
+    candidates:
+    - encoder_candidate: 0
+      few_candidate: 0
+      routing: exact_group_oof
+    - encoder_candidate: 0
+      few_candidate: 1
+      routing: exact_group_oof
+    - encoder_candidate: 0
+      few_candidate: 2
+      routing: exact_group_oof
+    - encoder_candidate: 1
+      few_candidate: 0
+      routing: exact_group_oof
+    - encoder_candidate: 1
+      few_candidate: 1
+      routing: exact_group_oof
+    - encoder_candidate: 1
+      few_candidate: 2
+      routing: exact_group_oof
+    - encoder_candidate: 2
+      few_candidate: 0
+      routing: exact_group_oof
+    - encoder_candidate: 2
+      few_candidate: 1
+      routing: exact_group_oof
+    - encoder_candidate: 2
+      few_candidate: 2
+      routing: exact_group_oof
+    - encoder_candidate: 3
+      few_candidate: 0
+      routing: exact_group_oof
+    - encoder_candidate: 3
+      few_candidate: 1
+      routing: exact_group_oof
+    - encoder_candidate: 3
+      few_candidate: 2
+      routing: exact_group_oof
+    - encoder_candidate: 4
+      few_candidate: 0
+      routing: exact_group_oof
+    - encoder_candidate: 4
+      few_candidate: 1
+      routing: exact_group_oof
+    - encoder_candidate: 4
+      few_candidate: 2
+      routing: exact_group_oof
+    - encoder_candidate: 5
+      few_candidate: 0
+      routing: exact_group_oof
+    - encoder_candidate: 5
+      few_candidate: 1
+      routing: exact_group_oof
+    - encoder_candidate: 5
+      few_candidate: 2
+      routing: exact_group_oof
+    - encoder_candidate: 6
+      few_candidate: 0
+      routing: exact_group_oof
+    - encoder_candidate: 6
+      few_candidate: 1
+      routing: exact_group_oof
+    - encoder_candidate: 6
+      few_candidate: 2
+      routing: exact_group_oof
+    - encoder_candidate: 7
+      few_candidate: 0
+      routing: exact_group_oof
+    - encoder_candidate: 7
+      few_candidate: 1
+      routing: exact_group_oof
+    - encoder_candidate: 7
+      few_candidate: 2
+      routing: exact_group_oof
+    - encoder_candidate: 8
+      few_candidate: 0
+      routing: exact_group_oof
+    - encoder_candidate: 8
+      few_candidate: 1
+      routing: exact_group_oof
+    - encoder_candidate: 8
+      few_candidate: 2
+      routing: exact_group_oof
+    - encoder_candidate: 9
+      few_candidate: 0
+      routing: exact_group_oof
+    - encoder_candidate: 9
+      few_candidate: 1
+      routing: exact_group_oof
+    - encoder_candidate: 9
+      few_candidate: 2
+      routing: exact_group_oof
+    required_fields:
+    - cheap_spec
+    - llm_spec
+    - routing_optimizer
+    - failure_policy
+    range_rationale: All 10 by 3 component pairs, component training and nested routing counted in decision 0006, exact threshold optimizer;
+      no extra LLM configurations.
+    fixed_proposal:
+      failure_policy: abort_incomplete_scores
+llm:
+  scoring_mode: votes
+  technical_gate: complete_three_votes_and_verified_context_before_real_transport
+  max_vote_runs: 3
+  max_vote_runs_basis: previously_accepted_quota_limit_not_statistical_optimum
+  per_record_mode_switch: forbidden
+  incomplete_votes_are_unanimous: false
+  proposal_basis: Fixed votes avoids relying on unverified full-label logprob contract. Three runs use the accepted
+    quota ceiling; not statistically optimal. No per-record fallback.
+routing:
+  search: exact_over_attainable_inner_oof_decisions
+  thresholds:
+  - first_stage_route_low
+  - first_stage_route_high
+  - second_stage_decision
+  refit_inside_every_outer_train: true
+  splice_incomparable_scores: false
+statistics:
+  metric: fbeta_difference
+  confidence_level: 0.95
+  sampling_unit: original_group
+  bootstrap:
+    method: paired_group
+    n_resamples: 10000
+    invalid_resample_policy: report_undefined_metrics_and_valid_draw_count_no_silent_replacement
+    interval_method: paired_group_percentile
+  test:
+    method: paired_group_permutation
+    n_resamples: 99999
+    alternative: two_sided
+    exact_enumeration_limit: 100000
+    monte_carlo_correction: (extreme+1)/(draws+1)
+  alpha: 0.05
+  correction: holm
+  confirmatory_pairs:
+  - - tfidf_lr
+    - all_cb
+  - - encoder_lr
+    - all_cb
+  - - encoder_lr
+    - tfidf_lr
+  - - llm_few
+    - llm_zero
+  - - cascade
+    - cascade_first_stage
+  - - cascade
+    - cascade_verify_all
+  - - hybrid
+    - encoder_lr
+  - - hybrid
+    - llm_few
+  pair_family_status: agreed_before_search
+  additional_analysis: mcnemar_if_assumptions_hold
+  equivalence_margin: null
+  proposal_precision: MC SE at p=.05 about .00069 before Holm; 8 pairs, 799992 random draws maximum; exact enumeration
+    if 2^G <= 100000. Bootstrap precision not a coverage guarantee.
+learning_curve:
+  data: dev_only_nested_group_cv
+  target_fractions: [0.25, 0.5, 0.75, 1.0]
+  basis: ceil_fraction_of_each_outer_train_last_all_nested_whole_groups
+  shared_outer_validation: true
+three_outcomes:
+  methods: []
+  quality_X: null
+  error_Y: null
+  scenarios: []
+  deployment_point_admitted: false
+freeze:
+  resolved_spec_and_basis_per_parameter: required
+  code_dependencies_models_examples_policies: required
+  private_artifact_location: APPEALS_DATA_DIR
+  public_artifacts: bank_approved_aggregates_only
+proposal_authority: author_design_agreement_2026_11_20
+admission_gate: author_confirmation_and_technical_checks_in_16L
+cv_proposal:
+  outer_folds: 5
+  outer_repeats: 3
+  inner_folds: 5
+  inner_repeats: 1
+  grouped: true
+  feasibility: Check actual groups/classes in every train; no silent fallback. Changing the design requires a new version
+    before search.
+
+# Frozen aliases reuse whole-holdout controls only after component-spec equality checks.
+comparison_controls:
+  cascade_first_stage: {source: llm_zero, component: first_stage_spec}
+  cascade_verify_all: {source: llm_verify, component: second_stage_spec}
+
+# In-memory fake transport only. Research stage_limits require author approval.
+synthetic_budget:
+  dev: &fake_budget
+    max_lr_fits: 50000
+    max_policy_optimizations: 20000
+    max_logical_llm_calls: 5000000
+    max_tokens: 82240000000
+    max_network_attempts: 25000000
+  nested: *fake_budget
+  holdout: *fake_budget
+  curve: *fake_budget
+  exp3: *fake_budget
+stage_limits: {}

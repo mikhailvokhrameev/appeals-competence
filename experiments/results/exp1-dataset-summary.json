@@ -1,0 +1,47 @@
+{
+  "split": "exp1",
+  "total": {
+    "n": 380,
+    "class_cb": 280,
+    "class_not_cb": 100,
+    "bank_topic": 175,
+    "other_topics": 205,
+    "class_cb_bank_topic": 142,
+    "class_not_cb_bank_topic": 33,
+    "groups": 377,
+    "median_chars": 447.5,
+    "p95_chars": 1506
+  },
+  "dev": {
+    "n": 191,
+    "class_cb": 140,
+    "class_not_cb": 51,
+    "bank_topic": 88,
+    "other_topics": 103,
+    "class_cb_bank_topic": 71,
+    "class_not_cb_bank_topic": 17,
+    "groups": 189,
+    "median_chars": 465.0,
+    "p95_chars": 1504
+  },
+  "holdout": {
+    "n": 189,
+    "class_cb": 140,
+    "class_not_cb": 49,
+    "bank_topic": 87,
+    "other_topics": 102,
+    "class_cb_bank_topic": 71,
+    "class_not_cb_bank_topic": 16,
+    "groups": 188,
+    "median_chars": 401.0,
+    "p95_chars": 1577
+  },
+  "group_statistics": {
+    "n_groups": 377,
+    "max_group_size": 3,
+    "multi_groups": 2,
+    "conflicting_groups": 0
+  },
+  "near_duplicate_similarity_threshold": 0.9,
+  "p95_method": "inverted_cdf"
+}

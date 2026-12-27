@@ -1,0 +1,16 @@
+# Dev-only learning curve; real execution requires separate author admission.
+name: exp2
+split_name: exp1
+data:
+  labeled: [labeled-appeals.xlsx]
+  rule: label_rule.yaml
+split:
+  holdout_n_splits: 2
+  n_folds: 5
+  n_repeats: 1
+  seed: 20261022
+beta: 0.5
+methods: [all_cb, tfidf_lr, encoder_lr]
+protocol: experiments/configs/protocol.yaml
+protocol_version: 2026-12-06.grouped-votes.2
+execution_admitted: false

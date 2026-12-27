@@ -1,0 +1,20 @@
+# Проверка контура на синтетике: оба этапа проходят, числа — не результаты (не коммитить).
+name: smoke
+data:
+  dir: data/synthetic-sample   # от корня репозитория; без dir — APPEALS_DATA_DIR
+  labeled: [labeled.jsonl]
+  rule: label_rule.yaml
+  unlabeled: unlabeled.jsonl
+split:
+  holdout_n_splits: 2
+  n_folds: 3
+  n_repeats: 2
+  seed: 20261022
+  near_dup_threshold: 0.9
+beta: 0.5
+bootstrap:
+  n_boot: 500
+methods:
+  - method: all_cb
+hypotheses:
+  - "Тривиальный метод «всё — ЦБ» даёт полноту 1 и точность, равную доле «ЦБ»; контур проходит dev и отложенную выборку."

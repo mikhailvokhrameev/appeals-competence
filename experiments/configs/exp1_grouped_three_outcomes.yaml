@@ -1,0 +1,7 @@
+version: exp1-grouped-three-outcomes-1
+max_policy_optimizations: 18
+methods: [tfidf_lr, encoder_lr, llm_zero, llm_few, cascade, hybrid]
+scenarios:
+  - {x: 0.90, y_max: 0.10, basis: "Исследовательская пара для анализа чувствительности"}
+  - {x: 0.95, y_max: 0.05, basis: "Исследовательская пара для анализа чувствительности"}
+  - {x: 0.99, y_max: 0.01, basis: "Исследовательская пара для анализа чувствительности"}

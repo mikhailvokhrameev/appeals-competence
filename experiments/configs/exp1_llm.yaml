@@ -1,0 +1,37 @@
+# Эксп. 1: LLM-методы и гибрид. Данные и разбиение — как в exp1_base (выгрузки в APPEALS_DATA_DIR, вне git).
+# Дымовой прогон этого же конфига: --data synthetic --fake --out <каталог> (числа — не результаты).
+# LLM — адрес и имя модели из .env; промпты по умолчанию — experiments/prompts/classify_v1.md (и verify_v1.md).
+name: exp1_llm
+data:
+  labeled: [labeled-appeals.xlsx]   # без dir: каталог — APPEALS_DATA_DIR
+  rule: label_rule.yaml
+split:                                # docs/decisions/0002-split.md
+  holdout_n_splits: 2
+  n_folds: 5
+  n_repeats: 1
+  seed: 20261022
+beta: 0.5                             # docs/decisions/0003-beta-and-thresholds.md
+methods:
+  - method: llm_zero
+  - method: llm_verify
+    scoring_mode: votes
+    n_runs: 3
+    temperature: 0.7
+  - method: llm_few
+    k_shot: 4
+  - method: cascade
+    n_runs: 3
+  - method: hybrid                    # docs/methods/hybrid.md
+    cheap: {method: encoder_lr}
+    llm: {method: llm_few, k_shot: 4}
+# Общий holdout: парные групповые интервалы и перестановочный тест с поправкой Холма.
+hypotheses:
+  - "Различается ли F₀․₅ у пары llm_few и llm_zero?"
+  - "Различается ли F₀․₅ у пары cascade и первый этап на всех?"
+  - "Различается ли F₀․₅ у пары cascade и проверка на всех?"
+  - "Различается ли F₀․₅ у пары hybrid и encoder_lr?"
+  - "Различается ли F₀․₅ у пары hybrid и llm_few?"
+protocol: experiments/configs/protocol.yaml
+protocol_version: 2026-12-06.grouped-votes.2
+execution_admitted: false
+selection_space: protocol.methods
