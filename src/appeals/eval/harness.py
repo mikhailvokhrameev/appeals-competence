@@ -887,7 +887,7 @@ def _locked_message(method: str, locks: list[dict]) -> str:
             else "прошлый прогон, возможно, оборвался до записи агрегатов")
     return (f"отложенная выборка для метода {method} на этом разбиении и данных уже оценивалась "
             f"({which}, замок {lock['config_hash'][:12]}…, статус {lock['status']}: {hint}); "
-            "повтор — только с --force и записью в docs/journal")
+            "повтор — только с --force и записью причины в журнале экспериментов")
 
 
 def set_lock_status(lock_dir: Path, digest: str, status: str) -> None:

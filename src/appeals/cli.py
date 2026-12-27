@@ -845,7 +845,7 @@ def _run_config(args, cfg, settings, synthetic, results_dir, *, probe_context=No
             _fail(f"dev не завершён для {len(failed)} из {len(names)} методов: {', '.join(failed)}")
     if args.force and args.stage == "holdout":
         print(f"--force: повторная оценка отложенной выборки записана в {settings.data_dir / 'locks' / 'overrides.log'}; "
-              "зафиксируйте это и причину в docs/journal")
+              "укажите причину повтора в журнале экспериментов")
 
 
 def _run_grouped_smoke(args, cfg, settings, synthetic, results_dir, names):
@@ -1289,8 +1289,8 @@ def main(argv: list[str] | None = None) -> int:
     p_figures = sub.add_parser('figures', help='PNG 300 dpi и таблицы из агрегатов сравнения')
     p_figures.add_argument('experiment')
     p_figures.add_argument('--results-dir', default=str(RESULTS_DIR))
-    p_figures.add_argument('--out', default=str(REPO_ROOT / 'docs/figures'))
-    p_figures.add_argument('--tables-out', default=str(REPO_ROOT / 'docs/chapter1/generated'))
+    p_figures.add_argument('--out', default=str(REPO_ROOT / 'build/generated'))
+    p_figures.add_argument('--tables-out', default=str(REPO_ROOT / 'build/generated'))
     p_check = sub.add_parser("check-data", help="проверить выгрузки и вывести агрегаты (ничего не пишет)")
     p_check.add_argument("config", help="YAML-конфиг эксперимента")
     p_check.add_argument("--data", choices=["synthetic"], help="synthetic: данные из data/synthetic-sample")

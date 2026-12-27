@@ -67,7 +67,6 @@ uv run --no-sync python scripts/prepare_onejev_dev.py --admitted-dev \
 контрольную сумму скоров dev, исходный код клиента и отпечаток
 разбиения с параметрами модели и свидетельствами выполнения. Этот файл
 и журналы остаются внутри защищённого контура.
-[Запись контрольного прогона](../journal/issue73-onejev-profile.md).
 
 ## Бюджет
 
@@ -91,4 +90,4 @@ llama.cpp для префилла общего
 
 [Интерфейс очистки слота llama.cpp](https://github.com/ggml-org/llama.cpp/blob/b13467/tools/server/README.md#post-slotsid_slotactionerase-erase-the-prompt-cache-of-the-specified-slot).
 
-Дополнительный проход завершён. [Журнал №76](../journal/issue76-onejev-holdout.md) описывает проверку происхождения и согласованный агрегат.
+Результаты дополнительного прохода включены в [групповой агрегат](../../experiments/results/exp1-grouped-holdout.json).

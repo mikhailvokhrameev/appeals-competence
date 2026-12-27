@@ -173,7 +173,7 @@ def test_cli_holdout_twice_needs_force(env, capsys):
     with pytest.raises(SystemExit):
         _run("holdout", results)
     assert _run("holdout", results, "--force") == 0
-    assert "docs/journal" in capsys.readouterr().out
+    assert "журнале экспериментов" in capsys.readouterr().out
     assert (data / "locks" / "overrides.log").exists()
 
 

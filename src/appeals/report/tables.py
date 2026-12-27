@@ -12,7 +12,7 @@ def _cell(value):
 
 
 def build_tables(experiment: str, *, results_root=REPO_ROOT / 'experiments/results',
-                 out=REPO_ROOT / 'docs/chapter1/generated', report_config=None) -> list[Path]:
+                 out=REPO_ROOT / 'build/generated', report_config=None) -> list[Path]:
     data, config, synthetic = load_report(experiment, results_root, report_config)
     number = config['tables']['metrics']
     lines = [f'Таблица {number} — Качество методов (оценка / границы 95 % ДИ)', '',

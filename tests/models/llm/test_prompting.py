@@ -30,9 +30,20 @@ def test_few_shot_odd_k_extra_to_class_1_and_seeded(sample_df):
     assert a.frozen_state()["examples_sha"] == b.frozen_state()["examples_sha"]
 
 
-def test_few_shot_takes_what_exists_when_class_is_short():
-    m = LLMPrompt(FakeLLM(), PROMPT, k_shot=4).fit(["а", "б", "в"], np.array([1, 1, 0]), None)
-    assert sorted(lbl for _, lbl in m.examples) == [0, 1, 1]
+def test_few_shot_does_not_shrink():
+    model = LLMPrompt(FakeLLM(), PROMPT, k_shot=8)
+    texts = [f"Синтетический пример {i}" for i in range(8)]
+    labels = np.array([0] * 4 + [1] * 4)
+    with pytest.raises(ValueError, match="k_shot=8"):
+        model.fit(texts[:-1], labels[:-1], None)
+    assert model.examples == []
+
+    model.fit(texts, labels, None)
+    assert sorted(label for _, label in model.examples) == labels.tolist()
+    previous = model.examples.copy()
+    with pytest.raises(ValueError, match="k_shot=8"):
+        model.fit(texts[:-1], labels[:-1], None)
+    assert model.examples == previous
 
 
 def test_examples_go_to_system_message_text_to_user():

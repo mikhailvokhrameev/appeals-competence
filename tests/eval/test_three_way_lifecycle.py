@@ -1,5 +1,6 @@
 """Synthetic final-run integration, stage routing, immutable reservation linkage."""
 import json
+from pathlib import Path
 import numpy as np
 import pytest
 from appeals.eval import harness
@@ -238,3 +239,130 @@ def test_direct_refinalize_cannot_discard_bound_research_context(sample_df,sampl
     with pytest.raises(harness.HarnessError,match='context|bind_three_way'):
         harness.finalize_dev(spec,dev,sample_df,sample_split,settings,.5,n_boot=5,
                              three_way_scenarios=SCENARIOS)
+
+
+@pytest.mark.parametrize("legacy_batch", [False, True])
+def test_old_dev_copy_cannot_open_holdout_after_policy_publication(legacy_batch, sample_df, sample_split, settings, tmp_path):
+    from copy import deepcopy
+
+    spec = {"method": "tfidf_lr"}
+    dev = harness.run_dev(spec, sample_df, sample_split, settings, n_boot=5)
+    stale = deepcopy(dev)
+    locks = tmp_path / "locks"
+    harness.bind_three_way_policies(spec, dev, sample_df, sample_split, settings, SCENARIOS, lock_dir=locks)
+    if legacy_batch:
+        next((settings.data_dir / "frozen").glob("policies-*/sources.json")).unlink()
+    with pytest.raises(harness.HarnessError, match="superseded"):
+        harness.prepare_holdout(spec, stale, sample_df, sample_split, settings, locks, n_boot=5)
+    assert not locks.exists()
+    if legacy_batch:
+        updated = [dict(SCENARIOS[0], basis="updated synthetic scenario")]
+        harness.bind_three_way_policies(spec, dev, sample_df, sample_split, settings, updated, lock_dir=locks)
+        result = harness.run_holdout(spec, dev, sample_df, sample_split, settings, locks, n_boot=5)
+        assert result.three_way_artifact.protocol_hash == dev.final_state["protocol_hash"]
+
+
+def test_reservation_blocks_binding_after_open_marker_failure(sample_df, sample_split, settings, tmp_path, monkeypatch):
+    spec = {"method": "tfidf_lr"}
+    dev = harness.run_dev(spec, sample_df, sample_split, settings, n_boot=5)
+    locks = tmp_path / "locks"
+    writer = harness.atomic_json
+
+    def fail_marker(path, content):
+        if path.name == "holdout-opened.json":
+            raise OSError("marker failure")
+        writer(path, content)
+
+    monkeypatch.setattr(harness, "atomic_json", fail_marker)
+    with pytest.raises(OSError, match="marker failure"):
+        harness.prepare_holdout(spec, dev, sample_df, sample_split, settings, locks, n_boot=5)
+    assert next(locks.rglob("access.jsonl")).stat().st_size
+    monkeypatch.setattr(harness, "_fit_policy_inputs", lambda *args: pytest.fail("optimization after reservation"))
+    with pytest.raises(harness.HoldoutLockedError, match="reservation"):
+        harness.bind_three_way_policies(spec, dev, sample_df, sample_split, settings, SCENARIOS, lock_dir=locks)
+
+
+@pytest.fixture
+def legacy_policy_chain(sample_df, sample_split, settings, tmp_path):
+    from copy import deepcopy
+
+    spec = {"method": "tfidf_lr"}
+    dev = harness.run_dev(spec, sample_df, sample_split, settings, n_boot=5)
+    snapshots = [deepcopy(dev)]
+    locks = tmp_path / "locks"
+    for basis in ("synthetic policy B", "synthetic policy C"):
+        scenarios = [dict(SCENARIOS[0], basis=basis)]
+        harness.bind_three_way_policies(spec, dev, sample_df, sample_split, settings, scenarios, lock_dir=locks)
+        snapshots.append(deepcopy(dev))
+    batches = [Path(item.final_state["directory"]).parent for item in snapshots[1:]]
+    index = {batch.name: json.loads((batch / "sources.json").read_text()) for batch in batches}
+    return spec, snapshots, batches, index, locks
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_legacy_policy_chain_accepts_only_verified_terminal_snapshot(
+    legacy_policy_chain, sample_df, sample_split, settings, mixed,
+):
+    spec, snapshots, batches, index, locks = legacy_policy_chain
+    root = settings.data_dir / "frozen"
+    for batch in batches[:1] if mixed else batches:
+        (batch / "sources.json").unlink()
+    if mixed:
+        del index[batches[1].name]
+    harness.atomic_json(root / "legacy-policy-sources.json", index)
+    for stale in snapshots[:-1]:
+        with pytest.raises(harness.HarnessError, match="superseded"):
+            harness.prepare_holdout(spec, stale, sample_df, sample_split, settings, locks, n_boot=5)
+        assert not locks.exists()
+    terminal = snapshots[-1]
+    result = harness.run_holdout(spec, terminal, sample_df, sample_split, settings, locks, n_boot=5)
+    assert result.three_way_artifact.protocol_hash == terminal.final_state["protocol_hash"]
+    with pytest.raises(harness.HoldoutLockedError):
+        harness.run_holdout(spec, terminal, sample_df, sample_split, settings, locks, n_boot=5)
+
+
+@pytest.mark.parametrize("damage", ["missing", "fork", "cycle", "manifest", "seal", "absent",
+                                           "wrong_order", "duplicate_key", "modern_source", "modern_manifest"])
+def test_invalid_legacy_policy_lineage_fails_closed(
+    legacy_policy_chain, sample_df, sample_split, settings, monkeypatch, damage,
+):
+    spec, snapshots, batches, index, locks = legacy_policy_chain
+    root = settings.data_dir / "frozen"
+    modern = damage.startswith("modern_")
+    for batch in batches[:1] if modern else batches:
+        (batch / "sources.json").unlink()
+    a, b, c = [item.final_state["protocol_hash"] for item in snapshots]
+    if damage == "missing":
+        del index[batches[1].name]
+    elif damage == "fork":
+        index[batches[1].name] = {a: c}
+    elif damage == "cycle":
+        index[batches[0].name] = {c: b}
+    elif damage == "manifest":
+        index[batches[0].name] = {a: c}
+    elif damage == "seal":
+        path = Path(snapshots[1].final_state["directory"]) / "protocol.json"
+        seal = json.loads(path.read_text())
+        seal["config"]["scenarios"] = []
+        harness.atomic_json(path, seal)
+    elif damage == "wrong_order":
+        index[batches[0].name] = {c: b}
+        index[batches[1].name] = {a: c}
+    elif modern:
+        del index[batches[1].name]
+        if damage == "modern_source":
+            harness.atomic_json(batches[1] / "sources.json", {"0" * 64: c})
+        else:
+            (batches[1] / "manifest.json").unlink()
+    recovery = root / "legacy-policy-sources.json"
+    if damage == "duplicate_key":
+        raw = json.dumps(index)
+        recovery.write_text('{' + json.dumps(batches[0].name) + ': {}, ' + raw[1:])
+    elif damage != "absent":
+        harness.atomic_json(recovery, index)
+    monkeypatch.setattr(harness, "_fit_policy_inputs", lambda *args: pytest.fail("unexpected optimization"))
+    message = "superseded" if damage == "absent" else "legacy policy lineage"
+    with pytest.raises(harness.HarnessError, match=message):
+        terminal = snapshots[1] if modern or damage == "wrong_order" else snapshots[-1]
+        harness.prepare_holdout(spec, terminal, sample_df, sample_split, settings, locks, n_boot=5)
+    assert not locks.exists()

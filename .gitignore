@@ -1,41 +1,51 @@
-.superpowers/
-docs/superpowers/
-docs/nir/
-docs/references/
+# Local configuration
 .env
-data/*
-!data/synthetic-sample/
-build/
-.cache/
-*.parquet
-.DS_Store
-experiments/runs/
+.env.*
+!.env.example
+
+# Python and editor artifacts
 .venv/
 __pycache__/
 *.egg-info/
 .pytest_cache/
-experiments/results/smoke/
+.mypy_cache/
+.cache/
+.DS_Store
+
+# Data and generated outputs
+/data/*
+!/data/synthetic-sample/
+/data/synthetic-sample/*
+!/data/synthetic-sample/README.md
+!/data/synthetic-sample/label_rule.xlsx-example.yaml
+!/data/synthetic-sample/label_rule.yaml
+!/data/synthetic-sample/labeled.jsonl
+!/data/synthetic-sample/unlabeled.jsonl
+*.parquet
+/build/
+/experiments/runs/
+/experiments/results/smoke/
 **/_state/
-.agents/
-*.md
 
-# Technical documentation reviewed for publication
-!docs/README.md
-!docs/data.md
-!docs/experiment-inventory.md
-!docs/refs.md
-!docs/server-preparation.md
-!docs/chapter1/*.md
-!docs/decisions/*.md
-!docs/journal/*.md
-!docs/methods/*.md
-!docs/report/*.md
-!docs/sources/*.md
-!docs/tz/*.md
-
-# Local admission materials and form details
-/docs/journal/exp1-admission.md
-/docs/report/front-matter.md
+# Local academic materials and working notes
+/.agents/
+/.superpowers/
+/.scratch/
+/docs/superpowers/
+/docs/nir/
+/docs/vkr/
+/docs/chapter1/
+/docs/report/
+/docs/tz/
+/docs/sources/
+/docs/references/
+/docs/refs.md
+/docs/journal/
+/docs/figures/
+/scripts/build_nir_docx.py
+/scripts/check_chapter.py
+/scripts/render_nir_*.py
+/tests/test_check_chapter.py
+/tests/test_render_nir_results.py
 **/private/
 **/drafts/
-.scratch/
