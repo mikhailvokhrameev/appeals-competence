@@ -1231,6 +1231,9 @@ def main(argv: list[str] | None = None) -> int:
     baselines = sub.add_parser("nested-baselines-smoke", help="синтетическая вложенная оценка базовых процедур")
     baselines.add_argument("config", type=Path)
     baselines.add_argument("--out", required=True, type=Path)
+    llm_nested = sub.add_parser("nested-llm-smoke", help="синтетическая вложенная оценка самостоятельных LLM")
+    llm_nested.add_argument("config", type=Path)
+    llm_nested.add_argument("--out", required=True, type=Path)
     onejev_nested = sub.add_parser("nested-onejev-smoke", help="синтетическая вложенная оценка OneJev")
     onejev_nested.add_argument("config", type=Path)
     onejev_nested.add_argument("--out", required=True, type=Path)
@@ -1329,6 +1332,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ошибка: {error}", file=sys.stderr)
             return 2
         print("Синтетическая вложенная оценка базовых процедур завершена")
+        return 0
+    if args.command == "nested-llm-smoke":
+        from appeals.experiments.nested_llm import execute
+
+        try:
+            _check_synthetic_output(args.out)
+            execute(REPO_ROOT, args.config, args.out, SYNTHETIC_DATA)
+        except (BudgetError, ConfigError, ValueError, OSError, yaml.YAMLError) as error:
+            print(f"ошибка: {error}", file=sys.stderr)
+            return 2
+        print("Синтетическая вложенная оценка самостоятельных LLM завершена")
         return 0
     if args.command == "nested-onejev-smoke":
         from appeals.experiments.nested_onejev import execute

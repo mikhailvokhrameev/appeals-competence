@@ -26,6 +26,9 @@ __pycache__/
 /experiments/runs/
 /experiments/results/smoke/
 **/_state/
+**/nested-plan.json
+**/llm/selections.json
+**/llm/outer.json
 
 # Local academic materials and working notes
 /.agents/

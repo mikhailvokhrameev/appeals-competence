@@ -66,19 +66,24 @@ def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_a
     folds, groups = _folds(df, profile)
     split = {"groups": groups, "folds": folds}
     llm = profile["llm"]
-    few_shot = {}
-    for variant in profile["procedures"]["llm_few"]:
-        prompt, strategy = variant.split("_")
-        version = {"original": 1, "revised": 2}[prompt]
-        spec = {
-            "method": "llm_few", "prompt": f"experiments/prompts/classify_v{version}.md",
-            "k_shot": 2 * llm["examples_per_class"], "example_selection": strategy,
-            "seed": profile["example_selection"]["seed"], "scoring_mode": "votes",
-            "n_runs": llm["votes"], "temperature": llm["temperature"], "max_tokens": llm["max_tokens"],
-        }
-        if strategy == "nearest":
-            spec["embedder_artifact"] = "fake"
-        few_shot[variant] = resolve_spec(spec)
+    llm_candidates: dict[str, dict[str, dict]] = {}
+    for method in ("llm_zero", "llm_few", "llm_verify"):
+        candidates = llm_candidates[method] = {}
+        for variant in profile["procedures"][method]:
+            prompt, _, strategy = variant.partition("_")
+            version = {"original": 1, "revised": 2}[prompt]
+            prefix = "verify_nested" if method == "llm_verify" else "classify"
+            spec = {
+                "method": method, "prompt": f"experiments/prompts/{prefix}_v{version}.md",
+                "scoring_mode": "votes", "n_runs": llm["votes"],
+                "temperature": llm["temperature"], "max_tokens": llm["max_tokens"],
+            }
+            if strategy:
+                spec.update(k_shot=2 * llm["examples_per_class"], example_selection=strategy,
+                            seed=profile["example_selection"]["seed"])
+            if strategy == "nearest":
+                spec["embedder_artifact"] = "fake"
+            candidates[variant] = resolve_spec(spec)
     question_versions = [f"{question}-v1" for question in profile["procedures"]["onejev"]]
     order_sets = [[order] for order in profile["onejev_orders"]]
     if include_onejev_average:
@@ -112,7 +117,9 @@ def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_a
                 for method in ("tfidf_lr", "encoder_lr")
             },
         },
-        "few_shot_candidates": few_shot,
+        # Preserve the original plan key for consumers of the few-shot grid.
+        "few_shot_candidates": llm_candidates["llm_few"],
+        "llm_candidates": llm_candidates,
         "onejev_candidates": onejev_candidates,
         "onejev_definitions": onejev_definitions,
         "include_onejev_average": include_onejev_average,

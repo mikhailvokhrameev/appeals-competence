@@ -37,7 +37,7 @@ def choose_trial(trials: list[Trial], *, same_token_accounting: bool = False) ->
     return tied[0]
 
 
-def _threshold(labels: np.ndarray, scores: np.ndarray) -> tuple[float, Fraction]:
+def select_threshold(labels: np.ndarray, scores: np.ndarray) -> tuple[float, Fraction]:
     thresholds, kept, tp = threshold_counts(labels, scores)
     positives = int(labels.sum())
     # F0.5 = 5 TP / (4 predicted positives + actual positives).
@@ -62,7 +62,7 @@ def _trial(spec: dict, train: pd.DataFrame, inner: list[list[str]], settings: Se
         oof.append(_scores(model, train.loc[ids, "text"].tolist()))
         cost.add(model.cost)
     ids = [appeal_id for part in inner for appeal_id in part]
-    threshold, fbeta = _threshold(train.loc[ids, "label"].to_numpy(), np.concatenate(oof))
+    threshold, fbeta = select_threshold(train.loc[ids, "label"].to_numpy(), np.concatenate(oof))
     return Trial(spec, threshold, fbeta, cost)
 
 
