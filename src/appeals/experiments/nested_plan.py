@@ -1,0 +1,93 @@
+"""Детерминированная подготовка вложенной CV без вызовов моделей."""
+
+import hashlib
+import json
+import platform
+from importlib.metadata import distributions
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import yaml
+
+from appeals.data.groups import near_duplicate_groups
+from appeals.data.load import data_hash, load_labeled
+from appeals.data.labels import LabelRule
+from appeals.data.split import grouped_inputs
+from appeals.experiments.nested_cv import build_nested_folds
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _folds(df, profile: dict) -> tuple[list[dict], dict[str, int]]:
+    groups = near_duplicate_groups(df.text.tolist(), threshold=profile["grouping"]["threshold"])
+    ids, gid, _, _ = grouped_inputs(df, groups)
+    cv = profile["cv"]
+    limits = profile["limits"]
+    outer_count = cv["repeats"] * cv["outer"]
+    if outer_count > limits["max_outer_folds"] or outer_count * cv["inner"] > limits["max_inner_folds"]:
+        raise ValueError("превышен лимит фолдов")
+
+    if (cv["repeats"], cv["outer"], cv["inner"]) != (3, 5, 5):
+        raise ValueError("профиль требует три повтора схемы 5 × 5")
+    ordered = df.assign(id=ids, group=[gid[i] for i in ids]).sort_values("id")
+    k = 2 * profile["llm"]["examples_per_class"]
+    graph = build_nested_folds(ordered, seed=cv["seed"], k_values=(k,))
+    folds: list[dict] = []
+    for fold in graph:
+        train = ordered.iloc[fold["train_idx"]]
+        folds.append({
+            "repeat": fold["repeat"],
+            "fold": fold["fold"],
+            "test": ordered.iloc[fold["val_idx"]].id.tolist(),
+            "inner": [train.iloc[val].id.tolist() for _, val in fold["inner_folds"]],
+        })
+    return folds, gid
+
+
+def prepare(root: Path, config: Path, out: Path, data: dict) -> None:
+    raw = config.read_bytes()
+    profile = yaml.safe_load(raw)
+    if not isinstance(profile, dict) or profile.get("mode") != "synthetic":
+        raise ValueError("защищённый профиль требует отдельного допуска автора")
+    reference = root / "experiments/configs/nested_v1.yaml"
+    if raw != reference.read_bytes() or profile.get("execution_admitted") is not False:
+        raise ValueError("несовместимый профиль nested_v1")
+    if len(profile["procedures"]) != 9 or profile["limits"]["max_model_calls"] != 0:
+        raise ValueError("некорректный состав синтетического плана")
+
+    base = root / data["dir"]
+    rule = base / data["rule"]
+    df = load_labeled([base / name for name in data["labeled"]], LabelRule.from_yaml(rule))
+    folds, groups = _folds(df, profile)
+    split = {"groups": groups, "folds": folds}
+    sources = sorted((root / "src/appeals").rglob("*.py"))
+    plan = {
+        "kind": "synthetic_plan",
+        "procedures": profile["procedures"],
+        **split,
+        "split_hash": hashlib.sha256(json.dumps(split, sort_keys=True).encode()).hexdigest(),
+        "data_hash": data_hash(df),
+        "rule_hash": _digest(rule),
+        "config_hash": hashlib.sha256(raw).hexdigest(),
+        "artifacts": profile["artifacts"],
+        "instructions": {p.name: _digest(p) for p in (root / "experiments/prompts").glob("*_v1.md")},
+        "source": {str(p.relative_to(root)): _digest(p) for p in sources},
+        "lock": _digest(root / "uv.lock"),
+        "python": platform.python_version(),
+        "dependencies": {d.name: d.version for d in distributions()},
+    }
+    content = json.dumps(plan, sort_keys=True, ensure_ascii=False).encode()
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / "nested-plan.json"
+    tmp = NamedTemporaryFile(dir=out, delete=False)
+    try:
+        with tmp:
+            tmp.write(content)
+        target.hardlink_to(tmp.name)
+    except FileExistsError:
+        if target.read_bytes() != content:
+            raise ValueError("несовместимый план, требуется новый каталог")
+    finally:
+        Path(tmp.name).unlink()

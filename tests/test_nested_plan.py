@@ -1,0 +1,32 @@
+import json
+from pathlib import Path
+
+from appeals.cli import main
+
+
+def test_nested_plan(tmp_path):
+    profile = Path("experiments/configs/nested_v1.yaml")
+    args = ["nested-plan", str(profile), "--out", str(tmp_path)]
+    assert main(args) == 0
+    path = tmp_path / "nested-plan.json"
+    original = path.read_bytes()
+    plan = json.loads(original)
+    assert len(plan["procedures"]) == 9
+    assert len(plan["folds"]) == 15
+    groups = plan["groups"]
+    for repeat in range(3):
+        folds = [f for f in plan["folds"] if f["repeat"] == repeat]
+        assert sorted(i for f in folds for i in f["test"]) == sorted(groups)
+        for fold in folds:
+            test = set(fold["test"])
+            assert len(fold["inner"]) == 5
+            assert sorted(i for part in fold["inner"] for i in part) == sorted(set(groups) - test)
+            for part in [fold["test"], *fold["inner"]]:
+                assert {groups[i] for i in part}.isdisjoint(groups[i] for i in set(groups) - set(part))
+    assert main([*args, "--data", "real"]) != 0
+    assert path.read_bytes() == original
+    assert main(args) == 0
+    assert path.read_bytes() == original
+    path.write_text("{}")
+    assert main(args) != 0
+    assert path.read_text() == "{}"

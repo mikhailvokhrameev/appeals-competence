@@ -11,15 +11,15 @@ from appeals.experiments.exp2 import GroupedSelectionProtocol
 from appeals.experiments.preflight import _validate_labels, build_inner_folds
 
 
-def build_nested_folds(dev: pd.DataFrame, *, seed: int) -> list[dict]:
+def build_nested_folds(dev: pd.DataFrame, *, seed: int, k_values: tuple[int, ...] = ()) -> list[dict]:
     if dev.attrs.get("stage", "dev") != "dev":
         raise ValueError("nested CV requires dev")
     graph = []
     for repeat in range(3):
-        outer = build_inner_folds(dev, inner_folds=5, seed=seed + repeat)
+        outer = build_inner_folds(dev, inner_folds=5, seed=seed + repeat, k_values=k_values)
         for fold, (train, val) in enumerate(outer):
             inner = build_inner_folds(dev.iloc[train], inner_folds=5,
-                                      seed=seed + 3 + repeat * 5 + fold)
+                                      seed=seed + 3 + repeat * 5 + fold, k_values=k_values)
             graph.append(dict(repeat=repeat, fold=fold, train_idx=train, val_idx=val,
                               inner_folds=inner))
     return graph

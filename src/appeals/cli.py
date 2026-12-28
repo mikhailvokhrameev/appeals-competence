@@ -1224,6 +1224,10 @@ def exp3_smoke(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="appeals.cli", description="Прогон эксперимента")
     sub = parser.add_subparsers(dest="command", required=True)
+    nested = sub.add_parser("nested-plan", help="Проверка профиля вложенной CV на синтетике")
+    nested.add_argument("config", type=Path)
+    nested.add_argument("--out", required=True, type=Path)
+    nested.add_argument("--data", choices=["synthetic", "real"], default="synthetic")
     p_onejev_compare = sub.add_parser('onejev-compare-smoke', help='синтетическое сравнение OneJev и LLM')
     p_onejev_compare.add_argument('--out', required=True, help='новый каталог результата')
     p_exp3 = sub.add_parser('exp3-smoke', help='полный сценарий эксперимента 3 на синтетике')
@@ -1295,6 +1299,19 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("config", help="YAML-конфиг эксперимента")
     p_check.add_argument("--data", choices=["synthetic"], help="synthetic: данные из data/synthetic-sample")
     args = parser.parse_args(argv)
+    if args.command == "nested-plan":
+        from appeals.experiments.nested_plan import prepare
+
+        try:
+            if args.data != "synthetic":
+                raise ValueError("защищённый запуск требует отдельного допуска автора")
+            _check_synthetic_output(args.out)
+            prepare(REPO_ROOT, args.config, args.out, SYNTHETIC_DATA)
+        except (ValueError, OSError, yaml.YAMLError) as error:
+            print(f"ошибка: {error}", file=sys.stderr)
+            return 2
+        print("Проверен синтетический план вложенной CV")
+        return 0
     if args.command == 'onejev-compare-smoke':
         from appeals.experiments.onejev_smoke import execute
         try:

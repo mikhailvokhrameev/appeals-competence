@@ -1,0 +1,45 @@
+version: onf-nested-v1
+mode: synthetic
+execution_admitted: false
+open_decisions:
+  - scenarios_and_empty_branches
+  - onejev_average
+  - dependent_inference
+  - multiple_unstable_pairs
+  - stage_limits_and_stop
+  - protected_artifacts_and_author_admission
+grouping: {algorithm: near_duplicate_groups, threshold: 0.9, strata: label_banks}
+cv: {repeats: 3, outer: 5, inner: 5, seed: 20261022}
+procedures:
+  all_cb: [always]
+  tfidf_lr: [uniform, balanced]
+  encoder_lr: [uniform, balanced]
+  llm_zero: [original, revised]
+  llm_few: [original_random, original_nearest, revised_random, revised_nearest]
+  llm_verify: [original, revised]
+  cascade: [original_original, original_revised, revised_original, revised_revised]
+  hybrid: [original_random, original_nearest, revised_random, revised_nearest]
+  onejev: [original, revised]
+lr_C: [0.01, 0.1, 1, 10, 100]
+hybrid_encoder: inner_selected
+onejev_orders: [cb_first, cb_last]
+llm: {votes: 3, temperature: 0.7, max_tokens: 64, examples_per_class: 2}
+example_selection: {seed: 20261023, replacement: false, similarity: cosine, tie: ascending_id}
+ties: [logical_calls, comparable_input_tokens, variant_order, ascending_thresholds]
+failure: {invalid_vote: missing_score, binary: incomplete, three_way: operator}
+statistics:
+  metric: mean_repeat_f0.5
+  pairs: all_36
+  bootstrap: {unit: group_all_repeats, confidence: 0.95, seed: 20261024, draws: 100}
+  inference: descriptive_only
+  mcnemar: disabled_dependent_observations
+scenarios:
+  - {min_keep_precision: 0.90, max_cb_among_cut: 0.10}
+  - {min_keep_precision: 0.95, max_cb_among_cut: 0.05}
+empty_branch: infeasible
+limits: {max_outer_folds: 15, max_inner_folds: 75, max_model_calls: 0}
+stop: [incompatible_artifacts, infeasible_fold, missing_examples, context_overflow, limit_exceeded]
+artifacts:
+  models: [FakeEmbedder, FakeLLM, synthetic_onejev]
+  instructions: {original: prompts_v1, revised: synthetic_placeholder_v1}
+  parser: parse_yes_no_legacy_smoke_only
