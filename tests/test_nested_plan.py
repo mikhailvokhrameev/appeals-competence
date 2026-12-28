@@ -13,6 +13,14 @@ def test_nested_plan(tmp_path):
     plan = json.loads(original)
     assert len(plan["procedures"]) == 9
     assert len(plan["folds"]) == 15
+    for name in ("original", "revised"):
+        random = plan["few_shot_candidates"][f"{name}_random"]
+        nearest = plan["few_shot_candidates"][f"{name}_nearest"]
+        assert random["k_shot"] == nearest["k_shot"] == 4
+        assert random["seed"] == nearest["seed"] == 20261023
+        assert random["prompt_sha"] == nearest["prompt_sha"]
+        assert random["example_selection"] == "random"
+        assert nearest["example_selection"] == "nearest"
     groups = plan["groups"]
     for repeat in range(3):
         folds = [f for f in plan["folds"] if f["repeat"] == repeat]

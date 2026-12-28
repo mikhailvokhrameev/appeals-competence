@@ -7,7 +7,7 @@ import pandas as pd
 from sklearn.model_selection import StratifiedGroupKFold
 from appeals.eval.routing import apply_routing, fit_routing
 from appeals.models.base import CostLog
-from appeals.experiments.execution import planned
+from appeals.experiments.execution import fit_metadata, planned
 
 
 class Hybrid:
@@ -48,7 +48,7 @@ class Hybrid:
                              if factory is not None else deepcopy(original))
                 op = 'lr_fit' if getattr(component, 'name', '') in {'encoder_lr', 'tfidf_lr'} else 'fit'
                 planned(prefix, op, len(train), component.fit, [texts[i] for i in train],
-                        labels[train], None)
+                        labels[train], fit_metadata(component, meta.iloc[train]))
                 # Per-row costs are required for exact lexicographic policy selection.
                 for i in val:
                     before = deepcopy(component.cost)
@@ -67,7 +67,7 @@ class Hybrid:
         self.oof_stage_scores = scores
         for stage, component in enumerate((self.cheap, self.llm)):
             op = 'lr_fit' if getattr(component, 'name', '') in {'encoder_lr', 'tfidf_lr'} else 'fit'
-            planned(f'{stage}/refit', op, len(texts), component.fit, texts, labels, None)
+            planned(f'{stage}/refit', op, len(texts), component.fit, texts, labels, fit_metadata(component, meta))
         return self
 
     def predict_proba(self, texts, meta, *, allow_missing=False):

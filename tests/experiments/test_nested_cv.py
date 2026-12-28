@@ -171,3 +171,43 @@ def test_nested_unequal_groups_cover_380_rows():
             assert set(dev.label.iloc[part]) == {0, 1}
         for (_, val), (_, second) in zip(fold["inner_folds"], other["inner_folds"], strict=True):
             np.testing.assert_array_equal(val, second)
+
+
+@pytest.mark.parametrize("method", ["llm_few", "hybrid"])
+def test_query_few_shot_never_renders_examples_from_validation_groups(settings, monkeypatch, method):
+    import re
+
+    from appeals.experiments.execution import active_operation
+    from appeals.models.llm.client import FakeLLM
+
+    dev = synthetic_dev().iloc[:40].copy()
+    dev["text"] = dev.id.map(lambda idx: f"синтетический текст [{idx}]")
+    folds = build_nested_folds(dev, seed=42)
+    groups = dict(zip(dev.id, dev.group, strict=True))
+    original = FakeLLM.complete
+    seen = set()
+
+    def check_examples(self, messages, **kwargs):
+        query, = re.findall(r"синтетический текст \[(\d+)\]", messages[1]["content"])
+        examples = re.findall(r"синтетический текст \[(\d+)\]", messages[0]["content"])
+        assert len(set(examples)) == 4
+        key = active_operation()["key"].split("/")
+        outer = folds[int(key[2])]
+        forbidden = set(dev.iloc[outer["val_idx"]].group) | {groups[query]}
+        if key[3].startswith("candidate-"):
+            _, inner_val = outer["inner_folds"][int(key[4].removeprefix("fold-"))]
+            forbidden.update(dev.iloc[outer["train_idx"]].iloc[inner_val].group)
+        assert {groups[item] for item in examples}.isdisjoint(forbidden)
+        assert sorted(int(item) % 2 for item in examples) == [0, 0, 1, 1]
+        seen.add(query)
+        return original(self, messages, **kwargs)
+
+    monkeypatch.setattr(FakeLLM, "complete", check_examples)
+    settings = replace(settings, fake_backends=True)
+    few = {"method": "llm_few", "k_shot": 4, "scoring_mode": "votes", "seed": 20261023}
+    specs = [{**few, "example_selection": strategy} for strategy in ("random", "nearest")]
+    if method == "hybrid":
+        specs = [{"method": "hybrid", "cheap": {"method": "encoder_lr"}, "llm": spec} for spec in specs]
+    rows = evaluate_nested(dev, folds=folds, candidates=specs, settings=settings, beta=.5)
+    assert len(rows) == 15
+    assert seen == set(dev.id)

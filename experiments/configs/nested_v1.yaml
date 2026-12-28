@@ -41,5 +41,5 @@ limits: {max_outer_folds: 15, max_inner_folds: 75, max_model_calls: 0}
 stop: [incompatible_artifacts, infeasible_fold, missing_examples, context_overflow, limit_exceeded]
 artifacts:
   models: [FakeEmbedder, FakeLLM, synthetic_onejev]
-  instructions: {original: prompts_v1, revised: synthetic_placeholder_v1}
+  instructions: {original: prompts_v1, revised: prompts_v2}
   parser: parse_yes_no_legacy_smoke_only

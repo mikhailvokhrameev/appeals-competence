@@ -40,13 +40,13 @@ def request_context(*, max_input_tokens, context_window, count_tokens, stage="re
         _context.reset(token)
 
 
-def check_request_context(messages, max_output):
-    from appeals.experiments.execution import charge_logical_request
-    charge_logical_request()
+def validate_request_size(messages, max_output, *, required=False):
     bound = _context.get()
     if bound is None:
+        if required:
+            raise BudgetError("verified context budget required for example selection")
         return
-    max_input, window, counter, stage, remaining = bound
+    max_input, window, counter, stage, _ = bound
     if (not callable(counter) or type(max_input) is not int or type(window) is not int
             or type(max_output) is not int or not 1 <= max_output <= 64):
         raise BudgetError(f"{stage}: missing verified context budget")
@@ -54,6 +54,16 @@ def check_request_context(messages, max_output):
     if type(size) is not int or size < 0 or size > max_input or size + max_output > window:
         raise BudgetError(f"{stage}: request exceeds context budget: input {size} (limit {max_input}), "
                           f"input + output {size} + {max_output} (limit {window})")
+
+
+def check_request_context(messages, max_output):
+    from appeals.experiments.execution import charge_logical_request
+    charge_logical_request()
+    validate_request_size(messages, max_output)
+    bound = _context.get()
+    if bound is None:
+        return
+    _, _, _, stage, remaining = bound
     if remaining[0] is not None:
         if remaining[0] <= 0:
             raise BudgetError(f"{stage}: logical requests {remaining[1] + 1} exceed limit {remaining[1]}")

@@ -14,6 +14,7 @@ from appeals.data.load import data_hash, load_labeled
 from appeals.data.labels import LabelRule
 from appeals.data.split import grouped_inputs
 from appeals.experiments.nested_cv import build_nested_folds
+from appeals.models.registry import resolve_spec
 
 
 def _digest(path: Path) -> str:
@@ -62,17 +63,33 @@ def prepare(root: Path, config: Path, out: Path, data: dict) -> None:
     df = load_labeled([base / name for name in data["labeled"]], LabelRule.from_yaml(rule))
     folds, groups = _folds(df, profile)
     split = {"groups": groups, "folds": folds}
+    llm = profile["llm"]
+    few_shot = {}
+    for variant in profile["procedures"]["llm_few"]:
+        prompt, strategy = variant.split("_")
+        version = {"original": 1, "revised": 2}[prompt]
+        spec = {
+            "method": "llm_few", "prompt": f"experiments/prompts/classify_v{version}.md",
+            "k_shot": 2 * llm["examples_per_class"], "example_selection": strategy,
+            "seed": profile["example_selection"]["seed"], "scoring_mode": "votes",
+            "n_runs": llm["votes"], "temperature": llm["temperature"], "max_tokens": llm["max_tokens"],
+        }
+        if strategy == "nearest":
+            spec["embedder_artifact"] = "fake"
+        few_shot[variant] = resolve_spec(spec)
     sources = sorted((root / "src/appeals").rglob("*.py"))
     plan = {
         "kind": "synthetic_plan",
         "procedures": profile["procedures"],
+        "few_shot_candidates": few_shot,
+        "example_selection": profile["example_selection"],
         **split,
         "split_hash": hashlib.sha256(json.dumps(split, sort_keys=True).encode()).hexdigest(),
         "data_hash": data_hash(df),
         "rule_hash": _digest(rule),
         "config_hash": hashlib.sha256(raw).hexdigest(),
         "artifacts": profile["artifacts"],
-        "instructions": {p.name: _digest(p) for p in (root / "experiments/prompts").glob("*_v1.md")},
+        "instructions": {p.name: _digest(p) for p in (root / "experiments/prompts").glob("*_v[12].md")},
         "source": {str(p.relative_to(root)): _digest(p) for p in sources},
         "lock": _digest(root / "uv.lock"),
         "python": platform.python_version(),

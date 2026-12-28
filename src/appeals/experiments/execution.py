@@ -118,12 +118,20 @@ def fit_operation(spec):
     return 'lr_fit' if spec['method'] in {'encoder_lr', 'tfidf_lr'} else 'fit'
 
 
+def fit_metadata(model, meta):
+    from appeals.models.hybrid import Hybrid
+    from appeals.models.llm.prompting import LLMPrompt
+
+    if isinstance(model, Hybrid):
+        return meta[[column for column in ("group", "id") if column in meta]]
+    if isinstance(model, LLMPrompt) and model.example_selection:
+        return meta[["id"]] if "id" in meta else None
+    return None
+
+
 def train_model(suffix, spec, settings, parts):
     from appeals.models import registry
     model = planned(suffix + '/build', 'build', 0, registry.build, spec, settings)
-    from appeals.models.hybrid import Hybrid
     texts, labels, meta = parts
-    # Группы нужны только для внутреннего разбиения гибрида.
-    groups = meta[["group"]] if isinstance(model, Hybrid) else None
-    planned(suffix, fit_operation(spec), len(texts), model.fit, texts, labels, groups)
+    planned(suffix, fit_operation(spec), len(texts), model.fit, texts, labels, fit_metadata(model, meta))
     return model

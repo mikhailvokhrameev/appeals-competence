@@ -351,3 +351,99 @@ def test_v1_prompts_preserved():
     for role, expected in hashes.items():
         model = LLMPrompt(FakeLLM(), PROMPT.with_name(f"{role}_v1.md"), scoring_mode="votes")
         assert model.frozen_state()["prompt_sha"] == expected
+
+
+def test_nearest_examples_use_cosine_and_break_ties_by_id():
+    import pandas as pd
+
+    vectors = {
+        "пример А": [1, 0], "пример Б": [5, 0], "пример В": [4, 10],
+        "пример Г": [1, 0], "пример Д": [0, 2], "пример Е": [0, 1],
+        "запрос первый": [1, 0], "запрос второй": [0, 1],
+    }
+
+    class Embedder:
+        def encode(self, texts):
+            return np.array([vectors[text] for text in texts])
+
+    fake = FakeLLM()
+    model = LLMPrompt(fake, PROMPT, k_shot=4, example_selection="nearest", embedder=Embedder())
+    model.fit(list(vectors)[:6], np.array([0, 0, 0, 1, 1, 1]),
+              pd.DataFrame({"id": ["3", "2", "1", "6", "5", "4"]}))
+    from appeals.experiments.budget import request_context
+    with request_context(max_input_tokens=512, context_window=576,
+                         count_tokens=lambda messages: sum(len(m["content"].split()) for m in messages)):
+        model.predict_proba(["запрос первый", "запрос второй"], None)
+    selected = [{text for text in list(vectors)[:6] if text in messages[0]["content"]}
+                for messages in fake.seen]
+    assert selected == [
+        {"пример А", "пример Б", "пример Г", "пример Е"},
+        {"пример Б", "пример В", "пример Д", "пример Е"},
+    ]
+
+
+@pytest.mark.parametrize("strategy", ["random", "nearest"])
+def test_query_selection_validates_full_context_and_class_counts(settings, strategy):
+    import pandas as pd
+
+    from appeals.experiments.budget import BudgetError, request_context
+
+    fake_settings = dataclasses.replace(settings, fake_backends=True)
+    spec = {"method": "llm_few", "example_selection": strategy, "k_shot": 4,
+            "scoring_mode": "votes", "seed": 20261023}
+    model = registry.build(registry.resolve_spec(spec), fake_settings)
+    texts = [f"пример [{i}]" for i in range(10)]
+    labels = np.repeat([0, 1], 5)
+    meta = pd.DataFrame({"id": range(10)})
+    with pytest.raises(ValueError, match="requires 2 examples of class 1"):
+        model.fit(texts[:6], labels[:6], meta.iloc[:6])
+    assert model.client.calls == 0
+
+    model.fit(texts, labels, meta)
+    with pytest.raises(BudgetError, match="verified context budget"):
+        model.score("запрос первый")
+    assert model.client.calls == 0
+
+    def count(messages):
+        system, user = messages
+        assert system["content"].count("пример [") == 4
+        assert "запрос первый" in user["content"]
+        return 95
+
+    with request_context(max_input_tokens=100, context_window=150, count_tokens=count):
+        with pytest.raises(BudgetError, match=r"95 \+ 64"):
+            model.score("запрос первый")
+    assert model.client.calls == 0
+
+    with pytest.raises(ValueError, match="requires 2 examples of class 1"):
+        model.fit(texts[:6], labels[:6], meta.iloc[:6])
+    with pytest.raises(ValueError, match="fit is required"):
+        model.score("запрос первый")
+    assert model.client.calls == 0
+
+
+def test_random_selection_is_reproducible_across_batch_and_training_order(settings):
+    import pandas as pd
+
+    from appeals.experiments.budget import request_context
+
+    spec = registry.resolve_spec({"method": "llm_few", "example_selection": "random",
+                                  "k_shot": 4, "seed": 20261023})
+    settings = dataclasses.replace(settings, fake_backends=True)
+    texts = [f"пример [{i}]" for i in range(10)]
+    labels = np.repeat([0, 1], 5)
+    meta = pd.DataFrame({"id": range(10)})
+    first = registry.build(spec, settings).fit(texts, labels, meta)
+    second = registry.build(spec, settings).fit(texts[::-1], labels[::-1], meta.iloc[::-1])
+    queries = ["запрос первый", "запрос второй"]
+    with request_context(max_input_tokens=1024, context_window=1088,
+                         count_tokens=lambda messages: sum(len(m["content"].split()) for m in messages)):
+        first.predict_proba(queries, None)
+        second.predict_proba(queries[::-1], None)
+    assert first.client.seen == second.client.seen[::-1]
+    assert first.frozen_state() == second.frozen_state()
+    for messages in first.client.seen:
+        content = messages[0]["content"]
+        assert sum(text in content for text in texts[:5]) == 2
+        assert sum(text in content for text in texts[5:]) == 2
+    assert first.client.seen[0][0] != first.client.seen[1][0]

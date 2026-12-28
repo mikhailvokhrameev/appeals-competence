@@ -39,7 +39,7 @@ STATUS_STARTED = "started"
 STATUS_WRITTEN = "results_written"
 STATUS_PREDICTIONS = "predictions_saved"
 # Ключи frozen_state, зависящие от обучающих данных (на всём dev — другие примеры, чем в фолде)
-FIT_DEPENDENT_KEYS = frozenset({"examples_sha", "routing_policy"})
+FIT_DEPENDENT_KEYS = frozenset({"examples_sha", "example_pool_sha", "routing_policy"})
 
 
 class HarnessError(RuntimeError):
@@ -307,7 +307,10 @@ def _private_identity(spec, settings):
     collect_files(registry.resolve_spec(spec))
     identity['external_files'] = external
     def has_encoder(obj):
-        return isinstance(obj, dict) and (obj.get("method") == "encoder_lr" or any(has_encoder(v) for v in obj.values()))
+        return isinstance(obj, dict) and (
+            obj.get("method") == "encoder_lr" or obj.get("example_selection") == "nearest"
+            or any(has_encoder(v) for v in obj.values())
+        )
     if has_encoder(spec) and not settings.fake_backends:
         identity["encoder"] = artifact_identity(Path(settings.embedder_path))
         from appeals.models.embeddings import Embedder
