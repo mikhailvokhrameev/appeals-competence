@@ -318,3 +318,36 @@ def test_votes_only_does_not_replace_explicit_real_mode():
 def test_votes_only_conflicting_mode_rejected():
     with pytest.raises(ValueError, match="votes_only"):
         LLMPrompt(FakeLLM(), PROMPT, votes_only=True, scoring_mode="label_logprobs")
+
+
+@pytest.mark.parametrize("role", ["classify", "verify"])
+@pytest.mark.parametrize(("context", "outside", "inside"), [
+    ("Банк прислал рекламу кредита. ", "Проверьте только законность рекламы.",
+     "Проверьте законность рекламы и соблюдение требований к расчёту полной стоимости кредита."),
+    ("Банк передал партнёру мои данные. ", "Проверьте только согласие на обработку персональных данных.",
+     "Проверьте соблюдение банковской тайны при передаче данных."),
+    ("Банк списал комиссию. ", "Взыщите с банка убытки по договору.",
+     "Проверьте соблюдение обязательных требований к раскрытию комиссии."),
+])
+def test_v2_request_and_label_direction(role, context, outside, inside):
+    fake = FakeLLM(script=["нет", "да"])
+    model = LLMPrompt(fake, PROMPT.with_name(f"{role}_v2.md"), scoring_mode="votes")
+    texts = [context + outside, context + inside]
+    assert model.predict_proba(texts, None).tolist() == [0, 1]
+    for messages, appeal in zip(fake.seen, texts, strict=True):
+        system, user = messages
+        assert system["role"] == "system" and user["role"] == "user"
+        assert user["content"].count(appeal) == 1
+        assert context not in system["content"]
+        assert "{examples}" not in system["content"]
+        assert "«нет»" in system["content"] and "«да»" in system["content"]
+
+
+def test_v1_prompts_preserved():
+    hashes = {
+        "classify": "e1c4461cc4389f15cf1ab343bbd479fa0cdc0f40627bb29453a2414e7de8dca8",
+        "verify": "a7631a70ff7bb836a2d7947a1b55e9ef33f3b65f9b7afc9e1fa2b4067eb5099f",
+    }
+    for role, expected in hashes.items():
+        model = LLMPrompt(FakeLLM(), PROMPT.with_name(f"{role}_v1.md"), scoring_mode="votes")
+        assert model.frozen_state()["prompt_sha"] == expected
