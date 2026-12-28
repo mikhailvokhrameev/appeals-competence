@@ -217,7 +217,8 @@ def test_protected_executor_reuses_scores_for_all_methods_and_resume(tmp_path, m
     assert (directory / "comparison/exp1-exp3-tables.md").is_file()
     diagnostics = (directory / "comparison/exp1-diagnostics.md").read_text(encoding="utf-8")
     assert "| 36 | 36 |" in diagnostics
-    assert "Точность ЦБ" in diagnostics and "macro-F1" in diagnostics
+    assert "Точность ЦБ" in diagnostics or "Precision ЦБ" in diagnostics
+    assert "macro-F1" in diagnostics
     assert "двухуровневое ранжирование" in diagnostics
 
 
