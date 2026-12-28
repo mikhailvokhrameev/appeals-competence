@@ -25,7 +25,7 @@ def _scores(scores, *, complete=True):
     a=np.asarray(scores,dtype=float)
     if a.ndim==1:
         a=a[:,None]
-    if a.ndim!=2 or not len(a) or a.shape[1] not in (1,2) or not np.isfinite(a[:,0]).all() or (complete and not np.isfinite(a).all()):
+    if a.ndim!=2 or not len(a) or a.shape[1] not in (1,2) or np.isinf(a[:,0]).any() or (complete and not np.isfinite(a).all()):
         raise ValueError('complete one- or two-stage scores required')
     return a
 
@@ -37,8 +37,9 @@ def apply_three_way(scores, policy):
     decisions=np.full(len(a),'review',dtype='<U6')
     for stage,(low,high) in enumerate(policy.boundaries):
         pending=decisions=='review'
-        if not np.isfinite(a[pending,stage]).all():
-            raise ValueError('incomplete second-stage scores for routed rows')
+        pending &= np.isfinite(a[:,stage])
+        if stage:
+            pending &= np.isfinite(a[:,0])
         decisions[pending & (a[:,stage]<low)]='cut'
         decisions[pending & (a[:,stage]>=high)]='keep'
     return decisions
@@ -181,20 +182,22 @@ def predict_frozen_three_way(model, texts, meta, policies, *, binary_scores):
         first=log.first_score.to_numpy(float)
         second=log.second_score.to_numpy(float).copy()
         binary_routed=np.isfinite(second)
+        if hasattr(model, "policy"):
+            binary_routed |= (first >= model.policy.low) & (first < model.policy.high)
         needed=np.zeros(len(texts),dtype=bool)
         for p in policies:
             if len(p.boundaries)!=2:
                 raise ValueError('inconsistent frozen stage counts')
             low,high=p.boundaries[0]
             needed |= (first>=low)&(first<high)
-        missing=np.flatnonzero(needed & ~np.isfinite(second))
+        missing=np.flatnonzero(needed & ~binary_routed)
         if len(missing):
             if hasattr(model,'stage_counts'):
                 model.stage_counts['llm']+=len(missing)
             from appeals.experiments.execution import planned
             values=np.asarray(planned("additional-second", "predict", len(missing), model.llm.predict_proba, [texts[i] for i in missing],
                 None),float)
-            if values.shape!=(len(missing),) or not np.isfinite(values).all():
+            if values.shape!=(len(missing),):
                 if hasattr(model,'stage_counts'):
                     model.stage_counts['llm_fallback']+=len(missing)
                 raise ValueError('incomplete second-stage responses')

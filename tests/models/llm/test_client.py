@@ -224,6 +224,7 @@ def test_supports_logprobs_raises_when_probe_fails(llm_settings, tmp_path):
 @pytest.mark.parametrize(
     "text,exp",
     [
+        ("Да или нет", None),
         ("Ответ: да", 1),
         ("да, относится", 1),
         ("**Да**", 1),
@@ -352,12 +353,13 @@ def test_truncated_answer_is_uncached_refusal(llm_settings, tmp_path):
 
 def test_retry_then_malformed_keeps_accounting(llm_settings, tmp_path):
     malformed = SimpleNamespace(choices=[], usage=SimpleNamespace(prompt_tokens=8, completion_tokens=2))
-    c = make(llm_settings, tmp_path, Transport(StatusError(500), malformed), backoff=2, sleep=lambda _: None)
+    c = make(llm_settings, tmp_path, Transport(StatusError(500), malformed, response()), backoff=2, sleep=lambda _: None)
     from appeals.models.llm.prompting import LLMPrompt
     m = LLMPrompt(c, "experiments/prompts/classify_v1.md", scoring_mode="votes")
     assert math.isnan(m.score("synthetic"))
-    assert m.cost.network_attempts == 2 and m.cost.retry_wait_seconds == 2
-    assert m.cost.failures == 1 and m.cost.tokens_in == 8 and m.cost.tokens_out == 2
+    assert m.cost.network_attempts == 4 and m.cost.retry_wait_seconds == 2
+    assert m.cost.failures == 1 and m.cost.tokens_in == 22 and m.cost.tokens_out == 4
+    assert m.vote_failures == {"no_response": 1}
 
 
 @pytest.mark.parametrize("terminal", [StatusError(401), ValueError("unexpected")])

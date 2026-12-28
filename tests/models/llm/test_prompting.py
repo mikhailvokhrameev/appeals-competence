@@ -118,7 +118,7 @@ def test_votes_ignore_unparsed_runs():
     assert math.isnan(p[0]) and math.isnan(p[1])
 
 
-def test_single_run_without_logprobs_votes_at_zero_temperature():
+def test_votes_without_logprobs_use_default_profile():
     seen = []
 
     class Spy(FakeLLM):
@@ -128,7 +128,7 @@ def test_single_run_without_logprobs_votes_at_zero_temperature():
 
     m = LLMPrompt(Spy(logprobs=False), PROMPT).fit([], np.array([]), None)
     assert m.predict_proba(["a"], None).tolist() == [1.0]
-    assert seen == [(0.0, 0, False)]
+    assert seen == [(0.7, run, False) for run in range(3)]
 
 
 def test_vote_runs_use_vote_temperature_and_distinct_runs():
@@ -139,8 +139,8 @@ def test_vote_runs_use_vote_temperature_and_distinct_runs():
             seen.append((temperature, run))
             return super().complete(messages, temperature=temperature, run=run, logprobs=logprobs, **kw)
 
-    LLMPrompt(Spy(), PROMPT, n_runs=2).fit([], np.array([]), None).predict_proba(["a"], None)
-    assert seen == [(VOTE_TEMPERATURE, 0), (VOTE_TEMPERATURE, 1)]
+    LLMPrompt(Spy(), PROMPT, scoring_mode="votes").fit([], np.array([]), None).predict_proba(["a"], None)
+    assert seen == [(VOTE_TEMPERATURE, run) for run in range(3)]
 
 
 def test_logprobs_reply_without_p_yes_falls_back_to_answer():
@@ -200,7 +200,7 @@ def test_frozen_state_keys_and_prompt_sha(tmp_path):
     assert set(state) == {"prompt_sha", "k_shot", "examples_sha", "n_runs", "scoring", "max_tokens",
                           "render_version", "parse_version", "logprobs_probe_status"}
     assert state["prompt_sha"] == hashlib.sha256(PROMPT.read_bytes()).hexdigest()
-    assert state["k_shot"] == 2 and state["n_runs"] == 1
+    assert state["k_shot"] == 2 and state["n_runs"] == 3
     assert len(state["examples_sha"]) == 64  # во frozen — только хэш примеров, не тексты
     assert LLMPrompt(FakeLLM(), PROMPT).frozen_state()["examples_sha"] is None
     other = tmp_path / "p.md"
@@ -251,7 +251,7 @@ def test_votes_only_skips_logprobs_probe():
         def supports_logprobs(self):
             raise AssertionError("проба не нужна")
 
-    fake = NoProbe(script=[["нет"]])
+    fake = NoProbe(script=[["нет"] * 3])
     m = LLMPrompt(fake, PROMPT, votes_only=True).fit([], np.array([]), None)
     assert m.predict_proba(["a"], None).tolist() == [0.0]
     assert m.frozen_state()["scoring"] == "votes"
@@ -273,8 +273,8 @@ def test_max_tokens_sent_and_frozen():
     m.predict_proba(["a"], None)
     assert spy.max_tokens == [4] and m.frozen_state()["max_tokens"] == 4
     votes = MaxTokensSpy(logprobs=False)
-    LLMPrompt(votes, PROMPT, n_runs=2).fit([], np.array([]), None).predict_proba(["a"], None)
-    assert votes.max_tokens == [16, 16]
+    LLMPrompt(votes, PROMPT, n_runs=3).fit([], np.array([]), None).predict_proba(["a"], None)
+    assert votes.max_tokens == [64, 64, 64]
 
 
 def test_render_version_frozen():
@@ -330,11 +330,11 @@ def test_votes_only_conflicting_mode_rejected():
      "Проверьте соблюдение обязательных требований к раскрытию комиссии."),
 ])
 def test_v2_request_and_label_direction(role, context, outside, inside):
-    fake = FakeLLM(script=["нет", "да"])
+    fake = FakeLLM(script=["нет"] * 3 + ["да"] * 3)
     model = LLMPrompt(fake, PROMPT.with_name(f"{role}_v2.md"), scoring_mode="votes")
     texts = [context + outside, context + inside]
     assert model.predict_proba(texts, None).tolist() == [0, 1]
-    for messages, appeal in zip(fake.seen, texts, strict=True):
+    for messages, appeal in zip(fake.seen, [text for text in texts for _ in range(3)], strict=True):
         system, user = messages
         assert system["role"] == "system" and user["role"] == "user"
         assert user["content"].count(appeal) == 1

@@ -1,6 +1,7 @@
 """Разведочная dev-оценка llm_zero на сохранённом разбиении exp1."""
 
 import argparse
+from collections import Counter
 import json
 import logging
 import math
@@ -25,7 +26,7 @@ from appeals.models.llm.client import LLMReply
 from appeals.models.llm.prompting import LLMPrompt
 
 from appeals.experiments.grouped import VOTES, MAX_OUTPUT_TOKENS
-TEMPERATURE = 0.7
+from appeals.models.llm.client import VOTE_TEMPERATURE as TEMPERATURE
 TIMEOUT_SECONDS = 30
 BETA = 0.5
 THRESHOLD = 0.5
@@ -114,7 +115,7 @@ class ExploratoryClient:
         complete = reason == "stop" and isinstance(content, str)
         self.record(attempt=attempt, status="response", complete=complete, usage=usage, seconds=elapsed)
         return LLMReply(content if complete else None, None, usage["prompt_tokens"] or 0,
-                        usage["completion_tokens"] or 0, failed=not complete, seconds=elapsed,
+                        usage["completion_tokens"] or 0, failed=not complete, finish_reason=reason, seconds=elapsed,
                         network_attempts=1)
 
 
@@ -165,7 +166,7 @@ def prepare_dev(args, output):
 def summarize(labels, scores, *, compute_ap=True):
     valid = np.isfinite(scores)
     y, p = labels[valid], scores[valid]
-    metrics = binary_metrics(y, p >= THRESHOLD, beta=BETA) if len(y) else None
+    metrics = binary_metrics(y, p >= THRESHOLD, beta=BETA) if valid.all() and len(y) else None
     if metrics:
         for section in (metrics, metrics["class_0"], metrics["class_1"]):
             for key, value in section.items():
@@ -176,7 +177,7 @@ def summarize(labels, scores, *, compute_ap=True):
         "rejected": int((~valid).sum()),
         "coverage": float(valid.mean()),
         "metrics_on_scored": metrics,
-        "average_precision_on_scored": average_precision(y, p) if compute_ap and len(np.unique(y)) == 2 else None,
+        "average_precision_on_scored": average_precision(y, p) if compute_ap and valid.all() and len(np.unique(y)) == 2 else None,
     }
 
 
@@ -203,7 +204,7 @@ def resume_state(args, frame, fingerprint):
     counts = evaluated["confusion_counts"] if evaluated is not None else dict.fromkeys(("tp", "fp", "fn", "tn"), 0)
     if (set(counts) != {"tp", "fp", "fn", "tn"}
             or any(type(value) is not int or value < 0 for value in counts.values())
-            or sum(counts.values()) != finished - rejected
+            or sum(counts.values()) != (0 if rejected else finished)
             or prior.get("scored") != finished - rejected):
         raise ValueError("матрица ошибок частичного отчёта не согласована со счётчиками")
     return prior
@@ -217,6 +218,11 @@ def build_prompt(client):
 
 def combine_results(prior, scores, labels):
     # Prior scores are unavailable, but the four confusion cells are sufficient for F-beta.
+    if prior["rejected"]:
+        scored = prior["scored"] + int(np.isfinite(scores).sum())
+        total = prior["evaluated_records"] + len(scores)
+        return {"scored": scored, "rejected": total - scored, "coverage": scored / total,
+                "metrics_on_scored": None, "average_precision_on_scored": None}
     metrics = prior["metrics_on_scored"]
     counts = metrics["confusion_counts"] if metrics else dict.fromkeys(("tp", "fp", "fn", "tn"), 0)
     historic_labels = np.repeat([1, 0, 1, 0], [counts[k] for k in ("tp", "fp", "fn", "tn")])
@@ -269,9 +275,10 @@ def run(args, output, frame, split_fingerprint, settings, prior=None):
             try:
                 for text in remaining["text"]:
                     scores.append(method.score(text))
-                report["status"] = "ok" if np.isfinite(scores).any() or (prior and prior["scored"]) else "no_valid_scores"
+                report["status"] = "ok" if np.isfinite(scores).all() and not (prior and prior["rejected"]) else "incomplete"
             finally:
                 report.update(
+                    vote_failures=dict(Counter((prior or {}).get("vote_failures", {})) + Counter(method.vote_failures)),
                     attempts=client.attempts,
                     responses=client.responses,
                     oversized_votes=client.oversized_votes,

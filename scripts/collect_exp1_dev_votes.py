@@ -19,7 +19,7 @@ from appeals.cli import REPO_ROOT
 from appeals.data.split import Split
 from appeals.experiments.protocol import atomic_json, digest
 from appeals.models.llm.benchmark import USAGE_FIELDS
-from appeals.models.llm.client import parse_yes_no
+from appeals.models.llm.client import PARSE_VERSION, parse_vote
 from appeals.models.llm.prompting import LLMPrompt
 from run_exp1_llm_exploratory import (
     MAX_OUTPUT_TOKENS, TEMPERATURE, VOTES, SyntheticCompletions, positive_int, prepare_dev,
@@ -73,10 +73,7 @@ def schedule(frame, split):
 
 def vote_contract(fingerprint, backend, contracts, max_input_bytes):
     inputs = [fingerprint, backend, contracts, max_input_bytes]
-    current = digest([2, *inputs, {"temperature": TEMPERATURE}])
-    # Version 1 was collected at 0.7 and did not store temperature.
-    compatible = (current, digest([1, *inputs])) if TEMPERATURE == 0.7 else (current,)
-    return compatible
+    return (digest([3, *inputs, PARSE_VERSION, TEMPERATURE, VOTES, MAX_OUTPUT_TOKENS]),)
 
 
 def setup_database(db, identities):
@@ -84,7 +81,7 @@ def setup_database(db, identities):
         db.execute("CREATE TABLE IF NOT EXISTS contract (identity TEXT NOT NULL)")
         db.execute("""CREATE TABLE IF NOT EXISTS attempts (
             component TEXT NOT NULL, position INTEGER NOT NULL, vote INTEGER NOT NULL,
-            status TEXT NOT NULL, label INTEGER, seconds REAL, http_status INTEGER,
+            status TEXT NOT NULL, reason TEXT, label INTEGER, seconds REAL, http_status INTEGER,
             prompt_tokens INTEGER, completion_tokens INTEGER, total_tokens INTEGER
         )""")
         db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS vote_result
@@ -107,13 +104,14 @@ def request_vote(db, transport, model, job, vote, *, record_context_rejection=Fa
     start = monotonic()
     label, http_status = None, None
     status, usage = "invalid", None
+    reason = None
     try:
         response = transport.create(model=model, messages=job.messages,
                                     temperature=TEMPERATURE, max_tokens=MAX_OUTPUT_TOKENS)
         usage = getattr(response, "usage", None)
         choice = next(iter(response.choices or ()), None)
-        if getattr(choice, "finish_reason", None) == "stop":
-            label = parse_yes_no(getattr(getattr(choice, "message", None), "content", None))
+        label, reason = parse_vote(getattr(getattr(choice, "message", None), "content", None),
+                                   getattr(choice, "finish_reason", None))
         status = "valid" if label is not None else "invalid"
     except APIStatusError as error:
         http_status = error.status_code
@@ -122,6 +120,7 @@ def request_vote(db, transport, model, job, vote, *, record_context_rejection=Fa
         if not context_rejected:
             status = "http_error"
             raise
+        reason = "context_rejected"
         if record_context_rejection:
             status = "context_rejected"
     except (Exception, KeyboardInterrupt):
@@ -133,9 +132,9 @@ def request_vote(db, transport, model, job, vote, *, record_context_rejection=Fa
             count = usage.get(field) if isinstance(usage, dict) else getattr(usage, field, None)
             counts.append(count if type(count) is int and count >= 0 else None)
         with db:
-            db.execute("""UPDATE attempts SET status=?, label=?, seconds=?, http_status=?,
+            db.execute("""UPDATE attempts SET status=?, reason=?, label=?, seconds=?, http_status=?,
                 prompt_tokens=?, completion_tokens=?, total_tokens=? WHERE rowid=?""",
-                (status, label, monotonic() - start, http_status, *counts, attempt))
+                (status, reason, label, monotonic() - start, http_status, *counts, attempt))
 
 
 def collect(db, transport, model, jobs, args, *, record_context_rejection=False, single_attempt=False, selected_components=None):

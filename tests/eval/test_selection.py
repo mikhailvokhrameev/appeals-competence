@@ -184,9 +184,9 @@ def test_original_group_leak_refused_before_fit(sample_df, sample_split, setting
 
 def test_llm_full_resolution_includes_wrapped_defaults():
     spec = registry.resolve_spec({'method': 'llm_zero', 'scoring_mode': 'votes'})
-    assert spec['n_runs'] == 1
+    assert spec['n_runs'] == 3
     assert spec['seed'] == 20261022
-    assert spec['temperature'] == 0.
+    assert spec['temperature'] == 0.7
 
 
 def test_fractional_binary_decision_is_invalid(sample_df, sample_split, settings):

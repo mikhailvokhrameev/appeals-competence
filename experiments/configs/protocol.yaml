@@ -148,7 +148,7 @@ methods:
       max_tokens: 64
       seed: 20261022
       prompt: experiments/prompts/classify_v1.md
-      parser_version: a8bba52345f9a4e93913ec186396f2c6d5823b210409c855c82e65fabdb11c1b
+      parser_version: 9536adaa360104b963b6f6c5c9614fe65dfc0b328e8110d3d6d7a4c00dadd83e
       render_version: 2
   llm_verify:
     candidates:
@@ -172,7 +172,7 @@ methods:
       max_tokens: 64
       seed: 20261022
       prompt: experiments/prompts/verify_v1.md
-      parser_version: a8bba52345f9a4e93913ec186396f2c6d5823b210409c855c82e65fabdb11c1b
+      parser_version: 9536adaa360104b963b6f6c5c9614fe65dfc0b328e8110d3d6d7a4c00dadd83e
       render_version: 2
   llm_few:
     candidates:
@@ -201,7 +201,7 @@ methods:
       max_tokens: 64
       seed: 20261022
       prompt: experiments/prompts/classify_v1.md
-      parser_version: a8bba52345f9a4e93913ec186396f2c6d5823b210409c855c82e65fabdb11c1b
+      parser_version: 9536adaa360104b963b6f6c5c9614fe65dfc0b328e8110d3d6d7a4c00dadd83e
       render_version: 2
       selection_policy: seeded_equal_classes_without_replacement_train_only
   cascade:

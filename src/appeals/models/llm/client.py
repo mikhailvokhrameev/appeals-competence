@@ -22,7 +22,10 @@ DEFAULT_MAX_TOKENS = 16  # ответ — одно слово; рассужда�
 MAX_RETRY_AFTER = 120.0  # дольше Retry-After не ждём
 CACHE_LOCK_TIMEOUT = 60  # секунд: кэш может открыть второй процесс
 PROBE_MESSAGES = [{"role": "user", "content": "Ответь одним словом: да или нет. Это проверка связи."}]
-PARSE_VERSION = 3  # увеличить при изменении parse_yes_no / _p_yes; влияет на кэш и frozen
+VOTES = 3
+MAX_OUTPUT_TOKENS = 64
+VOTE_TEMPERATURE = 0.7
+PARSE_VERSION = 4  # увеличить при изменении parse_yes_no / _p_yes; влияет на кэш и frozen
 _YES_TOKENS = {"да"}
 _NO_TOKENS = {"нет"}
 
@@ -69,24 +72,43 @@ def _failed(rejected: bool = False) -> LLMReply:
 _ANSWER_RE = re.compile(r"(?<!\w)(не\s+цб|нет|да|цб|не)(?!\w)")
 
 
-def parse_yes_no(text: str | None) -> int | None:
-    """1 для «да/ЦБ», 0 для «нет/не ЦБ», None для пустого и неразборчивого ответа.
-
-    Ответ — первое отдельное слово «да», «нет», «ЦБ» или «не ЦБ» («Ответ: да», «да, относится»).
-    «ЦБ» после отдельного «не» («не относится к ЦБ») — неразборчиво, а не «да».
-    """
-    if not text:
-        return None
+def parse_vote(text: str | None, finish_reason: str | None) -> tuple[int | None, str | None]:
+    """Метка и причина отказа без сохранения текста ответа."""
+    if finish_reason != "stop":
+        return None, "truncated" if finish_reason == "length" else "incomplete"
+    if not isinstance(text, str) or not text.strip():
+        return None, "empty"
+    labels = set()
     negated = False
     for match in _ANSWER_RE.finditer(text.lower()):
         word = match.group(1)
         if word == "не":
             negated = True
-        elif word == "цб":
-            return None if negated else 1
+        elif word == "цб" and negated:
+            return None, "ambiguous"
         else:
-            return 1 if word == "да" else 0
-    return None
+            labels.add(int(word in {"да", "цб"}))
+    if len(labels) != 1:
+        return None, "conflicting" if labels else "unrecognized"
+    return labels.pop(), None
+
+
+def parse_yes_no(text: str | None) -> int | None:
+    return parse_vote(text, "stop")[0]
+
+
+def reply_vote(reply: LLMReply) -> tuple[int | None, str | None]:
+    if reply.rejected:
+        return None, "rejected"
+    if reply.failed and reply.finish_reason in (None, "stop"):
+        return None, "no_response"
+    return parse_vote(reply.text, reply.finish_reason or "stop")
+
+
+def vote_share(votes: list[int | None]) -> float | None:
+    if len(votes) != VOTES or any(vote not in (0, 1) for vote in votes):
+        return None
+    return votes.count(1) / VOTES
 
 
 def _p_yes(choice: Any) -> float | None:

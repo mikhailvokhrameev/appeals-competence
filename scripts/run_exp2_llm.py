@@ -20,7 +20,7 @@ from appeals.eval.metrics import binary_metrics
 from appeals.experiments.curve_run import _publish_new, synthetic_curve_data
 from appeals.experiments.exp2 import fractional_train_sizes, prepare_learning_curve
 from appeals.experiments.nested_cv import build_nested_folds
-from appeals.models.llm.client import parse_yes_no
+from appeals.models.llm.client import reply_vote, vote_share
 from appeals.models.registry import build
 from run_exp1_llm_exploratory import ExploratoryClient, SyntheticCompletions, build_prompt
 
@@ -159,15 +159,15 @@ def collect(client, messages, previous):
             if client.slot in started:
                 continue
             reply = client.complete(group, temperature=.7, run=vote, logprobs=False, max_tokens=64)
-            label = parse_yes_no(reply.text)
-            client.record(status='label', label=label)
+            label, reason = reply_vote(reply)
+            client.record(status='label', label=label, reason=reason)
             completed[client.slot] = label
         if (position + 1) % 25 == 0:
             print(f'Обработано обращений: {position + 1} из {len(messages)}', flush=True)
     predictions = []
     for position in range(len(messages)):
         votes = [completed.get((position, vote)) for vote in range(3)]
-        predictions.append(None if None in votes else int(sum(votes) >= 2))
+        predictions.append(vote_share(votes))
     return predictions
 
 
@@ -193,11 +193,11 @@ def compare(parts, predictions, labels_by_id, beta):
         scores = [labels_by_id[idx] for idx in val.index]
         keep = np.array([label is not None for label in scores])
         labels = val.label.to_numpy()[keep]
-        models = {'llm_zero': np.array(scores)[keep]}
+        models = {'llm_zero': np.asarray(scores, dtype=float)[keep] >= .5}
         models.update({method: values[keep] for method, values in predictions[key].items()})
-        points.append({**base, 'status': 'evaluated', 'scored': int(keep.sum()),
+        points.append({**base, 'status': 'evaluated' if keep.all() else 'incomplete', 'scored': int(keep.sum()),
                        'coverage': float(keep.mean()),
-                       'metrics': {method: binary_metrics(labels, values, beta) if keep.any() else None
+                       'metrics': {method: binary_metrics(labels, values, beta) if keep.all() else None
                                    for method, values in models.items()}})
     return points
 

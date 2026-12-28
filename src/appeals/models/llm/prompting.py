@@ -12,11 +12,11 @@ import pandas as pd
 
 from appeals.models.base import CostLog
 from appeals.models.llm import client as llm_client
-from appeals.models.llm.client import DEFAULT_MAX_TOKENS, LLMReply, parse_yes_no
+from appeals.models.llm.client import LLMReply, reply_vote, vote_share
 
 USER_MARKER = "<!-- user -->"
-MAX_RUNS = 3
-VOTE_TEMPERATURE = 0.7
+MAX_RUNS = llm_client.VOTES
+VOTE_TEMPERATURE = llm_client.VOTE_TEMPERATURE
 _ANSWER = {1: "да", 0: "нет"}
 _BLANK_RUN = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)+")
 # Версия сборки сообщений в коде (блок примеров, сжатие пустых строк шаблона); не входит в prompt_sha,
@@ -48,13 +48,13 @@ class LLMPrompt:
         client,
         prompt_path: str | Path,
         k_shot: int = 0,
-        n_runs: int = 1,
+        n_runs: int = 3,
         temperature: float | None = None,
         max_chars: int | None = None,
         seed: int = 20261022,
         votes_only: bool = False,
         scoring_mode: str | None = None,
-        max_tokens: int = DEFAULT_MAX_TOKENS,
+        max_tokens: int = llm_client.MAX_OUTPUT_TOKENS,
     ) -> None:
         if scoring_mode not in (None, "label_logprobs", "votes"):
             raise ValueError("scoring_mode must be label_logprobs or votes")
@@ -70,12 +70,17 @@ class LLMPrompt:
             raise ValueError(f"n_runs должно быть от 1 до {MAX_RUNS}, получено {n_runs}")
         if k_shot < 0:
             raise ValueError(f"k_shot не может быть отрицательным, получено {k_shot}")
+        if scoring_mode == "votes" or votes_only or (scoring_mode is None and not client.logprobs):
+            if (n_runs != MAX_RUNS or temperature not in (None, VOTE_TEMPERATURE)
+                    or max_tokens != llm_client.MAX_OUTPUT_TOKENS):
+                raise ValueError("голосование требует 3 запросов при температуре 0.7 и лимите 64 токена")
         if temperature is None:
             temperature = 0.0 if n_runs == 1 else VOTE_TEMPERATURE
         elif n_runs > 1 and temperature <= 0:
             raise ValueError("при n_runs > 1 нужна температура > 0, иначе прогоны совпадают")
         self.client = client
         self.cost = CostLog()
+        self.vote_failures: dict[str, int] = {}
         self.prompt_path = Path(prompt_path)
         raw = self.prompt_path.read_bytes()
         self._prompt_sha = hashlib.sha256(raw).hexdigest()
@@ -136,9 +141,8 @@ class LLMPrompt:
 
     def _scoring_mode(self) -> str:
         if self._scoring is None:
-            use_logprobs = self.n_runs == 1 and self.client.supports_logprobs()
-            if self.n_runs == 1:
-                self._probe_status = getattr(self.client, 'logprobs_probe_status', None)
+            use_logprobs = self.client.supports_logprobs()
+            self._probe_status = getattr(self.client, 'logprobs_probe_status', None)
             self._scoring = "logprobs" if use_logprobs else "votes"
         return self._scoring
 
@@ -180,7 +184,8 @@ class LLMPrompt:
             self.stage_counts["logprob_missing"] += 1
             return float("nan")
         votes = self.votes(text)
-        return float(np.mean(votes)) if len(votes) == self.n_runs else float("nan")
+        share = vote_share(votes)
+        return share if share is not None else float("nan")
 
     def votes(self, text: str) -> list[int]:
         """Полный набор `n_runs` голосов; при любом отказе возвращается пустой список."""
@@ -190,7 +195,9 @@ class LLMPrompt:
             reply = self._complete(
                 messages, temperature=self.temperature, run=run, logprobs=False, max_tokens=self.max_tokens
             )
-            answer = None if reply.failed else parse_yes_no(reply.text)
+            answer, reason = reply_vote(reply)
+            if reason:
+                self.vote_failures[reason] = self.vote_failures.get(reason, 0) + 1
             if answer is not None:
                 votes.append(answer)
         return votes if len(votes) == self.n_runs else []

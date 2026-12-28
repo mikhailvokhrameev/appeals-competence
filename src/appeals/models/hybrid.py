@@ -70,11 +70,11 @@ class Hybrid:
             planned(f'{stage}/refit', op, len(texts), component.fit, texts, labels, None)
         return self
 
-    def predict_proba(self, texts, meta):
+    def predict_proba(self, texts, meta, *, allow_missing=False):
         if self.policy is None:
             raise ValueError('routing policy has not been fitted')
         first = np.asarray(planned('0', 'predict', len(texts), self.cheap.predict_proba, texts, None), float)
-        if first.shape != (len(texts),) or not np.isfinite(first).all():
+        if first.shape != (len(texts),) or np.isinf(first).any() or (not allow_missing and np.isnan(first).any()):
             raise ValueError('incomplete first-stage responses')
         routed = (first >= self.policy.low) & (first < self.policy.high)
         idx = np.flatnonzero(routed)
@@ -84,14 +84,19 @@ class Hybrid:
         if len(idx):
             values = np.asarray(planned('1', 'predict', len(idx), self.llm.predict_proba,
                                         [texts[i] for i in idx], None), float)
-            if values.shape != (len(idx),) or not np.isfinite(values).all():
+            if values.shape != (len(idx),) or np.isinf(values).any() or (not allow_missing and np.isnan(values).any()):
                 self.stage_counts['llm_fallback'] += len(idx)
                 raise ValueError('incomplete second-stage responses')
             second[idx] = values
-        decision = apply_routing(first, second, self.policy)
+        missing = np.isnan(first) | (routed & np.isnan(second))
+        if missing.any():
+            decision = np.full(len(texts), np.nan)
+            decision[~missing] = apply_routing(first[~missing], second[~missing], self.policy)
+        else:
+            decision = apply_routing(first, second, self.policy)
         for i in range(len(texts)):
             self._stage_log.append({'id': meta.iloc[i]['id'], 'first_score': first[i],
-                                    'second_score': second[i], 'decision': int(decision[i])})
+                                    'second_score': second[i], 'decision': None if missing[i] else int(decision[i])})
         return decision
 
     @property

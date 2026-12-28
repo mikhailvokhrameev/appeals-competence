@@ -14,6 +14,7 @@ import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -116,11 +117,12 @@ def _part(by_id: pd.DataFrame, ids: list[str]) -> tuple[list[str], np.ndarray, p
     return rows["text"].tolist(), rows["label"].astype(int).to_numpy(), meta
 
 
-def _predict(method, texts: list[str], meta: pd.DataFrame) -> np.ndarray:
+def _predict(method, texts: list[str], meta: pd.DataFrame, allow_missing=False) -> np.ndarray:
     from appeals.models.hybrid import Hybrid
     # Идентификаторы нужны только для журнала маршрутизации.
     routing = meta[["id"]] if isinstance(method, Hybrid) else None
-    scores = np.asarray(method.predict_proba(texts, routing), dtype=float)
+    options = {"allow_missing": True} if allow_missing and isinstance(method, Hybrid) else {}
+    scores = np.asarray(method.predict_proba(texts, routing, **options), dtype=float)
     if scores.shape != (len(texts),):
         raise HarnessError(f"predict_proba вернул форму {scores.shape}, ожидалась ({len(texts)},)")
     return scores
@@ -1051,25 +1053,32 @@ def prepare_holdout(
             _restore_accounting(method, stored['cost'])
             if stored.get('stages') is not None:
                 method.stage_counts = stored['stages']
-        _require_finite(np.asarray(saved, dtype=float), 'checkpoint')
-        _validate_decisions(np.asarray(saved, dtype=float), frozen['score_kind'])
+        restored = np.asarray(saved, dtype=float)
+        if policies:
+            restored = restored[~np.isnan(restored)]
+        _require_finite(restored, 'checkpoint')
+        _validate_decisions(restored, frozen['score_kind'])
         if len(saved) > len(texts):
             raise HarnessError('invalid holdout checkpoint')
         if reservation.state.get('recovery_only') and len(saved) != len(texts):
             raise HarnessError('saved predictions checkpoint is incomplete; recovery cannot predict')
+        from appeals.models.hybrid import Hybrid
+        predict = partial(_predict, allow_missing=True) if policies and isinstance(method, Hybrid) else _predict
         for index in range(len(saved), len(texts)):
             row_calls_before=method.cost.llm_calls
-            value = binary_execute(planned, name, "predict", 1, _predict, method,
+            value = binary_execute(planned, name, "predict", 1, predict, method,
                                    texts[index:index+1], meta.iloc[index:index+1])
-            _require_finite(value, "на отложенной выборке")
-            _validate_decisions(value, frozen['score_kind'])
+            missing = bool(policies and np.isnan(value[0]))
+            if not missing:
+                _require_finite(value, "на отложенной выборке")
+                _validate_decisions(value, frozen['score_kind'])
             if policies:
                 row=extra_execute(predict_frozen_three_way, method,texts[index:index+1],meta.iloc[index:index+1],
                                              policies,binary_scores=value)[0]
                 row['label']=int(y[index])
                 row['llm_calls']=method.cost.llm_calls-row_calls_before
                 three_way_rows.append(row)
-            saved.append(float(value[0]))
+            saved.append(None if missing else float(value[0]))
             payload={'scores':saved,'cost':vars(method.cost),'stages':_add_stages(None,method)}
             if policies:
                 payload.update(binding=binding,three_way=three_way_rows,
@@ -1078,6 +1087,10 @@ def prepare_holdout(
             reservation.state['checkpoint_hash']=protocol_digest(payload)
             atomic_json(reservation.directory/'reservation.json',reservation.state)
         p = np.asarray(saved, dtype=float)
+        if np.isnan(p).any():
+            atomic_json(reservation.directory / "incomplete.json", {"status": "incomplete",
+                        "vote_failures": getattr(method, "vote_failures", {})})
+            _require_finite(p, "на отложенной выборке")
         reservation.state['status'] = 'predicted'
         atomic_json(reservation.directory / 'reservation.json', reservation.state)
     except BaseException:
