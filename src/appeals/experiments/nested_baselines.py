@@ -1,0 +1,117 @@
+"""Inner selection and outer evaluation of the three nested-plan baselines."""
+
+from dataclasses import asdict, dataclass
+from fractions import Fraction
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from appeals.config import Settings
+from appeals.eval.metrics import binary_metrics, threshold_counts
+from appeals.eval.results import _dumps
+from appeals.experiments.nested_plan import prepare
+from appeals.experiments.protocol import atomic_bytes
+from appeals.models.base import CostLog, Method
+from appeals.models.registry import build
+
+
+@dataclass
+class Trial:
+    spec: dict
+    threshold: float
+    fbeta: Fraction
+    cost: CostLog
+
+
+def choose_trial(trials: list[Trial], *, same_token_accounting: bool = False) -> Trial:
+    """Break exact ties in declared order after calls and comparable tokens."""
+    best = max(trial.fbeta for trial in trials)
+    tied = [trial for trial in trials if trial.fbeta == best]
+    calls = min(trial.cost.llm_calls for trial in tied)
+    tied = [trial for trial in tied if trial.cost.llm_calls == calls]
+    if same_token_accounting and calls and all(
+        trial.cost.calls_with_prompt_tokens == calls for trial in tied
+    ):
+        return min(tied, key=lambda trial: trial.cost.tokens_in)
+    return tied[0]
+
+
+def _threshold(labels: np.ndarray, scores: np.ndarray) -> tuple[float, Fraction]:
+    thresholds, kept, tp = threshold_counts(labels, scores)
+    positives = int(labels.sum())
+    # F0.5 = 5 TP / (4 predicted positives + actual positives).
+    values = [Fraction(5 * int(t), 4 * int(n) + positives) for n, t in zip(kept, tp, strict=True)]
+    best = max(range(len(values)), key=values.__getitem__)
+    return float(thresholds[best]), values[best]
+
+
+def _scores(model: Method, texts: list[str]) -> np.ndarray:
+    scores = model.predict_proba(texts, None)
+    if scores.shape != (len(texts),) or not np.all((0 <= scores) & (scores <= 1)):
+        raise ValueError(f"{model.name}: expected one valid score per appeal")
+    return scores
+
+
+def _trial(spec: dict, train: pd.DataFrame, inner: list[list[str]], settings: Settings) -> Trial:
+    oof = []
+    cost = CostLog()
+    for ids in inner:
+        fit = train.drop(index=ids)
+        model = build(spec, settings).fit(fit.text.tolist(), fit.label.to_numpy(), None)
+        oof.append(_scores(model, train.loc[ids, "text"].tolist()))
+        cost.add(model.cost)
+    ids = [appeal_id for part in inner for appeal_id in part]
+    threshold, fbeta = _threshold(train.loc[ids, "label"].to_numpy(), np.concatenate(oof))
+    return Trial(spec, threshold, fbeta, cost)
+
+
+def run_baselines(plan: dict, dev: pd.DataFrame, destination: Path) -> None:
+    """Evaluate the frozen synthetic plan, keeping the outer labels out of selection."""
+    if plan["kind"] != "synthetic_plan":
+        raise ValueError("expected a synthetic plan")
+    destination.mkdir(mode=0o700)
+    settings = Settings(data_dir=destination, cache_dir=destination / "cache", fake_backends=True)
+    dev = dev.assign(id=dev.id.astype(str)).sort_values("id").set_index("id")
+    selections = []
+    for fold in plan["folds"]:
+        train = dev.drop(index=fold["test"])
+        procedures: dict[str, dict] = {}
+        for method, specs in plan["baseline_candidates"].items():
+            if method == "all_cb":
+                procedures[method] = {"spec": specs[0], "threshold": None, "trials": []}
+                continue
+            trials = [_trial(spec, train, fold["inner"], settings) for spec in specs]
+            chosen = choose_trial(trials)
+            procedures[method] = {
+                "spec": chosen.spec,
+                "threshold": chosen.threshold,
+                "trials": [{**asdict(trial), "fbeta": float(trial.fbeta)} for trial in trials],
+            }
+        selections.append({"repeat": fold["repeat"], "fold": fold["fold"], "procedures": procedures})
+
+    atomic_bytes(destination / "selections.json", _dumps(selections).encode())
+    results = []
+    for fold, selection in zip(plan["folds"], selections, strict=True):
+        train = dev.drop(index=fold["test"])
+        test = dev.loc[fold["test"]]
+        procedures = {}
+        for method, chosen in selection["procedures"].items():
+            model = build(chosen["spec"], settings).fit(train.text.tolist(), train.label.to_numpy(), None)
+            scores = _scores(model, test.text.tolist())
+            threshold = chosen["threshold"]
+            decisions = scores >= (1.0 if threshold is None else threshold)
+            procedures[method] = {
+                "scores": scores.tolist(),
+                "decisions": decisions.astype(int).tolist(),
+                "cost": asdict(model.cost),
+                "metrics": binary_metrics(test.label.to_numpy(), decisions, .5),
+            }
+        results.append({"repeat": fold["repeat"], "fold": fold["fold"],
+                        "ids": fold["test"], "procedures": procedures})
+    atomic_bytes(destination / "outer.json", _dumps(results).encode())
+
+
+def execute(root: Path, config: Path, out: Path, data: dict) -> None:
+    plan, dev = prepare(root, config, out, data)
+    run_baselines(plan, dev, out / "baselines")

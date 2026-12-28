@@ -1228,6 +1228,9 @@ def main(argv: list[str] | None = None) -> int:
     nested.add_argument("config", type=Path)
     nested.add_argument("--out", required=True, type=Path)
     nested.add_argument("--data", choices=["synthetic", "real"], default="synthetic")
+    baselines = sub.add_parser("nested-baselines-smoke", help="синтетическая вложенная оценка базовых процедур")
+    baselines.add_argument("config", type=Path)
+    baselines.add_argument("--out", required=True, type=Path)
     onejev_nested = sub.add_parser("nested-onejev-smoke", help="синтетическая вложенная оценка OneJev")
     onejev_nested.add_argument("config", type=Path)
     onejev_nested.add_argument("--out", required=True, type=Path)
@@ -1315,6 +1318,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ошибка: {error}", file=sys.stderr)
             return 2
         print("Проверен синтетический план вложенной CV")
+        return 0
+    if args.command == "nested-baselines-smoke":
+        from appeals.experiments.nested_baselines import execute
+
+        try:
+            _check_synthetic_output(args.out)
+            execute(REPO_ROOT, args.config, args.out, SYNTHETIC_DATA)
+        except (ConfigError, ValueError, OSError, yaml.YAMLError) as error:
+            print(f"ошибка: {error}", file=sys.stderr)
+            return 2
+        print("Синтетическая вложенная оценка базовых процедур завершена")
         return 0
     if args.command == "nested-onejev-smoke":
         from appeals.experiments.nested_onejev import execute

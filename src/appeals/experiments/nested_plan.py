@@ -97,6 +97,21 @@ def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_a
     plan = {
         "kind": "synthetic_plan",
         "procedures": profile["procedures"],
+        "baseline_candidates": {
+            "all_cb": [resolve_spec({"method": "all_cb"})],
+            **{
+                method: [
+                    resolve_spec({
+                        "method": method, "C": c,
+                        "class_weight": {"uniform": None, "balanced": "balanced"}[weight],
+                        **({"embedder_artifact": "fake"} if method == "encoder_lr" else {}),
+                    })
+                    for weight in profile["procedures"][method]
+                    for c in profile["lr_C"]
+                ]
+                for method in ("tfidf_lr", "encoder_lr")
+            },
+        },
         "few_shot_candidates": few_shot,
         "onejev_candidates": onejev_candidates,
         "onejev_definitions": onejev_definitions,
