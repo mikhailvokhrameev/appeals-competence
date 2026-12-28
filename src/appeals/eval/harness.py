@@ -1131,7 +1131,7 @@ def prepare_holdout(
 
 def check_holdout_reservation(pending: PendingHoldout) -> int:
     """Check the open lease and return its existing pre-prediction audit count."""
-    if pending.reservation.stream.closed:
+    if not hasattr(pending, "reservation") or pending.reservation.stream.closed:
         raise HarnessError('holdout must be atomically reserved before predicting')
     return pending.evaluations
 
