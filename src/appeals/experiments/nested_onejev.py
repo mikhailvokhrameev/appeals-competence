@@ -1,0 +1,128 @@
+"""Paired OneJev sensitivity and inner selection on the synthetic nested plan."""
+import csv
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+
+from appeals.config import Settings
+from appeals.eval.metrics import average_precision, best_threshold, binary_metrics
+from appeals.experiments.nested_plan import prepare
+from appeals.models.onejev import synthetic_onejev
+
+
+def paired_scores(ids, first, last) -> dict:
+    """Compare two complete, ordered series of (appeal ID, semantic CB score)."""
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError("expected nonempty unique OneJev IDs")
+    scores = []
+    for rows in (first, last):
+        if [row[0] for row in rows] != ids:
+            raise ValueError("missing or reordered OneJev results")
+        values = np.asarray([row[1] for row in rows], dtype=float)
+        if values.shape != (len(ids),) or not np.all((0 <= values) & (values <= 1)):
+            raise ValueError("invalid OneJev scores")
+        scores.append(values)
+    delta = scores[1] - scores[0]
+    return {
+        "n": len(ids),
+        "mean_delta_cb_last_minus_first": float(np.mean(delta)),
+        "mean_absolute_delta": float(np.mean(np.abs(delta))),
+        "max_absolute_delta": float(np.max(np.abs(delta))),
+    }
+
+
+def execute(root: Path, config: Path, out: Path, data: dict, *, include_average: bool) -> None:
+    destination = out / "onejev"
+    if destination.exists():
+        raise ValueError("укажите новый каталог результата OneJev")
+    plan, dev = prepare(root, config, out, data, include_onejev_average=include_average)
+    dev = dev.assign(id=dev.id.astype(str)).sort_values("id").set_index("id")
+    ids = dev.index.tolist()
+    settings = Settings(data_dir=out / "_state", cache_dir=out / "_state/cache", fake_backends=True)
+    rows_by_variant = {}
+    calls = 0
+    for variant in plan["onejev_definitions"]:
+        question, order = variant.split("/")
+        model = synthetic_onejev(settings, question_version=question, order=order)
+        # Each HTTP response is synchronous and belongs to exactly one request.
+        # Attach the ID at that boundary, before combining the score streams.
+        rows_by_variant[question, order] = [
+            (appeal_id, model.predict_proba([text], None).item())
+            for appeal_id, text in dev.text.items()
+        ]
+        calls += model.cost.llm_calls
+    if calls != plan["onejev_unique_stub_requests"]:
+        raise ValueError("unexpected number of OneJev requests")
+    questions = list(dict.fromkeys(question for question, _ in rows_by_variant))
+    for question in questions:
+        paired_scores(ids, rows_by_variant[question, "cb_first"], rows_by_variant[question, "cb_last"])
+
+    candidates = plan["onejev_candidates"]
+    # These fixed prompts have no fitted state. Score each unique request once;
+    # determine thresholds and choose candidates strictly on inner validation rows.
+    by_variant = {variant: dict(rows) for variant, rows in rows_by_variant.items()}
+    scores = []
+    for candidate in candidates:
+        component_scores = [by_variant[candidate["question"], order] for order in candidate["orders"]]
+        scores.append({
+            appeal_id: float(np.mean([values[appeal_id] for values in component_scores]))
+            for appeal_id in ids
+        })
+    folds = []
+    table_rows = []
+    predictions_by_repeat: dict[int, dict[str, bool]] = {}
+    for fold in plan["folds"]:
+        inner = [appeal_id for part in fold["inner"] for appeal_id in part]
+        test = fold["test"]
+        y_inner, y_test = dev.loc[inner, "label"], dev.loc[test, "label"]
+        results = []
+        predictions = []
+        for candidate, series in zip(candidates, scores, strict=True):
+            inner_scores = np.asarray([series[appeal_id] for appeal_id in inner])
+            threshold = best_threshold(y_inner, inner_scores)
+            inner_fbeta = binary_metrics(y_inner, inner_scores >= threshold, .5)["fbeta"]
+            test_scores = np.asarray([series[appeal_id] for appeal_id in test])
+            decisions = test_scores >= threshold
+            predictions.append(decisions)
+            metrics = binary_metrics(y_test, decisions, .5)
+            results.append({
+                **candidate, "threshold": threshold, "inner_fbeta": inner_fbeta,
+                "outer_fbeta": metrics["fbeta"], "outer_macro_f1": metrics["macro_f1"],
+                "outer_ap": average_precision(y_test, test_scores),
+                "outer_confusion_counts": metrics["confusion_counts"],
+            })
+        winner = min(range(len(results)), key=lambda i: (-results[i]["inner_fbeta"], candidates[i]["calls_per_appeal"], i))
+        repeat_predictions = predictions_by_repeat.setdefault(fold["repeat"], {})
+        repeat_predictions.update(zip(test, predictions[winner].tolist(), strict=True))
+        sensitivity = {}
+        fold_key = {"repeat": fold["repeat"], "fold": fold["fold"]}
+        for question in questions:
+            first = by_variant[question, "cb_first"]
+            last = by_variant[question, "cb_last"]
+            stats = paired_scores(test, [(i, first[i]) for i in test], [(i, last[i]) for i in test])
+            sensitivity[question] = stats
+            table_rows.append({**fold_key, "question": question, **stats})
+        folds.append({**fold_key, "selected_candidate": winner, "candidates": results, "sensitivity": sensitivity})
+    repeats = []
+    for repeat, predictions_by_id in sorted(predictions_by_repeat.items()):
+        metrics = binary_metrics(dev.loc[ids, "label"], [predictions_by_id[i] for i in ids], .5)
+        repeats.append({"repeat": repeat, "fbeta": metrics["fbeta"], "confusion_counts": metrics["confusion_counts"]})
+    payload = {
+        "data": "synthetic", "backend": "stub", "beta": .5, "split_hash": plan["split_hash"],
+        "include_average": include_average, "variant_definitions": plan["onejev_definitions"],
+        "candidates": candidates, "synthetic_requests": calls, "folds": folds,
+        "repeats": repeats, "mean_repeat_fbeta": float(np.mean([row["fbeta"] for row in repeats])),
+        "tie_break": ["calls_per_appeal", "candidate_order"],
+        "comparable_input_tokens": None,
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+    with TemporaryDirectory(dir=out) as staging:
+        staged = Path(staging)
+        with (staged / "onejev-sensitivity.csv").open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(table_rows[0]))
+            writer.writeheader()
+            writer.writerows(table_rows)
+        (staged / "onejev-nested.json").write_text(encoded, encoding="utf-8")
+        staged.rename(destination)

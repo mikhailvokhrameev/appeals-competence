@@ -7,6 +7,7 @@ from importlib.metadata import distributions
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import pandas as pd
 import yaml
 
 from appeals.data.groups import near_duplicate_groups
@@ -14,6 +15,7 @@ from appeals.data.load import data_hash, load_labeled
 from appeals.data.labels import LabelRule
 from appeals.data.split import grouped_inputs
 from appeals.experiments.nested_cv import build_nested_folds
+from appeals.models.onejev import variant_definition
 from appeals.models.registry import resolve_spec
 
 
@@ -47,7 +49,7 @@ def _folds(df, profile: dict) -> tuple[list[dict], dict[str, int]]:
     return folds, gid
 
 
-def prepare(root: Path, config: Path, out: Path, data: dict) -> None:
+def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_average: bool = False) -> tuple[dict, pd.DataFrame]:
     raw = config.read_bytes()
     profile = yaml.safe_load(raw)
     if not isinstance(profile, dict) or profile.get("mode") != "synthetic":
@@ -77,11 +79,29 @@ def prepare(root: Path, config: Path, out: Path, data: dict) -> None:
         if strategy == "nearest":
             spec["embedder_artifact"] = "fake"
         few_shot[variant] = resolve_spec(spec)
+    question_versions = [f"{question}-v1" for question in profile["procedures"]["onejev"]]
+    order_sets = [[order] for order in profile["onejev_orders"]]
+    if include_onejev_average:
+        order_sets.append(list(profile["onejev_orders"]))
+    onejev_candidates = [
+        {"question": question, "orders": orders, "calls_per_appeal": len(orders)}
+        for question in question_versions
+        for orders in order_sets
+    ]
+    onejev_definitions = {
+        f"{question}/{order}": variant_definition(question, order)
+        for question in question_versions
+        for order in profile["onejev_orders"]
+    }
     sources = sorted((root / "src/appeals").rglob("*.py"))
     plan = {
         "kind": "synthetic_plan",
         "procedures": profile["procedures"],
         "few_shot_candidates": few_shot,
+        "onejev_candidates": onejev_candidates,
+        "onejev_definitions": onejev_definitions,
+        "include_onejev_average": include_onejev_average,
+        "onejev_unique_stub_requests": len(df) * len(onejev_definitions),
         "example_selection": profile["example_selection"],
         **split,
         "split_hash": hashlib.sha256(json.dumps(split, sort_keys=True).encode()).hexdigest(),
@@ -108,3 +128,4 @@ def prepare(root: Path, config: Path, out: Path, data: dict) -> None:
             raise ValueError("несовместимый план, требуется новый каталог")
     finally:
         Path(tmp.name).unlink()
+    return plan, df

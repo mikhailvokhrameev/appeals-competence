@@ -1228,6 +1228,10 @@ def main(argv: list[str] | None = None) -> int:
     nested.add_argument("config", type=Path)
     nested.add_argument("--out", required=True, type=Path)
     nested.add_argument("--data", choices=["synthetic", "real"], default="synthetic")
+    onejev_nested = sub.add_parser("nested-onejev-smoke", help="синтетическая вложенная оценка OneJev")
+    onejev_nested.add_argument("config", type=Path)
+    onejev_nested.add_argument("--out", required=True, type=Path)
+    onejev_nested.add_argument("--include-average", action="store_true")
     p_onejev_compare = sub.add_parser('onejev-compare-smoke', help='синтетическое сравнение OneJev и LLM')
     p_onejev_compare.add_argument('--out', required=True, help='новый каталог результата')
     p_exp3 = sub.add_parser('exp3-smoke', help='полный сценарий эксперимента 3 на синтетике')
@@ -1311,6 +1315,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ошибка: {error}", file=sys.stderr)
             return 2
         print("Проверен синтетический план вложенной CV")
+        return 0
+    if args.command == "nested-onejev-smoke":
+        from appeals.experiments.nested_onejev import execute
+        from appeals.models.onejev import OneJevError
+
+        try:
+            _check_synthetic_output(args.out)
+            execute(REPO_ROOT, args.config, args.out, SYNTHETIC_DATA, include_average=args.include_average)
+        except (ValueError, OneJevError, OSError, yaml.YAMLError) as error:
+            print(f"ошибка: {error}", file=sys.stderr)
+            return 2
+        print("Синтетическая вложенная оценка OneJev завершена")
         return 0
     if args.command == 'onejev-compare-smoke':
         from appeals.experiments.onejev_smoke import execute
