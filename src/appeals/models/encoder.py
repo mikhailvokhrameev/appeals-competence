@@ -38,14 +38,14 @@ class EncoderLR:
         self.max_iter = max_iter
         self._clf: LogisticRegression | None = None
 
-    def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame) -> EncoderLR:
+    def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame | None) -> EncoderLR:
         x = self.embedder.encode(list(texts))
         self._clf = LogisticRegression(
             C=self.C, class_weight=self.class_weight, max_iter=self.max_iter, random_state=self.seed
         ).fit(x, np.asarray(labels))
         return self
 
-    def predict_proba(self, texts: list[str], meta: pd.DataFrame) -> np.ndarray:
+    def predict_proba(self, texts: list[str], meta: pd.DataFrame | None) -> np.ndarray:
         if self._clf is None:
             raise RuntimeError("EncoderLR: сначала fit")
         embedding_before = self.embedder.charged_seconds

@@ -41,7 +41,7 @@ class TfidfLR:
         self.max_iter = max_iter
         self._pipe: Pipeline | None = None
 
-    def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame) -> TfidfLR:
+    def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame | None) -> TfidfLR:
         features = FeatureUnion([
             ("word", TfidfVectorizer(analyzer="word", ngram_range=self.word_ngrams, sublinear_tf=self.sublinear_tf)),
             ("char", TfidfVectorizer(analyzer="char_wb", ngram_range=self.char_ngrams, sublinear_tf=self.sublinear_tf)),
@@ -52,7 +52,7 @@ class TfidfLR:
         self._pipe = Pipeline([("features", features), ("clf", clf)]).fit(texts, np.asarray(labels))
         return self
 
-    def predict_proba(self, texts: list[str], meta: pd.DataFrame) -> np.ndarray:
+    def predict_proba(self, texts: list[str], meta: pd.DataFrame | None) -> np.ndarray:
         if self._pipe is None:
             raise RuntimeError("TfidfLR: сначала fit")
         start = time.perf_counter()

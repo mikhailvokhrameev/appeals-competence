@@ -48,12 +48,12 @@ class Hybrid:
                              if factory is not None else deepcopy(original))
                 op = 'lr_fit' if getattr(component, 'name', '') in {'encoder_lr', 'tfidf_lr'} else 'fit'
                 planned(prefix, op, len(train), component.fit, [texts[i] for i in train],
-                        labels[train], meta.iloc[train].reset_index(drop=True))
+                        labels[train], None)
                 # Per-row costs are required for exact lexicographic policy selection.
                 for i in val:
                     before = deepcopy(component.cost)
                     prediction = np.asarray(planned(f'{stage}/oof', 'predict', 1, component.predict_proba,
-                                                    [texts[i]], meta.iloc[[i]].reset_index(drop=True)))
+                                                    [texts[i]], None))
                     if prediction.shape != (1,) or not np.isfinite(prediction).all():
                         raise ValueError('incomplete component OOF responses')
                     scores[i, stage] = prediction[0]
@@ -67,13 +67,13 @@ class Hybrid:
         self.oof_stage_scores = scores
         for stage, component in enumerate((self.cheap, self.llm)):
             op = 'lr_fit' if getattr(component, 'name', '') in {'encoder_lr', 'tfidf_lr'} else 'fit'
-            planned(f'{stage}/refit', op, len(texts), component.fit, texts, labels, meta)
+            planned(f'{stage}/refit', op, len(texts), component.fit, texts, labels, None)
         return self
 
     def predict_proba(self, texts, meta):
         if self.policy is None:
             raise ValueError('routing policy has not been fitted')
-        first = np.asarray(planned('0', 'predict', len(texts), self.cheap.predict_proba, texts, meta), float)
+        first = np.asarray(planned('0', 'predict', len(texts), self.cheap.predict_proba, texts, None), float)
         if first.shape != (len(texts),) or not np.isfinite(first).all():
             raise ValueError('incomplete first-stage responses')
         routed = (first >= self.policy.low) & (first < self.policy.high)
@@ -83,7 +83,7 @@ class Hybrid:
         self.stage_counts['llm'] += len(idx)
         if len(idx):
             values = np.asarray(planned('1', 'predict', len(idx), self.llm.predict_proba,
-                                        [texts[i] for i in idx], meta.iloc[idx].reset_index(drop=True)), float)
+                                        [texts[i] for i in idx], None), float)
             if values.shape != (len(idx),) or not np.isfinite(values).all():
                 self.stage_counts['llm_fallback'] += len(idx)
                 raise ValueError('incomplete second-stage responses')

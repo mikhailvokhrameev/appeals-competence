@@ -49,7 +49,7 @@ class Spy:
 
     def predict_proba(self, texts, meta):
         self.seen.extend(texts)
-        self.seen_ids.extend(meta["id"].tolist())
+        assert meta is None
         self.cost.llm_calls += len(texts)
         return np.full(len(texts), self.score, dtype=float)
 
@@ -118,14 +118,15 @@ def test_outer_val_holdout_and_duplicate_groups_never_enter_routing_fit(method, 
         def __init__(self, stage):
             self.stage, self.cost = stage, CostLog()
         def fit(self, texts, labels, meta):
-            observed = set(meta['id'])
+            assert meta is None
+            observed = set(texts)
             assert observed <= allowed_scopes[scope['index']]
             assert not observed & set(holdout_ids)
-            self.train_groups = set(meta['group'])
+            self.train_groups = {groups[t] for t in texts}
             fits.append((scope['index'], self.stage, observed))
             return self
         def predict_proba(self, texts, meta):
-            assert set(meta['group']).isdisjoint(self.train_groups)
+            assert {groups[t] for t in texts}.isdisjoint(self.train_groups)
             return np.array([(int(text) + 1) / 100 for text in texts])
         def frozen_state(self):
             return {'score_kind': 'uncalibrated_score'}

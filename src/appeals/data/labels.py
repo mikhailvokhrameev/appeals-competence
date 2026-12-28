@@ -6,7 +6,7 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
-from appeals.data.schema import UnknownCodeError
+from appeals.data.schema import DataValidationError, UnknownCodeError
 
 LABEL_CB = 1
 LABEL_NOT_CB = 0
@@ -14,6 +14,8 @@ LABEL_NOT_CB = 0
 
 def _code_str(code):
     """Код итога -> str; целое в float (12.0 — колонка с пропусками) -> "12"; пропуск не трогаем."""
+    if not pd.api.types.is_scalar(code) or isinstance(code, bool):
+        raise DataValidationError("Неоднозначный код итога")
     if pd.isna(code):
         return code
     if isinstance(code, float) and code.is_integer():
@@ -33,7 +35,7 @@ class LabelRule:
         object.__setattr__(self, "known_codes", frozenset(map(_code_str, self.known_codes)))
         stray = self.other_body_codes - self.known_codes
         if stray:
-            raise ValueError(f"Коды «другого органа» не входят в known_codes: {sorted(stray)}")
+            raise ValueError(f"Коды «другого органа» не входят в known_codes: {len(stray)} шт.")
 
     @classmethod
     def from_yaml(cls, path: Path) -> "LabelRule":
@@ -63,6 +65,6 @@ class LabelRule:
         present = codes.dropna()
         unknown = sorted(set(present) - self.known_codes)
         if unknown:
-            raise UnknownCodeError(f"Неизвестные коды итога ({len(unknown)}): {unknown}")
+            raise UnknownCodeError(f"Неизвестные коды итога ({len(unknown)})")
         label = codes.map(lambda c: pd.NA if pd.isna(c) else (LABEL_NOT_CB if c in self.other_body_codes else LABEL_CB))
         return label.astype("Int8")

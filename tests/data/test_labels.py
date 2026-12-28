@@ -16,11 +16,11 @@ def test_only_other_body_is_not_cb():
     assert str(s.dtype) == "Int8"
 
 
-def test_unknown_code_raises_and_lists_codes():
+def test_unknown_code_raises_without_codes():
     with pytest.raises(UnknownCodeError) as e:
         RULE.apply(pd.Series(["SYN-CB", "NEW-CODE", "NEW-CODE", "ANOTHER"]))
     msg = str(e.value)
-    assert "NEW-CODE" in msg and "ANOTHER" in msg
+    assert "2" in msg and "NEW-CODE" not in msg and "ANOTHER" not in msg
 
 
 def test_apply_keeps_index():

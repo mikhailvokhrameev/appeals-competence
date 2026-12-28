@@ -193,7 +193,7 @@ def predict_frozen_three_way(model, texts, meta, policies, *, binary_scores):
                 model.stage_counts['llm']+=len(missing)
             from appeals.experiments.execution import planned
             values=np.asarray(planned("additional-second", "predict", len(missing), model.llm.predict_proba, [texts[i] for i in missing],
-                meta.iloc[missing].reset_index(drop=True)),float)
+                None),float)
             if values.shape!=(len(missing),) or not np.isfinite(values).all():
                 if hasattr(model,'stage_counts'):
                     model.stage_counts['llm_fallback']+=len(missing)

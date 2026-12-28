@@ -117,7 +117,10 @@ def _part(by_id: pd.DataFrame, ids: list[str]) -> tuple[list[str], np.ndarray, p
 
 
 def _predict(method, texts: list[str], meta: pd.DataFrame) -> np.ndarray:
-    scores = np.asarray(method.predict_proba(texts, meta), dtype=float)
+    from appeals.models.hybrid import Hybrid
+    # Идентификаторы нужны только для журнала маршрутизации.
+    routing = meta[["id"]] if isinstance(method, Hybrid) else None
+    scores = np.asarray(method.predict_proba(texts, routing), dtype=float)
     if scores.shape != (len(texts),):
         raise HarnessError(f"predict_proba вернул форму {scores.shape}, ожидалась ({len(texts)},)")
     return scores

@@ -99,7 +99,7 @@ class LLMPrompt:
     def examples_texts(self) -> list[str]:
         return [text for text, _ in self.examples]
 
-    def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame) -> LLMPrompt:
+    def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame | None) -> LLMPrompt:
         """Выбрать `k_shot` примеров поровну по классам (нечётное — лишний «ЦБ»); больше ничего."""
         if self.k_shot == 0:
             self.examples = []
@@ -199,7 +199,7 @@ class LLMPrompt:
         """Оценка одного обращения способом из `frozen_state()["scoring"]`; `NaN` — отказ."""
         return self._score(text, self._scoring_mode())
 
-    def predict_proba(self, texts: list[str], meta: pd.DataFrame) -> np.ndarray:
+    def predict_proba(self, texts: list[str], meta: pd.DataFrame | None) -> np.ndarray:
         return np.array([self.score(t) for t in texts], dtype=float)
 
     def frozen_state(self) -> dict:

@@ -18,10 +18,10 @@ class AllCB:
         self.settings = settings
         self.cost = CostLog()
 
-    def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame) -> AllCB:
+    def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame | None) -> AllCB:
         return self
 
-    def predict_proba(self, texts: list[str], meta: pd.DataFrame) -> np.ndarray:
+    def predict_proba(self, texts: list[str], meta: pd.DataFrame | None) -> np.ndarray:
         return np.ones(len(texts), dtype=float)
 
     def frozen_state(self) -> dict:

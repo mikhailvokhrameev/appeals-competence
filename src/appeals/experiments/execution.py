@@ -121,5 +121,9 @@ def fit_operation(spec):
 def train_model(suffix, spec, settings, parts):
     from appeals.models import registry
     model = planned(suffix + '/build', 'build', 0, registry.build, spec, settings)
-    planned(suffix, fit_operation(spec), len(parts[0]), model.fit, *parts)
+    from appeals.models.hybrid import Hybrid
+    texts, labels, meta = parts
+    # Группы нужны только для внутреннего разбиения гибрида.
+    groups = meta[["group"]] if isinstance(model, Hybrid) else None
+    planned(suffix, fit_operation(spec), len(texts), model.fit, texts, labels, groups)
     return model

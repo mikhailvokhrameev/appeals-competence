@@ -79,7 +79,7 @@ def test_unknown_code_raises(tmp_path):
     p = _write(tmp_path / "a.jsonl", [_row(1, outcome_code="NEW-CODE")])
     with pytest.raises(UnknownCodeError) as e:
         load_labeled([p], RULE)
-    assert "NEW-CODE" in str(e.value) and "Q1" not in str(e.value)
+    assert "NEW-CODE" not in str(e.value) and "Q1" not in str(e.value)
 
 
 def test_missing_field_raises(tmp_path):
@@ -227,3 +227,27 @@ def test_hash_covers_all_significant_fields(sample_df, field, value):
         value = not bool(changed.loc[0, field])
     changed.loc[0, field] = value
     assert data_hash(changed) != data_hash(sample_df)
+
+def test_expert_outcomes_preserved_for_identical_text(tmp_path):
+    outcomes = ["SYN-OTHER", "SYN-CB", "SYN-CB-442", "SYN-MIXED"]
+    rule = LabelRule({"SYN-OTHER"}, set(outcomes))
+    rows = [_row(i, text="Прошу помочь", outcome_code=code, label=0,
+                 registry={"organization": i}) for i, code in enumerate(outcomes)]
+    frame = load_labeled([_write(tmp_path / "a.jsonl", rows)], rule)
+    assert frame.label.tolist() == [0, 1, 1, 1]
+    assert frame.outcome_code.tolist() == outcomes
+    assert frame.columns.tolist() == COLUMNS
+
+
+def test_ambiguous_outcome_rejected(tmp_path):
+    path = _write(tmp_path / "a.jsonl", [_row(1, outcome_code=["SYN-CB", "SYN-OTHER"])])
+    with pytest.raises(DataValidationError) as error:
+        rule = LabelRule({"SYN-OTHER"}, {"SYN-OTHER", "['SYN-CB', 'SYN-OTHER']"})
+        load_labeled([path], rule)
+    assert "SYN-CB" not in str(error.value)
+
+def test_duplicate_outcome_rejected(tmp_path):
+    path = tmp_path / "a.jsonl"
+    path.write_text(json.dumps(_row(1))[:-1] + ', "outcome_code": "SYN-OTHER"}')
+    with pytest.raises(DataValidationError, match="Неоднозначный"):
+        load_labeled([path], RULE)
