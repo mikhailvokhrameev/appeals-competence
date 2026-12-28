@@ -41,6 +41,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import NotRequired, TypedDict
 from urllib.parse import urlsplit
 
 import pandas as pd
@@ -73,7 +74,15 @@ from appeals.models.registry import UnknownMethodError, uses_llm
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESULTS_DIR = REPO_ROOT / "experiments" / "results"
 SMOKE_RESULTS_DIR = RESULTS_DIR / "smoke"  # в .gitignore: числа на синтетике — не результаты
-SYNTHETIC_DATA = {"dir": "data/synthetic-sample", "labeled": ["labeled.jsonl"],
+
+
+class DataConfig(TypedDict):
+    dir: NotRequired[str]
+    rule: str
+    labeled: list[str]
+
+
+SYNTHETIC_DATA: DataConfig = {"dir": "data/synthetic-sample", "labeled": ["labeled.jsonl"],
                   "rule": "label_rule.yaml"}
 SPLIT_KEYS = ("holdout_frac", "holdout_n_splits", "n_folds", "n_repeats", "near_dup_threshold")
 # Ошибки, о которых достаточно одной строки: сообщения не содержат ID и текстов.
@@ -110,8 +119,33 @@ def _check_synthetic_output(root: Path) -> None:
 
 
 def _load_data(cfg: dict, settings: Settings, synthetic: bool = False) -> pd.DataFrame:
-    data = SYNTHETIC_DATA if synthetic else cfg["data"]
-    base = REPO_ROOT / data["dir"] if data.get("dir") else settings.data_dir
+    data = _data_config(cfg, synthetic)
+    return _load_labeled_data(data, _data_base(data, settings))
+
+
+def _data_config(cfg: dict, synthetic: bool) -> DataConfig:
+    if synthetic:
+        return SYNTHETIC_DATA
+    data = cfg.get("data")
+    if not isinstance(data, dict):
+        raise ConfigError("data: ожидается раздел конфигурации")
+    directory = data.get("dir", "")
+    rule = data.get("rule")
+    labeled = data.get("labeled")
+    if not isinstance(directory, str):
+        raise ConfigError("data.dir: ожидается строка")
+    if not isinstance(rule, str):
+        raise ConfigError("data.rule: ожидается строка")
+    if not isinstance(labeled, list) or not all(isinstance(name, str) for name in labeled):
+        raise ConfigError("data.labeled: ожидается список строк")
+    return DataConfig(dir=directory, rule=rule, labeled=labeled)
+
+
+def _data_base(data: DataConfig, settings: Settings) -> Path:
+    return REPO_ROOT / data["dir"] if data.get("dir") else settings.data_dir
+
+
+def _load_labeled_data(data: DataConfig, base: Path) -> pd.DataFrame:
     for name in (data["rule"], *data["labeled"]):
         if not (base / name).is_file():
             raise DataValidationError(f"нет файла {name} в каталоге данных (data.dir конфига или APPEALS_DATA_DIR)")
@@ -952,9 +986,9 @@ def _check_data(args: argparse.Namespace) -> None:
     if synthetic:
         _check_synthetic_output(SMOKE_RESULTS_DIR)
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-    data = SYNTHETIC_DATA if synthetic else cfg["data"]
-    base = REPO_ROOT / data["dir"] if data.get("dir") else settings.data_dir
-    df = _load_data(cfg, settings, synthetic)  # проверки файлов, правила и повторов id между файлами
+    data = _data_config(cfg, synthetic)
+    base = _data_base(data, settings)
+    df = _load_labeled_data(data, base)
     rule = LabelRule.from_yaml(base / data["rule"])
     for name in data["labeled"]:
         print(f"{name}: строк {len(load_labeled([base / name], rule))}")
@@ -1210,10 +1244,13 @@ def exp3_smoke(args: argparse.Namespace) -> int:
         bind_three_way_policies(spec, dev, df, split, settings, scenarios,
                                 lock_dir=settings.data_dir / 'locks', n_boot=20)
         result = run_holdout(spec, dev, df, split, settings, settings.data_dir / 'locks', n_boot=20)
-        points = json.loads(operating_points(result.three_way_artifact).to_json(orient='records'))
+        artifact = result.three_way_artifact
+        if artifact is None:
+            raise HarnessError("отсутствует артефакт трёх исходов")
+        points = json.loads(operating_points(artifact).to_json(orient='records'))
         summary = {'data_source': 'synthetic', 'deployment_point_admitted': False,
                    'source_protocol_hash': source_hash,
-                   'protocol_hash': result.three_way_artifact.protocol_hash, 'scenarios': points}
+                   'protocol_hash': artifact.protocol_hash, 'scenarios': points}
         (root / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
     except (OSError, ValueError, *CLEAN_ERRORS):
         _fail('синтетический эксперимент 3 не завершён; укажите новый каталог и проверьте состояние')
@@ -1319,7 +1356,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.data != "synthetic":
                 raise ValueError("защищённый запуск требует отдельного допуска автора")
             _check_synthetic_output(args.out)
-            prepare(REPO_ROOT, args.config, args.out, SYNTHETIC_DATA)
+            prepare(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA))
         except (ValueError, OSError, yaml.YAMLError) as error:
             print(f"ошибка: {error}", file=sys.stderr)
             return 2
@@ -1330,7 +1367,7 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             _check_synthetic_output(args.out)
-            execute(REPO_ROOT, args.config, args.out, SYNTHETIC_DATA)
+            execute(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA))
         except (ConfigError, ValueError, OSError, yaml.YAMLError) as error:
             print(f"ошибка: {error}", file=sys.stderr)
             return 2
@@ -1341,7 +1378,7 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             _check_synthetic_output(args.out)
-            execute(REPO_ROOT, args.config, args.out, SYNTHETIC_DATA)
+            execute(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA))
         except (BudgetError, ConfigError, ValueError, OSError, yaml.YAMLError) as error:
             print(f"ошибка: {error}", file=sys.stderr)
             return 2
@@ -1352,7 +1389,7 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             _check_synthetic_output(args.out)
-            execute(REPO_ROOT, args.config, args.out, SYNTHETIC_DATA)
+            execute(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA))
         except (BudgetError, ConfigError, ValueError, OSError, yaml.YAMLError) as error:
             print(f"ошибка: {error}", file=sys.stderr)
             return 2
@@ -1364,7 +1401,7 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             _check_synthetic_output(args.out)
-            execute(REPO_ROOT, args.config, args.out, SYNTHETIC_DATA, include_average=args.include_average)
+            execute(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA), include_average=args.include_average)
         except (ValueError, OneJevError, OSError, yaml.YAMLError) as error:
             print(f"ошибка: {error}", file=sys.stderr)
             return 2

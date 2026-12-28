@@ -539,6 +539,24 @@ def test_check_data_synthetic_prints_aggregates(env, tmp_path, capsys, monkeypat
     assert not (tmp_path / "smoke").exists()
 
 
+@pytest.mark.parametrize("explicit", [True, False])
+def test_check_data_multiple_files(env, tmp_path, capsys, explicit):
+    source = cli.REPO_ROOT / "data" / "synthetic-sample"
+    directory = tmp_path / "explicit" if explicit else env[0]
+    directory.mkdir()
+    data = {"rule": "label_rule.yaml", "labeled": ["first.jsonl", "second.jsonl"]}
+    if explicit:
+        data["dir"] = str(directory)
+    (directory / data["rule"]).write_bytes((source / data["rule"]).read_bytes())
+    rows = (source / "labeled.jsonl").read_bytes().splitlines(keepends=True)
+    for name, part in zip(data["labeled"], (rows[:1], rows[1:]), strict=True):
+        (directory / name).write_bytes(b"".join(part))
+    code, out = _check(capsys, _config(tmp_path, data=data))
+    assert code == 0
+    assert "first.jsonl: строк 1" in out
+    assert f"second.jsonl: строк {len(rows) - 1}" in out
+
+
 def test_check_data_reports_split_mismatch(env, capsys):
     data, results = env
     _run("dev", results)
@@ -565,6 +583,15 @@ def _clean_exit(capsys, call):
     err = capsys.readouterr().err.strip()
     assert err.startswith("ошибка: ") and len(err.splitlines()) == 1 and "Traceback" not in err
     return err
+
+
+@pytest.mark.parametrize("field, value", [("dir", ["d"]), ("rule", ["rule.yaml"]), ("labeled", "a.jsonl"),
+                                         ("labeled", ["a.jsonl", 1])])
+def test_invalid_data_paths(env, tmp_path, capsys, field, value):
+    data = {"dir": str(tmp_path), "rule": "rule.yaml", "labeled": ["a.jsonl"], field: value}
+    cfg = _config(tmp_path, data=data)
+    for command in (lambda: cli.main(["check-data", str(cfg)]), lambda: _run("dev", env[1], config=cfg)):
+        assert f"data.{field}" in _clean_exit(capsys, command)
 
 
 def test_missing_labeled_file_clean_error(env, tmp_path, capsys):

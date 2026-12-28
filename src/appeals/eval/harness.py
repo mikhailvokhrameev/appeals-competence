@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
@@ -28,9 +29,12 @@ from appeals.eval.bootstrap import group_bootstrap_ci
 from appeals.eval.metrics import best_threshold, binary_metrics, pr_auc
 from appeals.models import registry
 from appeals.models.base import CostLog
-from appeals.experiments.protocol import (ProtocolError, artifact_identity, runtime_identity, freeze_protocol,
+from appeals.experiments.protocol import (Reservation, ProtocolError, artifact_identity, runtime_identity, freeze_protocol,
     digest as protocol_digest, atomic_bytes, atomic_json, snapshot_model, restore_model, reserve_holdout,
     grouped_holdout_reserved)
+
+if TYPE_CHECKING:
+    from appeals.experiments.exp3 import ThreeWayArtifact
 
 CI_METRICS = ("precision", "recall", "fbeta", "pr_auc")
 OVERRIDES_LOG = "overrides.log"
@@ -87,6 +91,9 @@ class HoldoutResult:
     config_hash: str = ""
     frozen: dict = field(default_factory=dict)  # frozen_state() метода, обученного на всём dev
     evaluations: int = 0  # оценок отложенной выборки этим методом на этом разбиении и данных, включая эту
+    three_way_artifact: ThreeWayArtifact | None = None
+    reservation: Reservation | None = None
+    forced: bool = False
 
 
 def _canonical(obj) -> str:
@@ -278,7 +285,7 @@ def validate_evaluation(dev, beta, n_boot, seed):
 
 def complete_holdout(result, lock_dir, *, published):
     """Update both statuses under the active lease; only a successful writer marks publication."""
-    if result.reservation.stream.closed:
+    if result.reservation is None or result.reservation.stream.closed:
         raise HarnessError('publication requires the active holdout lease')
     status = STATUS_WRITTEN if published else STATUS_PREDICTIONS
     set_lock_status(lock_dir, result.config_hash, status)
@@ -920,6 +927,16 @@ class PendingHoldout:
     cost: CostLog  # затраты метода (сам обученный метод не хранится: он может держать большую модель)
     frozen: dict  # frozen_state() метода, обученного на всём dev
     stages: dict[str, int] | None = None  # сумма stage_counts метода, если они есть
+    three_way_artifact: ThreeWayArtifact | None = None
+    reservation: Reservation = field(kw_only=True)
+    evaluations: int = field(kw_only=True)
+    forced: bool = field(kw_only=True)
+    evaluation: dict = field(kw_only=True)
+    routing: dict = field(default_factory=dict)
+
+    @property
+    def reservation_directory(self) -> Path:
+        return self.reservation.directory
 
 
 def _holdout_key(method_spec: dict, dev: DevResult, df: pd.DataFrame, split: Split) -> tuple[str, str, str, str]:
@@ -1100,13 +1117,10 @@ def prepare_holdout(
         if reservation is not None:
             reservation.finish('failed')
         raise
-    pending = PendingHoldout(name, digest, fingerprint, dhash, locks, y, p, method.cost, frozen,
-                          _add_stages(None, method))
-    pending.reservation_directory = reservation.directory
-    pending.reservation = reservation
-    pending.evaluations = evaluations
-    pending.forced = reservation.state["forced"]
-    pending.evaluation = evaluation
+    pending = PendingHoldout(
+        name, digest, fingerprint, dhash, locks, y, p, method.cost, frozen, _add_stages(None, method),
+        reservation=reservation, evaluations=evaluations, forced=reservation.state["forced"], evaluation=evaluation,
+    )
     if policies:
         from appeals.experiments.exp3 import ThreeWayArtifact
         pending.three_way_artifact=ThreeWayArtifact(reservation.directory,seal_directory,
@@ -1117,7 +1131,7 @@ def prepare_holdout(
 
 def check_holdout_reservation(pending: PendingHoldout) -> int:
     """Check the open lease and return its existing pre-prediction audit count."""
-    if not hasattr(pending, 'reservation') or pending.reservation.stream.closed:
+    if pending.reservation.stream.closed:
         raise HarnessError('holdout must be atomically reserved before predicting')
     return pending.evaluations
 
@@ -1152,12 +1166,11 @@ def score_holdout(
         metrics["stages"] = _stage_shares(pending.stages)
     subgroups = {"banks": evaluate(banks), "other": evaluate(~banks)}
     scores = pd.DataFrame({"id": split.holdout_ids, "score": p})
-    result = HoldoutResult(scores, metrics, subgroups, pending.cost, pending.digest,
-                         pending.frozen, evaluations)
-    result.reservation = getattr(pending, 'reservation', None)
-    result.forced = pending.forced
-    if hasattr(pending,'three_way_artifact'):
-        result.three_way_artifact=pending.three_way_artifact
+    result = HoldoutResult(
+        scores, metrics, subgroups, pending.cost, pending.digest, pending.frozen, evaluations,
+        three_way_artifact=pending.three_way_artifact, reservation=pending.reservation, forced=pending.forced,
+    )
+    if pending.three_way_artifact is not None:
         result.metrics['routing']=pending.routing
     return result
 

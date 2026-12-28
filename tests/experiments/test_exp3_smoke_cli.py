@@ -19,3 +19,15 @@ def test_synthetic_experiment_three_runs_once_and_reports_quality(tmp_path):
     assert result['source_protocol_hash'] != result['protocol_hash']
     with pytest.raises(SystemExit):
         cli.main(['exp3-smoke', '--out', str(output)])
+
+
+def test_exp3_requires_artifact(tmp_path, monkeypatch, capsys):
+    from appeals.eval import harness
+
+    monkeypatch.setattr(harness, "run_holdout", lambda *args, **kwargs: harness.HoldoutResult(None, {}, {}, None))
+    output = tmp_path / "exp3"
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["exp3-smoke", "--out", str(output)])
+    assert exc.value.code == 2
+    assert "ошибка:" in capsys.readouterr().err
+    assert not (output / "summary.json").exists()
