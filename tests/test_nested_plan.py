@@ -30,3 +30,22 @@ def test_nested_plan(tmp_path):
     path.write_text("{}")
     assert main(args) != 0
     assert path.read_text() == "{}"
+
+
+def test_changed_data_rejected(tmp_path, monkeypatch):
+    from appeals.experiments import nested_plan
+
+    args = ["nested-plan", "experiments/configs/nested_v1.yaml", "--out", str(tmp_path)]
+    assert main(args) == 0
+    path = tmp_path / "nested-plan.json"
+    original = path.read_bytes()
+    load = nested_plan.load_labeled
+
+    def changed(*args):
+        frame = load(*args)
+        frame.loc[frame.index[0], "text"] += " "
+        return frame
+
+    monkeypatch.setattr(nested_plan, "load_labeled", changed)
+    assert main(args) != 0
+    assert path.read_bytes() == original

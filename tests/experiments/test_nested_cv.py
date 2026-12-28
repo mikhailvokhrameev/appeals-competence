@@ -140,3 +140,34 @@ def test_baseline_and_cascade_controls_predict_same_outer_positions(settings, mo
         for _, method_rows in rows.groupby("method"):
             assert list(zip(method_rows.repeat, method_rows.fold)) == coordinates
     assert set(cascade_rows.method) == {"cascade", "cascade_first_stage", "cascade_verify_all"}
+
+
+def test_nested_rejects_class_in_too_few_groups():
+    dev = synthetic_dev()
+    dev["label"] = (dev.group < 4).astype(int)
+    with pytest.raises(ValueError, match="5 groups per class"):
+        build_nested_folds(dev, seed=42)
+
+
+def test_nested_unequal_groups_cover_380_rows():
+    sizes = np.tile([1, 2, 3, 4], 38)
+    groups = np.repeat(np.arange(len(sizes)), sizes)
+    dev = pd.DataFrame(dict(id=np.arange(380), group=groups,
+                            label=groups // 4 % 2, banks=groups // 8 % 2))
+    folds = build_nested_folds(dev, seed=20261022, k_values=(4,))
+    again = build_nested_folds(dev, seed=20261022, k_values=(4,))
+    for repeat in range(3):
+        parts = [f for f in folds if f["repeat"] == repeat]
+        assert len(parts) == 5
+        assert sorted(i for f in parts for i in f["val_idx"]) == list(range(380))
+    for fold, other in zip(folds, again, strict=True):
+        np.testing.assert_array_equal(fold["val_idx"], other["val_idx"])
+        train = fold["train_idx"]
+        assert len(fold["inner_folds"]) == 5
+        checks = [train[val] for _, val in fold["inner_folds"]]
+        assert sorted(np.concatenate(checks)) == sorted(train)
+        for part in [fold["val_idx"], *checks]:
+            assert set(groups[part]).isdisjoint(groups[np.setdiff1d(dev.index, part)])
+            assert set(dev.label.iloc[part]) == {0, 1}
+        for (_, val), (_, second) in zip(fold["inner_folds"], other["inner_folds"], strict=True):
+            np.testing.assert_array_equal(val, second)
