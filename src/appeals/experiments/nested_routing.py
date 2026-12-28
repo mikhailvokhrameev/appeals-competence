@@ -1,0 +1,184 @@
+"""Joint selection on pooled inner predictions, with full outer stage controls."""
+
+from dataclasses import asdict
+from fractions import Fraction
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+import pandas as pd
+
+from appeals.config import Settings
+from appeals.eval.metrics import binary_metrics
+from appeals.eval.results import _dumps
+from appeals.eval.routing import RoutingPolicy, apply_routing, fit_routing
+from appeals.experiments.budget import request_context
+from appeals.experiments.nested_baselines import Trial, choose_trial, inner_scores, select_threshold
+from appeals.experiments.nested_llm import Predictions
+from appeals.experiments.nested_plan import prepare
+from appeals.models.base import CostLog
+from appeals.models.registry import build
+
+
+def select_pair(labels: np.ndarray, pairs: dict) -> dict:
+    trials = []
+    eligible = {}
+    for variant, (first, second) in pairs.items():
+        first, second = np.asarray(first), np.asarray(second)
+        trial = {"variant": variant, "policy": None, "fbeta": None}
+        trials.append(trial)
+        if not (np.isfinite(first).all() and np.isfinite(second).all()):
+            continue
+        policy = fit_routing(labels, first, second, np.ones(len(labels)), .5)
+        decisions = apply_routing(first, second, policy)
+        calls = int(((first >= policy.low) & (first < policy.high)).sum())
+        tp = int(labels @ decisions)
+        quality = Fraction(5 * tp, 4 * int(decisions.sum()) + int(labels.sum()))
+        trial.update(
+            policy={key: value if np.isfinite(value) else str(value)
+                    for key, value in asdict(policy).items()},
+            fbeta=float(quality), second_calls=calls,
+            first_threshold=select_threshold(labels, first)[0],
+            second_threshold=select_threshold(labels, second)[0],
+        )
+        eligible[variant] = Trial(trial, .5, quality, CostLog(llm_calls=calls))
+    selected = choose_trial(list(eligible.values())).spec if eligible else {
+        "variant": None, "policy": None, "fbeta": None,
+    }
+    return {**selected, "trials": trials}
+
+
+def _result(labels, decisions):
+    complete = np.isfinite(decisions).all()
+    return {
+        "decisions": [int(d) if np.isfinite(d) else None for d in decisions],
+        "metrics": binary_metrics(labels, decisions) if complete else None,
+        "status": "complete" if complete else "incomplete",
+        "coverage": float(np.isfinite(decisions).mean()),
+    }
+
+
+def evaluate_pair(chosen: dict, labels: np.ndarray, first, second) -> dict:
+    first, second = np.asarray(first), np.asarray(second)
+    policy = RoutingPolicy(**{key: float(value) for key, value in chosen["policy"].items()})
+    routed = (first >= policy.low) & (first < policy.high)
+    valid = np.isfinite(first) & (~routed | np.isfinite(second))
+    decisions = np.full(len(labels), np.nan)
+    decisions[valid] = apply_routing(first[valid], second[valid], policy)
+    controls = {}
+    for name, scores in (("first", first), ("second", second)):
+        threshold = chosen[name + "_threshold"]
+        control = np.where(np.isfinite(scores), scores >= threshold, np.nan)
+        controls[name] = {"scores": scores.tolist(), **_result(labels, control)}
+    baseline = first >= chosen["first_threshold"]
+    comparable = valid & routed
+    return {
+        **_result(labels, decisions), **controls, "routed": routed.tolist(),
+        "second_calls": int(routed.sum()), "call_share": float(routed.mean()),
+        "corrected": int((comparable & (baseline != labels) & (decisions == labels)).sum()),
+        "spoiled": int((comparable & (baseline == labels) & (decisions != labels)).sum()),
+    }
+
+
+def _predict(spec, train, parts, settings):
+    predictions = Predictions()
+    for part in parts:
+        predictions.evaluate(spec, train.drop(index=part), train.loc[part, "text"].tolist(), settings)
+    return predictions
+
+
+def _select(plan, train, parts, settings):
+    ids = [row for part in parts for row in part]
+    labels = train.loc[ids, "label"].to_numpy()
+    stages = {}
+    for method in ("llm_zero", "llm_verify", "llm_few"):
+        for name, spec in plan["llm_candidates"][method].items():
+            stages[method, name] = (spec, _predict(spec, train, parts, settings))
+
+    encoders = []
+    encoder_predictions = {}
+    for spec in plan["baseline_candidates"]["encoder_lr"]:
+        scores, cost = inner_scores(spec, train, parts, settings)
+        threshold, quality = select_threshold(labels, scores)
+        encoders.append(Trial(spec, threshold, quality, cost))
+        encoder_predictions[spec["class_weight"], spec["C"]] = Predictions(scores.tolist(), cost)
+    selected = choose_trial(encoders)
+    encoder = (selected.spec, encoder_predictions[selected.spec["class_weight"], selected.spec["C"]])
+
+    procedures = {}
+    for method in ("cascade", "hybrid"):
+        pairs = {}
+        components = {}
+        for variant in plan["procedures"][method]:
+            if method == "cascade":
+                left, right = variant.split("_")
+                first, second = stages["llm_zero", left], stages["llm_verify", right]
+            else:
+                first, second = encoder, stages["llm_few", variant]
+            pairs[variant] = (first[1].scores, second[1].scores)
+            components[variant] = {
+                name: {"spec": spec, **predictions.diagnostics()}
+                for name, (spec, predictions) in zip(("first", "second"), (first, second), strict=True)
+            }
+        chosen = select_pair(labels, pairs)
+        for trial in chosen["trials"]:
+            trial.update(components[trial["variant"]])
+        if method == "hybrid":
+            chosen["encoder_trials"] = [{**asdict(trial), "fbeta": float(trial.fbeta)} for trial in encoders]
+        if chosen["variant"] is not None:
+            chosen.update(components[chosen["variant"]])
+        procedures[method] = chosen
+    return procedures
+
+
+def _outer(chosen, train, test, settings):
+    if chosen["variant"] is None:
+        return {"status": "no_complete_inner_variant", "decisions": [None] * len(test), "metrics": None}
+    predictions = {}
+    for name in ("first", "second"):
+        spec = chosen[name]["spec"]
+        stage = Predictions()
+        if spec["method"] == "encoder_lr":
+            model = build(spec, settings).fit(train.text.tolist(), train.label.to_numpy(), None)
+            stage.scores = model.predict_proba(test.text.tolist(), None).tolist()
+            stage.cost = model.cost
+        else:
+            stage.evaluate(spec, train, test.text.tolist(), settings)
+        predictions[name] = stage
+    result = evaluate_pair(chosen, test.label.to_numpy(), predictions["first"].scores,
+                           predictions["second"].scores)
+    for name, stage in predictions.items():
+        result[name].update(stage.diagnostics())
+    return result
+
+
+def run_routing(plan: dict, dev: pd.DataFrame, destination: Path) -> None:
+    if plan["kind"] != "synthetic_plan" or destination.exists():
+        raise ValueError("требуется синтетический план и новый каталог результата")
+    settings = Settings(data_dir=destination, cache_dir=destination / "cache", fake_backends=True)
+    dev = dev.assign(id=dev.id.astype(str)).sort_values("id").set_index("id")
+    selections, results = [], []
+    with request_context(max_input_tokens=8192, context_window=8192 + 64, stage="nested-routing-smoke",
+                         count_tokens=lambda messages: sum(len(m["content"].split()) for m in messages)):
+        for fold in plan["folds"]:
+            train = dev.drop(index=fold["test"])
+            test = dev.loc[fold["test"]]
+            selected = _select(plan, train, fold["inner"], settings)
+            key = {"repeat": fold["repeat"], "fold": fold["fold"]}
+            selections.append({**key, "procedures": selected})
+            results.append({
+                **key, "ids": fold["test"],
+                "procedures": {
+                    method: _outer(chosen, train, test, settings) for method, chosen in selected.items()
+                },
+            })
+    with TemporaryDirectory(dir=destination.parent) as staging:
+        staged = Path(staging)
+        (staged / "selections.json").write_text(_dumps(selections), encoding="utf-8")
+        (staged / "outer.json").write_text(_dumps(results), encoding="utf-8")
+        staged.rename(destination)
+
+
+def execute(root: Path, config: Path, out: Path, data: dict) -> None:
+    plan, dev = prepare(root, config, out, data)
+    run_routing(plan, dev, out / "routing")

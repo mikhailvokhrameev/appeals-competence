@@ -1234,6 +1234,9 @@ def main(argv: list[str] | None = None) -> int:
     llm_nested = sub.add_parser("nested-llm-smoke", help="синтетическая вложенная оценка самостоятельных LLM")
     llm_nested.add_argument("config", type=Path)
     llm_nested.add_argument("--out", required=True, type=Path)
+    routing_nested = sub.add_parser("nested-routing-smoke", help="синтетическая вложенная оценка каскада и гибрида")
+    routing_nested.add_argument("config", type=Path)
+    routing_nested.add_argument("--out", required=True, type=Path)
     onejev_nested = sub.add_parser("nested-onejev-smoke", help="синтетическая вложенная оценка OneJev")
     onejev_nested.add_argument("config", type=Path)
     onejev_nested.add_argument("--out", required=True, type=Path)
@@ -1343,6 +1346,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ошибка: {error}", file=sys.stderr)
             return 2
         print("Синтетическая вложенная оценка самостоятельных LLM завершена")
+        return 0
+    if args.command == "nested-routing-smoke":
+        from appeals.experiments.nested_routing import execute
+
+        try:
+            _check_synthetic_output(args.out)
+            execute(REPO_ROOT, args.config, args.out, SYNTHETIC_DATA)
+        except (BudgetError, ConfigError, ValueError, OSError, yaml.YAMLError) as error:
+            print(f"ошибка: {error}", file=sys.stderr)
+            return 2
+        print("Синтетическая вложенная оценка каскада и гибрида завершена")
         return 0
     if args.command == "nested-onejev-smoke":
         from appeals.experiments.nested_onejev import execute

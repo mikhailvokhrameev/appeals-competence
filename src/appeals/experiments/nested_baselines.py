@@ -53,7 +53,7 @@ def _scores(model: Method, texts: list[str]) -> np.ndarray:
     return scores
 
 
-def _trial(spec: dict, train: pd.DataFrame, inner: list[list[str]], settings: Settings) -> Trial:
+def inner_scores(spec: dict, train: pd.DataFrame, inner: list[list[str]], settings: Settings) -> tuple[np.ndarray, CostLog]:
     oof = []
     cost = CostLog()
     for ids in inner:
@@ -61,8 +61,13 @@ def _trial(spec: dict, train: pd.DataFrame, inner: list[list[str]], settings: Se
         model = build(spec, settings).fit(fit.text.tolist(), fit.label.to_numpy(), None)
         oof.append(_scores(model, train.loc[ids, "text"].tolist()))
         cost.add(model.cost)
+    return np.concatenate(oof), cost
+
+
+def _trial(spec: dict, train: pd.DataFrame, inner: list[list[str]], settings: Settings) -> Trial:
+    scores, cost = inner_scores(spec, train, inner, settings)
     ids = [appeal_id for part in inner for appeal_id in part]
-    threshold, fbeta = select_threshold(train.loc[ids, "label"].to_numpy(), np.concatenate(oof))
+    threshold, fbeta = select_threshold(train.loc[ids, "label"].to_numpy(), scores)
     return Trial(spec, threshold, fbeta, cost)
 
 
