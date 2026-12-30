@@ -1264,6 +1264,7 @@ def main(argv: list[str] | None = None) -> int:
     nested = sub.add_parser("nested-plan", help="Проверка профиля вложенной CV на синтетике")
     nested.add_argument("config", type=Path)
     nested.add_argument("--out", required=True, type=Path)
+    nested.add_argument("--max-requests", type=int)
     nested.add_argument("--data", choices=["synthetic", "real"], default="synthetic")
     baselines = sub.add_parser("nested-baselines-smoke", help="синтетическая вложенная оценка базовых процедур")
     baselines.add_argument("config", type=Path)
@@ -1356,11 +1357,14 @@ def main(argv: list[str] | None = None) -> int:
             if args.data != "synthetic":
                 raise ValueError("защищённый запуск требует отдельного допуска автора")
             _check_synthetic_output(args.out)
-            prepare(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA))
+            plan, _ = prepare(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA),
+                              max_requests=args.max_requests)
         except (ValueError, OSError, yaml.YAMLError) as error:
             print(f"ошибка: {error}", file=sys.stderr)
             return 2
-        print("Проверен синтетический план вложенной CV")
+        budget = plan["budget"]
+        print(f"Логических вызовов {budget['logical']}, уникальных запросов {budget['unique']}, "
+              f"верхняя граница исполнения {budget['execution_bound']}")
         return 0
     if args.command == "nested-baselines-smoke":
         from appeals.experiments.nested_baselines import execute

@@ -14,6 +14,7 @@ from appeals.eval.metrics import binary_metrics
 from appeals.eval.results import _dumps
 from appeals.experiments.budget import request_context
 from appeals.experiments.nested_baselines import Trial, choose_trial, select_threshold
+from appeals.experiments.nested_cache import CachedVotes, RequestCache, digest
 from appeals.experiments.nested_plan import prepare
 from appeals.models.base import CostLog
 from appeals.models.llm.prompting import LLMPrompt
@@ -25,14 +26,21 @@ class Predictions:
     scores: list[float] = field(default_factory=list)
     cost: CostLog = field(default_factory=CostLog)
     vote_failures: Counter[str] = field(default_factory=Counter)
+    per_record: list[CostLog] = field(default_factory=list)
 
-    def evaluate(self, spec: dict, fit: pd.DataFrame, texts: list[str], settings: Settings) -> None:
+    def evaluate(self, spec: dict, fit: pd.DataFrame, texts: list[str], settings: Settings,
+                 cache: RequestCache | None = None) -> None:
         model = build(spec, settings)
         if not isinstance(model, LLMPrompt):
             raise ValueError("expected a standalone LLM prompt")
+        if cache is not None:
+            model.client = CachedVotes(cache)
         model.fit(fit.text.tolist(), fit.label.to_numpy(), fit.reset_index()[["id"]])
-        self.scores.extend(model.predict_proba(texts, None).tolist())
-        self.cost.add(model.cost)
+        for text in texts:
+            model.cost = CostLog()
+            self.scores.append(model.score(text))
+            self.per_record.append(model.cost)
+            self.cost.add(model.cost)
         self.vote_failures.update(model.vote_failures)
 
     def diagnostics(self) -> dict:
@@ -44,7 +52,8 @@ class Predictions:
         }
 
 
-def _select(specs: dict, variants: list[str], train: pd.DataFrame, parts: list[list[str]], settings: Settings) -> dict:
+def _select(specs: dict, variants: list[str], train: pd.DataFrame, parts: list[list[str]], settings: Settings,
+            cache: RequestCache | None = None) -> dict:
     trials = []
     eligible = {}
     ids = [appeal_id for part in parts for appeal_id in part]
@@ -53,7 +62,7 @@ def _select(specs: dict, variants: list[str], train: pd.DataFrame, parts: list[l
         spec = specs[variant]
         predictions = Predictions()
         for part in parts:
-            predictions.evaluate(spec, train.drop(index=part), train.loc[part, "text"].tolist(), settings)
+            predictions.evaluate(spec, train.drop(index=part), train.loc[part, "text"].tolist(), settings, cache)
         diagnostics = predictions.diagnostics()
         threshold = fbeta = None
         if not diagnostics["n_missing"]:
@@ -85,12 +94,13 @@ def _select(specs: dict, variants: list[str], train: pd.DataFrame, parts: list[l
     }
 
 
-def _outer(chosen: dict, train: pd.DataFrame, test: pd.DataFrame, settings: Settings) -> dict:
+def _outer(chosen: dict, train: pd.DataFrame, test: pd.DataFrame, settings: Settings,
+            cache: RequestCache | None = None) -> dict:
     predictions = Predictions()
     if chosen["spec"] is None:
         predictions.scores = [float("nan")] * len(test)
     else:
-        predictions.evaluate(chosen["spec"], train, test.text.tolist(), settings)
+        predictions.evaluate(chosen["spec"], train, test.text.tolist(), settings, cache)
     scores = [score if np.isfinite(score) else None for score in predictions.scores]
     diagnostics = predictions.diagnostics()
     threshold = chosen["threshold"]
@@ -106,7 +116,7 @@ def _outer(chosen: dict, train: pd.DataFrame, test: pd.DataFrame, settings: Sett
     }
 
 
-def run_llm(plan: dict, dev: pd.DataFrame, destination: Path) -> None:
+def run_llm(plan: dict, dev: pd.DataFrame, destination: Path, cache: RequestCache | None = None) -> None:
     """Write synthetic inner comparisons and one outer result per procedure."""
     if plan["kind"] != "synthetic_plan":
         raise ValueError("expected a synthetic plan")
@@ -125,7 +135,7 @@ def run_llm(plan: dict, dev: pd.DataFrame, destination: Path) -> None:
             train = dev.drop(index=fold["test"])
             test = dev.loc[fold["test"]]
             selected = {
-                method: _select(specs, plan["procedures"][method], train, fold["inner"], settings)
+                method: _select(specs, plan["procedures"][method], train, fold["inner"], settings, cache)
                 for method, specs in specs_by_method.items()
             }
             key = {"repeat": fold["repeat"], "fold": fold["fold"]}
@@ -133,7 +143,7 @@ def run_llm(plan: dict, dev: pd.DataFrame, destination: Path) -> None:
             results.append({
                 **key, "ids": fold["test"],
                 "procedures": {
-                    method: _outer(chosen, train, test, settings) for method, chosen in selected.items()
+                    method: _outer(chosen, train, test, settings, cache) for method, chosen in selected.items()
                 },
             })
 
@@ -146,4 +156,5 @@ def run_llm(plan: dict, dev: pd.DataFrame, destination: Path) -> None:
 
 def execute(root: Path, config: Path, out: Path, data: dict) -> None:
     plan, dev = prepare(root, config, out, data)
-    run_llm(plan, dev, out / "llm")
+    with RequestCache(out, digest(plan)) as cache:
+        run_llm(plan, dev, out / "llm", cache)

@@ -14,6 +14,7 @@ from appeals.data.groups import near_duplicate_groups
 from appeals.data.load import data_hash, load_labeled
 from appeals.data.labels import LabelRule
 from appeals.data.split import grouped_inputs
+from appeals.experiments.nested_budget import schedule
 from appeals.experiments.nested_cv import build_nested_folds
 from appeals.models.onejev import variant_definition
 from appeals.models.registry import resolve_spec
@@ -49,7 +50,7 @@ def _folds(df, profile: dict) -> tuple[list[dict], dict[str, int]]:
     return folds, gid
 
 
-def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_average: bool = False) -> tuple[dict, pd.DataFrame]:
+def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_average: bool = False, max_requests: int | None = None) -> tuple[dict, pd.DataFrame]:
     raw = config.read_bytes()
     profile = yaml.safe_load(raw)
     if not isinstance(profile, dict) or profile.get("mode") != "synthetic":
@@ -137,9 +138,21 @@ def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_a
         "python": platform.python_version(),
         "dependencies": {d.name: d.version for d in distributions()},
     }
+    target = out / "nested-plan.json"
+    if target.exists():
+        previous = json.loads(target.read_bytes())
+        if not isinstance(previous, dict):
+            raise ValueError("несовместимый план, требуется новый каталог")
+        previous_budget = previous.pop("budget", {})
+        if previous != json.loads(json.dumps(plan)) or not isinstance(previous_budget, dict):
+            raise ValueError("несовместимый план, требуется новый каталог")
+        if max_requests is None:
+            max_requests = previous_budget.get("max_requests")
+        elif max_requests != previous_budget.get("max_requests"):
+            raise ValueError("несовместимый план, требуется новый каталог")
+    plan["budget"] = schedule(plan, df, max_requests)
     content = json.dumps(plan, sort_keys=True, ensure_ascii=False).encode()
     out.mkdir(parents=True, exist_ok=True)
-    target = out / "nested-plan.json"
     tmp = NamedTemporaryFile(dir=out, delete=False)
     try:
         with tmp:

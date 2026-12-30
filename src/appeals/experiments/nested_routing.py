@@ -15,6 +15,7 @@ from appeals.eval.routing import RoutingPolicy, apply_routing, fit_routing
 from appeals.experiments.budget import request_context
 from appeals.experiments.nested_baselines import Trial, choose_trial, inner_scores, select_threshold
 from appeals.experiments.nested_llm import Predictions
+from appeals.experiments.nested_cache import RequestCache, digest
 from appeals.experiments.nested_plan import prepare
 from appeals.models.base import CostLog
 from appeals.models.registry import build
@@ -80,20 +81,20 @@ def evaluate_pair(chosen: dict, labels: np.ndarray, first, second) -> dict:
     }
 
 
-def _predict(spec, train, parts, settings):
+def _predict(spec, train, parts, settings, cache):
     predictions = Predictions()
     for part in parts:
-        predictions.evaluate(spec, train.drop(index=part), train.loc[part, "text"].tolist(), settings)
+        predictions.evaluate(spec, train.drop(index=part), train.loc[part, "text"].tolist(), settings, cache)
     return predictions
 
 
-def _select(plan, train, parts, settings):
+def _select(plan, train, parts, settings, cache):
     ids = [row for part in parts for row in part]
     labels = train.loc[ids, "label"].to_numpy()
     stages = {}
     for method in ("llm_zero", "llm_verify", "llm_few"):
         for name, spec in plan["llm_candidates"][method].items():
-            stages[method, name] = (spec, _predict(spec, train, parts, settings))
+            stages[method, name] = (spec, _predict(spec, train, parts, settings, cache))
 
     encoders = []
     encoder_predictions = {}
@@ -131,7 +132,7 @@ def _select(plan, train, parts, settings):
     return procedures
 
 
-def _outer(chosen, train, test, settings):
+def _outer(chosen, train, test, settings, cache):
     if chosen["variant"] is None:
         return {"status": "no_complete_inner_variant", "decisions": [None] * len(test), "metrics": None}
     predictions = {}
@@ -143,16 +144,27 @@ def _outer(chosen, train, test, settings):
             stage.scores = model.predict_proba(test.text.tolist(), None).tolist()
             stage.cost = model.cost
         else:
-            stage.evaluate(spec, train, test.text.tolist(), settings)
+            stage.evaluate(spec, train, test.text.tolist(), settings, cache)
         predictions[name] = stage
     result = evaluate_pair(chosen, test.label.to_numpy(), predictions["first"].scores,
                            predictions["second"].scores)
     for name, stage in predictions.items():
         result[name].update(stage.diagnostics())
+    standalone = CostLog()
+    standalone.add(predictions["first"].cost)
+    for routed, cost in zip(result["routed"], predictions["second"].per_record, strict=True):
+        if routed:
+            standalone.add(cost)
+    result["standalone_cost"] = {
+        "llm_calls": standalone.llm_calls, "tokens_in": standalone.tokens_in,
+        "tokens_out": standalone.tokens_out, "seconds": standalone.seconds + standalone.historical_seconds,
+        "calls_with_prompt_tokens": standalone.calls_with_prompt_tokens,
+        "calls_with_completion_tokens": standalone.calls_with_completion_tokens,
+    }
     return result
 
 
-def run_routing(plan: dict, dev: pd.DataFrame, destination: Path) -> None:
+def run_routing(plan: dict, dev: pd.DataFrame, destination: Path, cache: RequestCache | None = None) -> None:
     if plan["kind"] != "synthetic_plan" or destination.exists():
         raise ValueError("требуется синтетический план и новый каталог результата")
     settings = Settings(data_dir=destination, cache_dir=destination / "cache", fake_backends=True)
@@ -163,13 +175,13 @@ def run_routing(plan: dict, dev: pd.DataFrame, destination: Path) -> None:
         for fold in plan["folds"]:
             train = dev.drop(index=fold["test"])
             test = dev.loc[fold["test"]]
-            selected = _select(plan, train, fold["inner"], settings)
+            selected = _select(plan, train, fold["inner"], settings, cache)
             key = {"repeat": fold["repeat"], "fold": fold["fold"]}
             selections.append({**key, "procedures": selected})
             results.append({
                 **key, "ids": fold["test"],
                 "procedures": {
-                    method: _outer(chosen, train, test, settings) for method, chosen in selected.items()
+                    method: _outer(chosen, train, test, settings, cache) for method, chosen in selected.items()
                 },
             })
     with TemporaryDirectory(dir=destination.parent) as staging:
@@ -181,4 +193,5 @@ def run_routing(plan: dict, dev: pd.DataFrame, destination: Path) -> None:
 
 def execute(root: Path, config: Path, out: Path, data: dict) -> None:
     plan, dev = prepare(root, config, out, data)
-    run_routing(plan, dev, out / "routing")
+    with RequestCache(out, digest(plan)) as cache:
+        run_routing(plan, dev, out / "routing", cache)

@@ -8,6 +8,7 @@ import numpy as np
 
 from appeals.config import Settings
 from appeals.eval.metrics import average_precision, best_threshold, binary_metrics
+from appeals.experiments.nested_cache import RequestCache, digest, onejev_key
 from appeals.experiments.nested_plan import prepare
 from appeals.models.onejev import synthetic_onejev
 
@@ -43,17 +44,21 @@ def execute(root: Path, config: Path, out: Path, data: dict, *, include_average:
     settings = Settings(data_dir=out / "_state", cache_dir=out / "_state/cache", fake_backends=True)
     rows_by_variant = {}
     calls = 0
-    for variant in plan["onejev_definitions"]:
-        question, order = variant.split("/")
-        model = synthetic_onejev(settings, question_version=question, order=order)
-        # Each HTTP response is synchronous and belongs to exactly one request.
-        # Attach the ID at that boundary, before combining the score streams.
-        rows_by_variant[question, order] = [
-            (appeal_id, model.predict_proba([text], None).item())
-            for appeal_id, text in dev.text.items()
-        ]
-        calls += model.cost.llm_calls
-    if calls != plan["onejev_unique_stub_requests"]:
+    hits = 0
+    with RequestCache(out, digest(plan)) as cache:
+        for variant in plan["onejev_definitions"]:
+            question, order = variant.split("/")
+            model = synthetic_onejev(settings, question_version=question, order=order)
+            rows = []
+            for appeal_id, text in dev.text.items():
+                key = onejev_key(variant, text)
+                score, hit = cache.fetch(key, lambda: model.predict_proba([text], None).item())
+                rows.append((appeal_id, score))
+                hits += int(hit)
+            rows_by_variant[question, order] = rows
+            calls += model.cost.llm_calls
+        totals = cache.totals("OneJev")
+    if calls + hits != plan["onejev_unique_stub_requests"]:
         raise ValueError("unexpected number of OneJev requests")
     questions = list(dict.fromkeys(question for question, _ in rows_by_variant))
     for question in questions:
@@ -112,7 +117,8 @@ def execute(root: Path, config: Path, out: Path, data: dict, *, include_average:
     payload = {
         "data": "synthetic", "backend": "stub", "beta": .5, "split_hash": plan["split_hash"],
         "include_average": include_average, "variant_definitions": plan["onejev_definitions"],
-        "candidates": candidates, "synthetic_requests": calls, "folds": folds,
+        "candidates": candidates, "synthetic_requests": calls + hits, "attempts": calls, "cache_hits": hits,
+        "cumulative_cost": totals, "folds": folds,
         "repeats": repeats, "mean_repeat_fbeta": float(np.mean([row["fbeta"] for row in repeats])),
         "tie_break": ["calls_per_appeal", "candidate_order"],
         "comparable_input_tokens": None,
