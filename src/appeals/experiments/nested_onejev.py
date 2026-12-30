@@ -76,6 +76,7 @@ def execute(root: Path, config: Path, out: Path, data: dict, *, include_average:
             for appeal_id in ids
         })
     folds = []
+    outer = []
     table_rows = []
     predictions_by_repeat: dict[int, dict[str, bool]] = {}
     for fold in plan["folds"]:
@@ -103,6 +104,8 @@ def execute(root: Path, config: Path, out: Path, data: dict, *, include_average:
         repeat_predictions.update(zip(test, predictions[winner].tolist(), strict=True))
         sensitivity = {}
         fold_key = {"repeat": fold["repeat"], "fold": fold["fold"]}
+        decisions = predictions[winner].astype(int).tolist()
+        outer.append({**fold_key, "ids": test, "procedures": {"onejev": {"decisions": decisions}}})
         for question in questions:
             first = by_variant[question, "cb_first"]
             last = by_variant[question, "cb_last"]
@@ -131,4 +134,5 @@ def execute(root: Path, config: Path, out: Path, data: dict, *, include_average:
             writer.writeheader()
             writer.writerows(table_rows)
         (staged / "onejev-nested.json").write_text(encoded, encoding="utf-8")
+        (staged / "outer.json").write_text(json.dumps(outer), encoding="utf-8")
         staged.rename(destination)

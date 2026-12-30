@@ -1266,6 +1266,10 @@ def main(argv: list[str] | None = None) -> int:
     nested.add_argument("--out", required=True, type=Path)
     nested.add_argument("--max-requests", type=int)
     nested.add_argument("--data", choices=["synthetic", "real"], default="synthetic")
+    comparison = sub.add_parser("nested-comparison-smoke", help="бинарное сравнение внешних решений на синтетике")
+    comparison.add_argument("config", type=Path)
+    comparison.add_argument("--out", required=True, type=Path)
+    comparison.add_argument("--include-average", action="store_true")
     baselines = sub.add_parser("nested-baselines-smoke", help="синтетическая вложенная оценка базовых процедур")
     baselines.add_argument("config", type=Path)
     baselines.add_argument("--out", required=True, type=Path)
@@ -1366,6 +1370,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Логических вызовов {budget['logical']}, уникальных запросов {budget['unique']}, "
               f"верхняя граница исполнения {budget['execution_bound']}")
         return 0
+    if args.command == "nested-comparison-smoke":
+        from appeals.experiments.nested_comparison import collect
+        from appeals.experiments.nested_plan import prepare
+        from appeals.experiments.protocol import atomic_bytes
+
+        try:
+            _check_synthetic_output(args.out)
+            plan, dev = prepare(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA),
+                                include_onejev_average=args.include_average)
+            report = collect(plan, dev, args.out)
+            content = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
+            atomic_bytes(args.out / "binary-comparison.json", content.encode())
+        except (ValueError, OSError, yaml.YAMLError) as error:
+            print(f"ошибка: {error}", file=sys.stderr)
+            return 2
+        print(report["status"])
+        return 0 if report["status"] == "complete" else 2
     if args.command == "nested-baselines-smoke":
         from appeals.experiments.nested_baselines import execute
 
