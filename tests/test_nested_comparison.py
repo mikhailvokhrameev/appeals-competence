@@ -75,7 +75,89 @@ def test_synthetic_comparison(tmp_path):
     assert report["status"] == "complete"
     assert [row["method"] for row in report["rows"]] == methods
     assert len(methods) == 9
+    assert len(report["pairs"]) == 36
+    assert report["selection"]["leaders"] == methods
     (tmp_path / "onejev/outer.json").unlink()
     assert main(["nested-comparison-smoke", *args]) == 2
     report = json.loads((tmp_path / "binary-comparison.json").read_text())
     assert report["status"] == "incomplete"
+
+
+def test_paired_groups_and_choice():
+    plan, dev, results = example()
+    plan["groups"] = dict(a=0, b=1, c=1, d=1)
+    plan["statistics"] = {"bootstrap": {"seed": 1, "draws": 100}}
+    plan["procedures"]["control"] = []
+    for result in results:
+        procedures = result["procedures"]
+        procedures["hybrid"]["cost"] = dict(llm_calls=1)
+        procedures["control"] = dict(decisions=[1] * len(result["ids"]), cost=dict(llm_calls=0))
+    report = compare(plan, dev, results)
+    pair, = report["pairs"]
+    assert pair["difference"] == pytest.approx(.5 - 5 / 9)
+    assert pair["interval"] == pytest.approx([2 / 3 - 1, 1 / 3 - 5 / 13])
+    assert report["selection"]["method"] == "control"
+    assert pair["sign_change"] and not pair["includes_zero"]
+    assert not pair["unstable"]
+
+
+@pytest.mark.parametrize("predictions,sign,zero,choice", [
+    ([1, 0, 0, 0], True, True, "hybrid"),
+    ([0, 0, 0, 0], False, True, "hybrid"),
+    ([1, 1, 0, 0], False, False, "control"),
+])
+def test_instability_conditions(predictions, sign, zero, choice):
+    plan, dev, results = example()
+    plan["groups"] = dict(a=0, b=0, c=1, d=1) if not any(predictions) else dict(a=0, b=1, c=1, d=1)
+    plan["statistics"] = {"bootstrap": {"seed": 1, "draws": 100}}
+    plan["procedures"]["control"] = []
+    for result in results:
+        procedures = result["procedures"]
+        procedures["hybrid"]["cost"] = dict(llm_calls=0)
+        decisions = [predictions[dev.id.tolist().index(key)] for key in result["ids"]]
+        procedures["control"] = dict(decisions=decisions, cost=dict(llm_calls=1))
+    report = compare(plan, dev, results)
+    pair, = report["pairs"]
+    assert (pair["sign_change"], pair["includes_zero"]) == (sign, zero)
+    assert pair["unstable"] == (sign and zero)
+    assert report["selection"]["method"] == choice
+
+
+@pytest.mark.parametrize("coverage,choice", [(1, "second"), (0, "hybrid")])
+def test_exact_tie_with_partial_tokens(coverage, choice):
+    plan, dev, results = example()
+    plan["groups"] = dict(a=0, b=1, c=1, d=1)
+    plan["statistics"] = {"bootstrap": {"seed": 1, "draws": 100}}
+    plan["procedures"].update(second=[], third=[])
+    for result in results:
+        procedures = result["procedures"]
+        decisions = procedures["hybrid"]["decisions"]
+        for name, tokens in [("hybrid", 3), ("second", 1), ("third", 2)]:
+            cost = dict(llm_calls=1, tokens_in=tokens, calls_with_prompt_tokens=1)
+            if name == "third":
+                cost["calls_with_prompt_tokens"] = coverage
+            procedures[name] = dict(decisions=decisions, cost=cost)
+    report = compare(plan, dev, results)
+    assert report["selection"]["method"] == choice
+    assert report["standalone_costs"]["third"]["tokens_in"] == (12 if coverage else None)
+
+
+def test_multiple_challengers_and_equal_cost_leader():
+    plan, dev, results = example()
+    plan["groups"] = dict(a=0, b=1, c=1, d=1)
+    plan["statistics"] = {"bootstrap": {"seed": 1, "draws": 100}}
+    plan["procedures"].update(second=[], leader=[])
+    for result in results:
+        procedures = result["procedures"]
+        procedures["hybrid"]["cost"] = dict(llm_calls=2)
+        procedures["second"] = dict(decisions=procedures["hybrid"]["decisions"],
+                                    cost=dict(llm_calls=1))
+        procedures["leader"] = dict(decisions=[int(key == "a") for key in result["ids"]],
+                                    cost=dict(llm_calls=1))
+    choice = compare(plan, dev, results)["selection"]
+    assert choice["candidates"] == ["hybrid", "second", "leader"]
+    assert choice["method"] == "leader"
+    assert choice["reason"] == "leader_on_equal_cost"
+    for result in results:
+        result["procedures"]["leader"]["cost"]["llm_calls"] = 3
+    assert compare(plan, dev, results)["selection"]["method"] == "second"

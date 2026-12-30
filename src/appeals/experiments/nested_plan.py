@@ -58,6 +58,14 @@ def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_a
     reference = root / "experiments/configs/nested_v1.yaml"
     if raw != reference.read_bytes() or profile.get("execution_admitted") is not False:
         raise ValueError("несовместимый профиль nested_v1")
+    statistics = profile["statistics"]
+    if (statistics["inference"] != "descriptive_only"
+            or statistics["correction"] != "none_descriptive_only"
+            or statistics["mcnemar"] != "disabled_dependent_observations"
+            or statistics["selection"] != "maximum_mean_then_unstable_leader_pairs"
+            or statistics["bootstrap"]["confidence"] != 0.95
+            or statistics["bootstrap"]["unit"] != "group_all_repeats"):
+        raise ValueError("несовместимое правило сравнения")
     if len(profile["procedures"]) != 9 or profile["limits"]["max_model_calls"] != 0:
         raise ValueError("некорректный состав синтетического плана")
 
@@ -103,6 +111,8 @@ def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_a
     plan = {
         "kind": "synthetic_plan",
         "procedures": profile["procedures"],
+        "procedure_order": list(profile["procedures"]),
+        "statistics": profile["statistics"],
         "baseline_candidates": {
             "all_cb": [resolve_spec({"method": "all_cb"})],
             **{

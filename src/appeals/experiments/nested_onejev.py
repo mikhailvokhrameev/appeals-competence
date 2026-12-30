@@ -105,7 +105,10 @@ def execute(root: Path, config: Path, out: Path, data: dict, *, include_average:
         sensitivity = {}
         fold_key = {"repeat": fold["repeat"], "fold": fold["fold"]}
         decisions = predictions[winner].astype(int).tolist()
-        outer.append({**fold_key, "ids": test, "procedures": {"onejev": {"decisions": decisions}}})
+        cost = {"llm_calls": len(test) * candidates[winner]["calls_per_appeal"]}
+        outer.append({**fold_key, "ids": test, "procedures": {
+            "onejev": {"decisions": decisions, "cost": cost}
+        }})
         for question in questions:
             first = by_variant[question, "cb_first"]
             last = by_variant[question, "cb_last"]

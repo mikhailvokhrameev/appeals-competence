@@ -4,8 +4,6 @@ execution_admitted: false
 open_decisions:
   - scenarios_and_empty_branches
   - onejev_average
-  - dependent_inference
-  - multiple_unstable_pairs
   - stage_limits_and_stop
   - protected_artifacts_and_author_admission
 grouping: {algorithm: near_duplicate_groups, threshold: 0.9, strata: label_banks}
@@ -32,6 +30,9 @@ statistics:
   pairs: all_36
   bootstrap: {unit: group_all_repeats, confidence: 0.95, seed: 20261024, draws: 100}
   inference: descriptive_only
+  family: all_pairs
+  correction: none_descriptive_only
+  selection: maximum_mean_then_unstable_leader_pairs
   mcnemar: disabled_dependent_observations
 scenarios:
   - {min_keep_precision: 0.90, max_cb_among_cut: 0.10}
