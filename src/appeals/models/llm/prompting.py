@@ -199,9 +199,19 @@ class LLMPrompt:
         self.cost.seconds += perf_counter() - start
         return examples
 
+    def selected_examples(self, text: str) -> list[tuple[str, int]]:
+        return self._select_examples(text) if self.example_selection else self.examples
+
     def _messages(self, text: str) -> list[dict]:
+        messages = self.render_messages(text, self.selected_examples(text))
+        if self.example_selection:
+            from appeals.experiments.budget import validate_request_size
+            validate_request_size(messages, self.max_tokens, required=True)
+        return messages
+
+    def render_messages(self, text: str, examples: list[tuple[str, int]]) -> list[dict]:
+        """Render explicit examples for size planning or for scoring."""
         block = ""
-        examples = self._select_examples(text) if self.example_selection else self.examples
         if examples:
             shots = [f"Обращение:\n{_cut(t, self.max_chars)}\nОтвет: {_ANSWER[y]}" for t, y in examples]
             block = "Примеры с правильными ответами:\n\n" + "\n\n".join(shots)
@@ -210,11 +220,7 @@ class LLMPrompt:
         template = self._system if block else self._system.replace("{examples}", "")
         system = _BLANK_RUN.sub("\n\n", template).replace("{examples}", block)
         user = self._user.replace("{text}", _cut(text, self.max_chars))
-        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-        if self.example_selection:
-            from appeals.experiments.budget import validate_request_size
-            validate_request_size(messages, self.max_tokens, required=True)
-        return messages
+        return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
     def _scoring_mode(self) -> str:
         if self._scoring is None:

@@ -74,6 +74,38 @@ def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_a
     base = root / data["dir"]
     rule = base / data["rule"]
     df = load_labeled([base / name for name in data["labeled"]], LabelRule.from_yaml(rule))
+    plan = build_plan(root, raw, profile, df, rule, include_onejev_average=include_onejev_average)
+    target = out / "nested-plan.json"
+    if target.exists():
+        previous = json.loads(target.read_bytes())
+        if not isinstance(previous, dict):
+            raise ValueError("несовместимый план, требуется новый каталог")
+        previous_budget = previous.pop("budget", {})
+        if previous != json.loads(json.dumps(plan)) or not isinstance(previous_budget, dict):
+            raise ValueError("несовместимый план, требуется новый каталог")
+        if max_requests is None:
+            max_requests = previous_budget.get("max_requests")
+        elif max_requests != previous_budget.get("max_requests"):
+            raise ValueError("несовместимый план, требуется новый каталог")
+    plan["budget"] = schedule(plan, df, max_requests)
+    content = json.dumps(plan, sort_keys=True, ensure_ascii=False).encode()
+    out.mkdir(parents=True, exist_ok=True)
+    tmp = NamedTemporaryFile(dir=out, delete=False)
+    try:
+        with tmp:
+            tmp.write(content)
+        target.hardlink_to(tmp.name)
+    except FileExistsError:
+        if target.read_bytes() != content:
+            raise ValueError("несовместимый план, требуется новый каталог")
+    finally:
+        Path(tmp.name).unlink()
+    return plan, df
+
+
+def build_plan(root: Path, raw: bytes, profile: dict, df: pd.DataFrame, rule: Path, *,
+               include_onejev_average: bool = False) -> dict:
+    """Build the frozen request grid and fold manifest without executing or writing it."""
     folds, groups = _folds(df, profile)
     split = {"groups": groups, "folds": folds}
     llm = profile["llm"]
@@ -151,29 +183,4 @@ def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_a
         "python": platform.python_version(),
         "dependencies": {d.name: d.version for d in distributions()},
     }
-    target = out / "nested-plan.json"
-    if target.exists():
-        previous = json.loads(target.read_bytes())
-        if not isinstance(previous, dict):
-            raise ValueError("несовместимый план, требуется новый каталог")
-        previous_budget = previous.pop("budget", {})
-        if previous != json.loads(json.dumps(plan)) or not isinstance(previous_budget, dict):
-            raise ValueError("несовместимый план, требуется новый каталог")
-        if max_requests is None:
-            max_requests = previous_budget.get("max_requests")
-        elif max_requests != previous_budget.get("max_requests"):
-            raise ValueError("несовместимый план, требуется новый каталог")
-    plan["budget"] = schedule(plan, df, max_requests)
-    content = json.dumps(plan, sort_keys=True, ensure_ascii=False).encode()
-    out.mkdir(parents=True, exist_ok=True)
-    tmp = NamedTemporaryFile(dir=out, delete=False)
-    try:
-        with tmp:
-            tmp.write(content)
-        target.hardlink_to(tmp.name)
-    except FileExistsError:
-        if target.read_bytes() != content:
-            raise ValueError("несовместимый план, требуется новый каталог")
-    finally:
-        Path(tmp.name).unlink()
-    return plan, df
+    return plan

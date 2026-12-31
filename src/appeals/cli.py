@@ -1258,6 +1258,77 @@ def exp3_smoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def nested_api_preflight(args) -> int:
+    import asyncio
+
+    from appeals.experiments.nested_api_plan import plan_fingerprints, schedule_bytes
+    from appeals.experiments.nested_api_probe import probe
+    from appeals.experiments.nested_cache import digest
+    from appeals.experiments.nested_plan import build_plan
+    from appeals.experiments.protocol import atomic_json
+
+    try:
+        if args.probe != (args.approval is not None):
+            raise ValueError("требуются --probe и --approval вместе")
+        raw = args.config.read_bytes()
+        if raw != (REPO_ROOT / "experiments/configs/nested_v1.yaml").read_bytes():
+            raise ValueError("несовместимый профиль вложенного сравнения")
+        profile = yaml.safe_load(raw)
+        # Bind the observed backend offline too, with no credential or URL in the report.
+        settings = load_settings(Path(".env"), state_dir=(
+            args.out.parent if args.data == "synthetic" and not args.probe else None
+        ))
+        out = args.out.parent.resolve(strict=True) / args.out.name
+        if out.is_relative_to(REPO_ROOT):
+            raise ValueError("требуется выходной каталог вне репозитория")
+        if args.probe or args.data == "dev":
+            private = settings.data_dir.resolve(strict=True)
+            if private.is_relative_to(REPO_ROOT) or not out.is_relative_to(private):
+                raise ValueError("требуется защищённый выходной каталог")
+            for path in (args.dev_config, args.approval):
+                if path is not None and not path.resolve(strict=True).is_relative_to(private):
+                    raise ValueError("требуется защищённая конфигурация")
+        if args.data == "synthetic":
+            if args.dev_config is not None:
+                raise ValueError("несовместимый режим данных")
+            data = SYNTHETIC_DATA
+            base = REPO_ROOT / data["dir"]
+        else:
+            if args.dev_config is None:
+                raise ValueError("требуется конфигурация выделенного набора dev")
+            data = _data_config(yaml.safe_load(args.dev_config.read_bytes()), False)
+            base = private / data.get("dir", "")
+            for name in (data["rule"], *data["labeled"]):
+                if not (base / name).resolve(strict=True).is_relative_to(private):
+                    raise ValueError("вход находится вне защищённой среды")
+        frame = _load_labeled_data(data, base)
+        plan = build_plan(REPO_ROOT, raw, profile, frame, base / data["rule"])
+        schedule, shapes = schedule_bytes(plan, frame)
+        identity = dict(
+            backend=digest([settings.llm_base_url, settings.llm_model, settings.llm_deployment_version,
+                            settings.llm_api_key]),
+            deployment_version_declared=bool(settings.llm_deployment_version),
+            data_mode=args.data, fingerprints=plan_fingerprints(plan), schedule_sha256=digest(schedule),
+        )
+        report = dict(identity=identity, plan_sha256=digest(identity), schedule=schedule,
+                      execution_admitted=False, status="local_plan",
+                      size_unit="utf8_message_content_excluding_roles_and_framing",
+                      limitation="synthetic_coverage_does_not_establish_real_token_context")
+        out.mkdir(mode=0o700)
+        target = out / "report.json"
+        if args.probe:
+            approval = yaml.safe_load(args.approval.read_bytes())
+            asyncio.run(probe(settings, approval, shapes, report, target))
+        else:
+            atomic_json(target, report)
+    except Exception:
+        # Paths, validation errors and API exceptions can contain protected information.
+        print("Предварительная проверка отклонена", file=sys.stderr)
+        return 2
+    print("Закрытый отчёт предварительной проверки сохранён. Основной запуск заблокирован.")
+    return 2 if report["status"] == "probe_blocked" else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="appeals.cli", description="Прогон эксперимента")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1266,6 +1337,13 @@ def main(argv: list[str] | None = None) -> int:
     nested.add_argument("--out", required=True, type=Path)
     nested.add_argument("--max-requests", type=int)
     nested.add_argument("--data", choices=["synthetic", "real"], default="synthetic")
+    api_preflight = sub.add_parser("nested-api-preflight", help="план и отдельные синтетические пробы API")
+    api_preflight.add_argument("config", type=Path)
+    api_preflight.add_argument("--out", type=Path, required=True)
+    api_preflight.add_argument("--data", choices=["synthetic", "dev"], required=True)
+    api_preflight.add_argument("--dev-config", type=Path)
+    api_preflight.add_argument("--probe", action="store_true")
+    api_preflight.add_argument("--approval", type=Path)
     comparison = sub.add_parser("nested-comparison-smoke", help="бинарное сравнение внешних решений на синтетике")
     comparison.add_argument("config", type=Path)
     comparison.add_argument("--out", required=True, type=Path)
@@ -1360,6 +1438,8 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("config", help="YAML-конфиг эксперимента")
     p_check.add_argument("--data", choices=["synthetic"], help="synthetic: данные из data/synthetic-sample")
     args = parser.parse_args(argv)
+    if args.command == "nested-api-preflight":
+        return nested_api_preflight(args)
     if args.command == "nested-plan":
         from appeals.experiments.nested_plan import prepare
 
