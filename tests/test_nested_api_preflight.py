@@ -30,7 +30,8 @@ def test_local_plan_is_reproducible_without_network(tmp_path, monkeypatch):
     assert few["attempts"] == 2 * few["logical_calls"]
 
 
-def test_probe_with_separate_authorization(tmp_path, monkeypatch, capsys):
+def test_probe_with_separate_authorization(tmp_path, monkeypatch, capsys, caplog):
+    import logging
     from types import SimpleNamespace
 
     import httpx2 as httpx
@@ -60,6 +61,7 @@ def test_probe_with_separate_authorization(tmp_path, monkeypatch, capsys):
             await self.http_client.aclose()
 
         async def create(self, **kwargs):
+            logging.getLogger("openai").warning("protected provider text")
             sent.append(kwargs)
             outcome = outcomes.pop(0) if outcomes else "accepted"
             error_statuses = {"quota_rejected": 429, "context_rejected": 400, "payload_rejected": 413}
@@ -169,7 +171,7 @@ def test_probe_with_separate_authorization(tmp_path, monkeypatch, capsys):
     assert len(blocked["attempts"]) == 16
 
     captured = capsys.readouterr()
-    public = captured.out + captured.err
+    public = captured.out + captured.err + caplog.text
     for protected in ("protected provider text", "synthetic-deployment", "preflight.example.invalid",
                       "synthetic-credential", str(tmp_path), local["plan_sha256"]):
         assert protected not in public

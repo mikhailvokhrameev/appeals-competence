@@ -1260,6 +1260,7 @@ def exp3_smoke(args: argparse.Namespace) -> int:
 
 def nested_api_preflight(args) -> int:
     import asyncio
+    import logging
 
     from dotenv import load_dotenv
 
@@ -1320,7 +1321,12 @@ def nested_api_preflight(args) -> int:
         target = out / "report.json"
         if args.probe:
             approval = yaml.safe_load(args.approval.read_bytes())
-            asyncio.run(probe(settings, approval, shapes, report, target))
+            log_level = logging.root.manager.disable
+            logging.disable(max(log_level, logging.CRITICAL))
+            try:
+                asyncio.run(probe(settings, approval, shapes, report, target))
+            finally:
+                logging.disable(log_level)
         else:
             atomic_json(target, report)
     except Exception:
