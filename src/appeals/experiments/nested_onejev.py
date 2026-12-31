@@ -12,7 +12,7 @@ from appeals.eval.metrics import average_precision, best_threshold, binary_metri
 from appeals.experiments.nested_cache import RequestCache, digest, onejev_key
 from appeals.experiments.nested_three_way import evaluate_scenarios, fit_scenarios
 from appeals.experiments.nested_plan import prepare
-from appeals.models.onejev import synthetic_onejev
+from appeals.models.onejev import OneJev, synthetic_onejev
 
 
 def paired_scores(ids, first, last) -> dict:
@@ -43,7 +43,11 @@ def execute(root: Path, config: Path, out: Path, data: dict, *, include_average:
     run_onejev(plan, dev, out)
 
 
-def run_onejev(plan: dict, dev: pd.DataFrame, out: Path) -> None:
+def run_onejev(plan: dict, dev: pd.DataFrame, out: Path, *, local: OneJev | None = None,
+                cache_directory: Path | None = None) -> None:
+    synthetic = plan["kind"] == "synthetic_plan"
+    if synthetic != (local is None):
+        raise ValueError("режим плана и OneJev различается")
     destination = out / "onejev"
     include_average = plan["include_onejev_average"]
     dev = dev.assign(id=dev.id.astype(str)).sort_values("id").set_index("id")
@@ -52,10 +56,16 @@ def run_onejev(plan: dict, dev: pd.DataFrame, out: Path) -> None:
     rows_by_variant = {}
     calls = 0
     hits = 0
-    with RequestCache(out, digest(plan)) as cache:
+    with RequestCache(cache_directory or out, digest(plan)) as cache:
         for variant in plan["onejev_definitions"]:
             question, order = variant.split("/")
-            model = synthetic_onejev(settings, question_version=question, order=order)
+            model = (
+                synthetic_onejev(settings, question_version=question, order=order)
+                if local is None else OneJev(
+                    port=local.port, timeout=local.timeout, max_chars=local.max_chars, llama_port=local.llama_port,
+                    question_version=question, order=order,
+                )
+            )
             rows = []
             for appeal_id, text in dev.text.items():
                 key = onejev_key(variant, text)
@@ -134,9 +144,9 @@ def run_onejev(plan: dict, dev: pd.DataFrame, out: Path) -> None:
         metrics = binary_metrics(dev.loc[ids, "label"], [predictions_by_id[i] for i in ids], .5)
         repeats.append({"repeat": repeat, "fbeta": metrics["fbeta"], "confusion_counts": metrics["confusion_counts"]})
     payload = {
-        "data": "synthetic", "backend": "stub", "beta": .5, "split_hash": plan["split_hash"],
+        "data": "synthetic" if synthetic else "protected", "backend": "stub" if synthetic else "local", "beta": .5, "split_hash": plan["split_hash"],
         "include_average": include_average, "variant_definitions": plan["onejev_definitions"],
-        "candidates": candidates, "synthetic_requests": calls + hits, "attempts": calls, "cache_hits": hits,
+        "candidates": candidates, ("synthetic_requests" if synthetic else "score_requests"): calls + hits, "attempts": calls, "cache_hits": hits,
         "cumulative_cost": totals, "folds": folds,
         "repeats": repeats, "mean_repeat_fbeta": float(np.mean([row["fbeta"] for row in repeats])),
         "tie_break": ["calls_per_appeal", "candidate_order"],

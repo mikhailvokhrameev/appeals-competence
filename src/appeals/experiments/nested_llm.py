@@ -1,5 +1,6 @@
 """Synthetic nested selection of standalone LLM procedures."""
 
+from contextlib import nullcontext
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from itertools import combinations
@@ -17,6 +18,7 @@ from appeals.experiments.nested_baselines import Trial, choose_trial, select_thr
 from appeals.experiments.nested_cache import CachedVotes, RequestCache, digest
 from appeals.experiments.nested_three_way import evaluate_scenarios, fit_scenarios
 from appeals.experiments.nested_plan import prepare
+from appeals.experiments.nested_transport import NestedLLMClient
 from appeals.models.base import CostLog
 from appeals.models.llm.prompting import LLMPrompt
 from appeals.models.registry import build
@@ -35,7 +37,11 @@ class Predictions:
         if not isinstance(model, LLMPrompt):
             raise ValueError("expected a standalone LLM prompt")
         if cache is not None:
+            if not settings.fake_backends:
+                raise ValueError("синтетический кэш несовместим с рабочим API")
             model.client = CachedVotes(cache)
+        if not settings.fake_backends and not isinstance(model.client, NestedLLMClient):
+            raise ValueError("требуется рабочий клиент защищённого запуска")
         model.fit(fit.text.tolist(), fit.label.to_numpy(), fit.reset_index()[["id"]])
         for text in texts:
             model.cost = CostLog()
@@ -76,8 +82,7 @@ def _select(specs: dict, variants: list[str], train: pd.DataFrame, parts: list[l
             "fbeta": None if fbeta is None else float(fbeta), **diagnostics,
         })
 
-    # The fake client charges only user-message tokens, so token counts cannot break ties.
-    winner = choose_trial(list(eligible.values())) if eligible else None
+    winner = choose_trial(list(eligible.values()), same_token_accounting=not settings.fake_backends) if eligible else None
     selected = next((name for name, trial in eligible.items() if trial is winner), None)
     pairs = []
     for left, right in combinations(variants, 2):
@@ -121,21 +126,28 @@ def _outer(chosen: dict, train: pd.DataFrame, test: pd.DataFrame, settings: Sett
     }
 
 
-def run_llm(plan: dict, dev: pd.DataFrame, destination: Path, cache: RequestCache | None = None) -> None:
+def run_llm(plan: dict, dev: pd.DataFrame, destination: Path, cache: RequestCache | None = None,
+                *, settings: Settings | None = None) -> None:
     """Write synthetic inner comparisons and one outer result per procedure."""
-    if plan["kind"] != "synthetic_plan":
-        raise ValueError("expected a synthetic plan")
     if destination.exists():
-        raise ValueError("укажите новый каталог результата LLM")
-    settings = Settings(data_dir=destination, cache_dir=destination / "cache", fake_backends=True)
+        raise ValueError("требуется новый каталог результата")
+    if settings is None:
+        if plan["kind"] != "synthetic_plan":
+            raise ValueError("требуются настройки защищённого запуска")
+        settings = Settings(data_dir=destination, cache_dir=destination / "cache", fake_backends=True)
+    if (plan["kind"] == "synthetic_plan") != settings.fake_backends:
+        raise ValueError("режим плана и моделей различается")
     dev = dev.assign(id=dev.id.astype(str)).sort_values("id").set_index("id")
     selections = []
     results = []
     specs_by_method = plan["llm_candidates"]
 
     # Synthetic budget uses a word count and cannot admit a real transport.
-    with request_context(max_input_tokens=8192, context_window=8192 + 64, stage="nested-llm-smoke",
-                         count_tokens=lambda messages: sum(len(m["content"].split()) for m in messages)):
+    context = request_context(
+        max_input_tokens=8192, context_window=8192 + 64, stage="nested-llm-smoke",
+        count_tokens=lambda messages: sum(len(m["content"].split()) for m in messages),
+    ) if settings.fake_backends else nullcontext()
+    with context:
         for fold in plan["folds"]:
             train = dev.drop(index=fold["test"])
             test = dev.loc[fold["test"]]

@@ -1,4 +1,4 @@
-"""Render explicitly selected aggregate fields as synthetic result tables."""
+"""Render explicitly selected aggregate fields as result tables."""
 
 import csv
 import io
@@ -16,9 +16,10 @@ def _csv(columns: tuple[str, ...], rows) -> bytes:
     return stream.getvalue().encode("utf-8")
 
 
-def render(report: dict, out: Path) -> None:
-    if not isinstance(report, dict) or report.get("kind") != "synthetic_nested_comparison":
-        raise ValueError("ожидается синтетический агрегат вложенного сравнения")
+def render(report: dict, out: Path, *, protected: bool = False) -> None:
+    expected = "protected_nested_comparison" if protected else "synthetic_nested_comparison"
+    if not isinstance(report, dict) or report.get("kind") != expected:
+        raise ValueError("несовместимый агрегат вложенного сравнения")
     if out.exists() and any(out.iterdir()):
         raise ValueError("укажите пустой каталог таблиц")
     costs = report.get("standalone_costs", {})

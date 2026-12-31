@@ -57,7 +57,12 @@ def _llm_client(settings: Settings):
     """Заглушка при `fake_backends`, иначе клиент с кэшем ответов в `<cache_dir>/llm/cache.sqlite`."""
     if settings.fake_backends:
         return FakeLLM()
-    return LLMClient(settings, settings.cache_dir / "llm" / "cache.sqlite")
+    cache = settings.cache_dir / "llm" / "cache.sqlite"
+    if settings.protected_nested:
+        from appeals.experiments.nested_transport import NestedLLMClient
+
+        return NestedLLMClient(settings, cache)
+    return LLMClient(settings, cache)
 
 
 def _llm_prompt(name: str, settings: Settings, prompt: str, k_shot: int, **params) -> Method:
@@ -82,8 +87,10 @@ def _llm_prompt(name: str, settings: Settings, prompt: str, k_shot: int, **param
     artifact = params.pop("embedder_artifact", None)
     if artifact is not None and params.get("example_selection") != "nearest":
         raise ValueError("embedder_artifact requires nearest example selection")
-    embedder = (_embedder(settings, artifact=artifact)
-                if params.get("example_selection") == "nearest" else None)
+    embedder = (
+        _embedder(settings, artifact=artifact, device="cuda:0" if settings.protected_nested else None)
+        if params.get("example_selection") == "nearest" else None
+    )
     method = LLMPrompt(_llm_client(settings), REPO_ROOT / prompt, k_shot=k_shot,
                        embedder=embedder, **params)
     method.name = name

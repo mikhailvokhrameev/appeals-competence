@@ -72,12 +72,15 @@ def _trial(spec: dict, train: pd.DataFrame, inner: list[list[str]], settings: Se
     return Trial(spec, threshold, fbeta, cost), scores
 
 
-def run_baselines(plan: dict, dev: pd.DataFrame, destination: Path) -> None:
-    """Evaluate the frozen synthetic plan, keeping the outer labels out of selection."""
-    if plan["kind"] != "synthetic_plan":
-        raise ValueError("expected a synthetic plan")
+def run_baselines(plan: dict, dev: pd.DataFrame, destination: Path, *, settings: Settings | None = None) -> None:
+    """Evaluate the frozen plan, keeping the outer labels out of selection."""
+    if settings is None:
+        if plan["kind"] != "synthetic_plan":
+            raise ValueError("требуются настройки защищённого запуска")
+        settings = Settings(data_dir=destination, cache_dir=destination / "cache", fake_backends=True)
+    if (plan["kind"] == "synthetic_plan") != settings.fake_backends:
+        raise ValueError("режим плана и моделей различается")
     destination.mkdir(mode=0o700)
-    settings = Settings(data_dir=destination, cache_dir=destination / "cache", fake_backends=True)
     dev = dev.assign(id=dev.id.astype(str)).sort_values("id").set_index("id")
     selections = []
     scenarios = plan.get("scenarios", [])

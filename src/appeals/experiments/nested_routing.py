@@ -1,5 +1,6 @@
 """Joint selection on pooled inner predictions, with full outer stage controls."""
 
+from contextlib import nullcontext
 from dataclasses import asdict
 from fractions import Fraction
 from pathlib import Path
@@ -22,18 +23,33 @@ from appeals.models.base import CostLog
 from appeals.models.registry import build
 
 
-def select_pair(labels: np.ndarray, pairs: dict) -> dict:
+def select_pair(labels: np.ndarray, pairs: dict, *, costs: dict | None = None) -> dict:
     trials = []
     eligible = {}
+    comparable = costs is not None and all(
+        item.calls_with_prompt_tokens == item.llm_calls
+        for first_cost, rows in costs.values() for item in (first_cost, *rows)
+    )
     for variant, (first, second) in pairs.items():
         first, second = np.asarray(first), np.asarray(second)
         trial = {"variant": variant, "policy": None, "fbeta": None}
         trials.append(trial)
         if not (np.isfinite(first).all() and np.isfinite(second).all()):
             continue
-        policy = fit_routing(labels, first, second, np.ones(len(labels)), .5)
+        first_cost, rows = costs[variant] if costs is not None else (CostLog(), None)
+        second_cost = np.ones(len(labels)) if rows is None else np.asarray([
+            (row.llm_calls, row.tokens_in if comparable else 0) for row in rows
+        ])
+        policy = fit_routing(labels, first, second, second_cost, .5)
         decisions = apply_routing(first, second, policy)
-        calls = int(((first >= policy.low) & (first < policy.high)).sum())
+        routed = (first >= policy.low) & (first < policy.high)
+        calls = int(routed.sum())
+        cost = CostLog(llm_calls=calls) if rows is None else CostLog()
+        if rows is not None:
+            cost.add(first_cost)
+            for use_second, row in zip(routed, rows, strict=True):
+                if use_second:
+                    cost.add(row)
         tp = int(labels @ decisions)
         quality = Fraction(5 * tp, 4 * int(decisions.sum()) + int(labels.sum()))
         trial.update(
@@ -43,8 +59,8 @@ def select_pair(labels: np.ndarray, pairs: dict) -> dict:
             first_threshold=select_threshold(labels, first)[0],
             second_threshold=select_threshold(labels, second)[0],
         )
-        eligible[variant] = Trial(trial, .5, quality, CostLog(llm_calls=calls))
-    selected = choose_trial(list(eligible.values())).spec if eligible else {
+        eligible[variant] = Trial(trial, .5, quality, cost)
+    selected = choose_trial(list(eligible.values()), same_token_accounting=comparable).spec if eligible else {
         "variant": None, "policy": None, "fbeta": None,
     }
     return {**selected, "trials": trials}
@@ -111,6 +127,7 @@ def _select(plan, train, parts, settings, cache):
     for method in ("cascade", "hybrid"):
         pairs = {}
         components = {}
+        costs = {}
         for variant in plan["procedures"][method]:
             if method == "cascade":
                 left, right = variant.split("_")
@@ -118,11 +135,12 @@ def _select(plan, train, parts, settings, cache):
             else:
                 first, second = encoder, stages["llm_few", variant]
             pairs[variant] = (first[1].scores, second[1].scores)
+            costs[variant] = (first[1].cost, second[1].per_record)
             components[variant] = {
                 name: {"spec": spec, **predictions.diagnostics()}
                 for name, (spec, predictions) in zip(("first", "second"), (first, second), strict=True)
             }
-        chosen = select_pair(labels, pairs)
+        chosen = select_pair(labels, pairs, costs=None if settings.fake_backends else costs)
         for trial in chosen["trials"]:
             trial.update(components[trial["variant"]])
         if method == "hybrid":
@@ -175,14 +193,23 @@ def _outer(chosen, train, test, settings, cache):
     return {**result, "three_outcomes": three_outcomes}
 
 
-def run_routing(plan: dict, dev: pd.DataFrame, destination: Path, cache: RequestCache | None = None) -> None:
-    if plan["kind"] != "synthetic_plan" or destination.exists():
-        raise ValueError("требуется синтетический план и новый каталог результата")
-    settings = Settings(data_dir=destination, cache_dir=destination / "cache", fake_backends=True)
+def run_routing(plan: dict, dev: pd.DataFrame, destination: Path, cache: RequestCache | None = None,
+                *, settings: Settings | None = None) -> None:
+    if destination.exists():
+        raise ValueError("требуется новый каталог результата")
+    if settings is None:
+        if plan["kind"] != "synthetic_plan":
+            raise ValueError("требуются настройки защищённого запуска")
+        settings = Settings(data_dir=destination, cache_dir=destination / "cache", fake_backends=True)
+    if (plan["kind"] == "synthetic_plan") != settings.fake_backends:
+        raise ValueError("режим плана и моделей различается")
     dev = dev.assign(id=dev.id.astype(str)).sort_values("id").set_index("id")
     selections, results = [], []
-    with request_context(max_input_tokens=8192, context_window=8192 + 64, stage="nested-routing-smoke",
-                         count_tokens=lambda messages: sum(len(m["content"].split()) for m in messages)):
+    context = request_context(
+        max_input_tokens=8192, context_window=8192 + 64, stage="nested-routing-smoke",
+        count_tokens=lambda messages: sum(len(m["content"].split()) for m in messages),
+    ) if settings.fake_backends else nullcontext()
+    with context:
         for fold in plan["folds"]:
             train = dev.drop(index=fold["test"])
             test = dev.loc[fold["test"]]

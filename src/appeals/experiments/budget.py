@@ -12,8 +12,10 @@ METRICS = ('lr_fits', 'policy_optimizations', 'logical_llm_calls', 'tokens', 'ne
 
 
 _live_admission = ContextVar("research_live_admission", default=False)
-_context = ContextVar("research_request_context", default=None)
+_RequestContext = tuple[int | None, int | None, Callable[[list[dict]], int] | None, str, list[int | None]]
+_context: ContextVar[_RequestContext | None] = ContextVar("research_request_context", default=None)
 _verified_context = ContextVar("verified_research_tokenizer", default=None)
+_nested_byte_ceiling: ContextVar[int | None] = ContextVar("nested_byte_ceiling", default=None)
 
 
 @dataclass(frozen=True)
@@ -40,9 +42,27 @@ def request_context(*, max_input_tokens, context_window, count_tokens, stage="re
         _context.reset(token)
 
 
+@contextmanager
+def nested_byte_envelope(max_input_bytes: int):
+    """Enforce the byte envelope of an admitted nested run without estimating tokens."""
+    if type(max_input_bytes) is not int or max_input_bytes <= 0 or _context.get() is not None:
+        raise BudgetError("invalid nested input envelope")
+    token = _nested_byte_ceiling.set(max_input_bytes)
+    try:
+        yield
+    finally:
+        _nested_byte_ceiling.reset(token)
+
+
 def validate_request_size(messages, max_output, *, required=False):
     bound = _context.get()
     if bound is None:
+        ceiling = _nested_byte_ceiling.get()
+        if ceiling is not None:
+            size = sum(len(message["content"].encode("utf-8")) for message in messages)
+            if size > ceiling or type(max_output) is not int or not 1 <= max_output <= 64:
+                raise BudgetError("request exceeds the admitted nested byte envelope")
+            return
         if required:
             raise BudgetError("verified context budget required for example selection")
         return
@@ -66,7 +86,9 @@ def check_request_context(messages, max_output):
     _, _, _, stage, remaining = bound
     if remaining[0] is not None:
         if remaining[0] <= 0:
-            raise BudgetError(f"{stage}: logical requests {remaining[1] + 1} exceed limit {remaining[1]}")
+            limit = remaining[1]
+            assert limit is not None
+            raise BudgetError(f"{stage}: logical requests {limit + 1} exceed limit {limit}")
         remaining[0] -= 1
 
 
