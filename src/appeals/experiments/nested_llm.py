@@ -15,6 +15,7 @@ from appeals.eval.results import _dumps
 from appeals.experiments.budget import request_context
 from appeals.experiments.nested_baselines import Trial, choose_trial, select_threshold
 from appeals.experiments.nested_cache import CachedVotes, RequestCache, digest
+from appeals.experiments.nested_three_way import evaluate_scenarios, fit_scenarios
 from appeals.experiments.nested_plan import prepare
 from appeals.models.base import CostLog
 from appeals.models.llm.prompting import LLMPrompt
@@ -53,9 +54,10 @@ class Predictions:
 
 
 def _select(specs: dict, variants: list[str], train: pd.DataFrame, parts: list[list[str]], settings: Settings,
-            cache: RequestCache | None = None) -> dict:
+            cache: RequestCache | None = None, *, scenarios=()) -> dict:
     trials = []
     eligible = {}
+    inner_scores = {}
     ids = [appeal_id for part in parts for appeal_id in part]
     labels = train.loc[ids, "label"].to_numpy()
     for variant in variants:
@@ -63,6 +65,7 @@ def _select(specs: dict, variants: list[str], train: pd.DataFrame, parts: list[l
         predictions = Predictions()
         for part in parts:
             predictions.evaluate(spec, train.drop(index=part), train.loc[part, "text"].tolist(), settings, cache)
+        inner_scores[variant] = predictions.scores
         diagnostics = predictions.diagnostics()
         threshold = fbeta = None
         if not diagnostics["n_missing"]:
@@ -88,6 +91,7 @@ def _select(specs: dict, variants: list[str], train: pd.DataFrame, parts: list[l
             if left in eligible and right in eligible else None,
         })
     return {
+        "three_outcomes": fit_scenarios(labels, inner_scores.get(selected), scenarios),
         "variant": selected, "spec": winner.spec if winner else None,
         "threshold": winner.threshold if winner else None,
         "trials": trials, "paired_fbeta_deltas": pairs,
@@ -110,6 +114,7 @@ def _outer(chosen: dict, train: pd.DataFrame, test: pd.DataFrame, settings: Sett
     if threshold is None:
         status = "no_complete_inner_variant"
     return {
+        "three_outcomes": evaluate_scenarios(test.label, scores, chosen["three_outcomes"]),
         "status": status, "scores": scores, "decisions": decisions,
         "metrics": binary_metrics(test.label.to_numpy(), decisions, .5) if complete else None,
         **diagnostics,
@@ -135,7 +140,8 @@ def run_llm(plan: dict, dev: pd.DataFrame, destination: Path, cache: RequestCach
             train = dev.drop(index=fold["test"])
             test = dev.loc[fold["test"]]
             selected = {
-                method: _select(specs, plan["procedures"][method], train, fold["inner"], settings, cache)
+                method: _select(specs, plan["procedures"][method], train, fold["inner"], settings, cache,
+                                scenarios=plan.get("scenarios", []))
                 for method, specs in specs_by_method.items()
             }
             key = {"repeat": fold["repeat"], "fold": fold["fold"]}

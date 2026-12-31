@@ -58,6 +58,8 @@ def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_a
     reference = root / "experiments/configs/nested_v1.yaml"
     if raw != reference.read_bytes() or profile.get("execution_admitted") is not False:
         raise ValueError("несовместимый профиль nested_v1")
+    if profile["empty_branch"] != "infeasible":
+        raise ValueError("unsupported three-outcome empty branch rule")
     statistics = profile["statistics"]
     if (statistics["inference"] != "descriptive_only"
             or statistics["correction"] != "none_descriptive_only"
@@ -113,6 +115,7 @@ def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_a
         "procedures": profile["procedures"],
         "procedure_order": list(profile["procedures"]),
         "statistics": profile["statistics"],
+        "scenarios": profile["scenarios"],
         "baseline_candidates": {
             "all_cb": [resolve_spec({"method": "all_cb"})],
             **{

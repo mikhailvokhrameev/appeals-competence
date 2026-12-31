@@ -16,6 +16,7 @@ from appeals.experiments.budget import request_context
 from appeals.experiments.nested_baselines import Trial, choose_trial, inner_scores, select_threshold
 from appeals.experiments.nested_llm import Predictions
 from appeals.experiments.nested_cache import RequestCache, digest
+from appeals.experiments.nested_three_way import evaluate_scenarios, fit_scenarios
 from appeals.experiments.nested_plan import prepare
 from appeals.models.base import CostLog
 from appeals.models.registry import build
@@ -128,13 +129,21 @@ def _select(plan, train, parts, settings, cache):
             chosen["encoder_trials"] = [{**asdict(trial), "fbeta": float(trial.fbeta)} for trial in encoders]
         if chosen["variant"] is not None:
             chosen.update(components[chosen["variant"]])
+        selected_pair = pairs.get(chosen["variant"])
+        chosen["three_outcomes"] = fit_scenarios(
+            labels, None if selected_pair is None else np.column_stack(selected_pair), plan.get("scenarios", []),
+        )
         procedures[method] = chosen
     return procedures
 
 
 def _outer(chosen, train, test, settings, cache):
+    cases = chosen["three_outcomes"]
     if chosen["variant"] is None:
-        return {"status": "no_complete_inner_variant", "decisions": [None] * len(test), "metrics": None}
+        return {
+            "status": "no_complete_inner_variant", "decisions": [None] * len(test), "metrics": None,
+            "three_outcomes": evaluate_scenarios(test.label, None, cases),
+        }
     predictions = {}
     for name in ("first", "second"):
         spec = chosen[name]["spec"]
@@ -146,6 +155,8 @@ def _outer(chosen, train, test, settings, cache):
         else:
             stage.evaluate(spec, train, test.text.tolist(), settings, cache)
         predictions[name] = stage
+    scores = np.column_stack([predictions[name].scores for name in ("first", "second")])
+    three_outcomes = evaluate_scenarios(test.label, scores, cases)
     result = evaluate_pair(chosen, test.label.to_numpy(), predictions["first"].scores,
                            predictions["second"].scores)
     for name, stage in predictions.items():
@@ -161,7 +172,7 @@ def _outer(chosen, train, test, settings, cache):
         "calls_with_prompt_tokens": standalone.calls_with_prompt_tokens,
         "calls_with_completion_tokens": standalone.calls_with_completion_tokens,
     }
-    return result
+    return {**result, "three_outcomes": three_outcomes}
 
 
 def run_routing(plan: dict, dev: pd.DataFrame, destination: Path, cache: RequestCache | None = None) -> None:

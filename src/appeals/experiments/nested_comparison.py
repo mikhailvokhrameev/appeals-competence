@@ -92,7 +92,12 @@ def collect(plan: dict, dev: pd.DataFrame, out: Path) -> dict:
         path = out / stage / "outer.json"
         if path.exists():
             results.extend(json.loads(path.read_text(encoding="utf-8")))
-    return compare(plan, dev, results)
+    report = compare(plan, dev, results)
+    if "scenarios" in plan:
+        from appeals.experiments.nested_three_way import summarize_folds
+
+        report["three_outcomes"] = summarize_folds(plan, results)
+    return report
 
 
 def standalone_cost(entries: list[dict]) -> dict:

@@ -10,6 +10,7 @@ import pandas as pd
 from appeals.config import Settings
 from appeals.eval.metrics import binary_metrics, threshold_counts
 from appeals.eval.results import _dumps
+from appeals.experiments.nested_three_way import evaluate_scenarios, fit_scenarios
 from appeals.experiments.nested_plan import prepare
 from appeals.experiments.protocol import atomic_bytes
 from appeals.models.base import CostLog, Method
@@ -68,7 +69,7 @@ def _trial(spec: dict, train: pd.DataFrame, inner: list[list[str]], settings: Se
     scores, cost = inner_scores(spec, train, inner, settings)
     ids = [appeal_id for part in inner for appeal_id in part]
     threshold, fbeta = select_threshold(train.loc[ids, "label"].to_numpy(), scores)
-    return Trial(spec, threshold, fbeta, cost)
+    return Trial(spec, threshold, fbeta, cost), scores
 
 
 def run_baselines(plan: dict, dev: pd.DataFrame, destination: Path) -> None:
@@ -79,18 +80,25 @@ def run_baselines(plan: dict, dev: pd.DataFrame, destination: Path) -> None:
     settings = Settings(data_dir=destination, cache_dir=destination / "cache", fake_backends=True)
     dev = dev.assign(id=dev.id.astype(str)).sort_values("id").set_index("id")
     selections = []
+    scenarios = plan.get("scenarios", [])
     for fold in plan["folds"]:
         train = dev.drop(index=fold["test"])
         procedures: dict[str, dict] = {}
         for method, specs in plan["baseline_candidates"].items():
             if method == "all_cb":
-                procedures[method] = {"spec": specs[0], "threshold": None, "trials": []}
+                procedures[method] = {
+                    "spec": specs[0], "threshold": None, "trials": [],
+                    "three_outcomes": fit_scenarios(None, None, scenarios, control=True),
+                }
                 continue
-            trials = [_trial(spec, train, fold["inner"], settings) for spec in specs]
-            chosen = choose_trial(trials)
+            trials, scores = zip(*[_trial(spec, train, fold["inner"], settings) for spec in specs])
+            chosen = choose_trial(list(trials))
+            chosen_index = next(i for i, trial in enumerate(trials) if trial is chosen)
+            inner_ids = [appeal_id for part in fold["inner"] for appeal_id in part]
             procedures[method] = {
                 "spec": chosen.spec,
                 "threshold": chosen.threshold,
+                "three_outcomes": fit_scenarios(train.loc[inner_ids, "label"], scores[chosen_index], scenarios),
                 "trials": [{**asdict(trial), "fbeta": float(trial.fbeta)} for trial in trials],
             }
         selections.append({"repeat": fold["repeat"], "fold": fold["fold"], "procedures": procedures})
@@ -108,6 +116,7 @@ def run_baselines(plan: dict, dev: pd.DataFrame, destination: Path) -> None:
             decisions = scores >= (1.0 if threshold is None else threshold)
             procedures[method] = {
                 "scores": scores.tolist(),
+                "three_outcomes": evaluate_scenarios(test.label, scores, chosen["three_outcomes"]),
                 "decisions": decisions.astype(int).tolist(),
                 "cost": asdict(model.cost),
                 "metrics": binary_metrics(test.label.to_numpy(), decisions, .5),

@@ -55,6 +55,13 @@ def test_nested_routes(tmp_path):
                 assert all(trial["first"]["spec"] == chosen["first"]["spec"] for trial in chosen["trials"])
             scored = result["procedures"][method]
             assert scored["second_calls"] == sum(scored["routed"])
+            assert len(scored["three_outcomes"]) == 2
+            for case, frozen in zip(scored["three_outcomes"], chosen["three_outcomes"], strict=True):
+                assert case["policy"] == frozen["policy"]
+                if case["status"] == "fitted":
+                    assert sum(case["counts"].values()) == len(result["ids"])
+                    low, high = map(float, frozen["policy"]["boundaries"][0])
+                    assert case["second_calls"] == sum(low <= value < high for value in scored["first"]["scores"])
             for stage in ("first", "second"):
                 assert len(scored[stage]["scores"]) == len(result["ids"])
                 assert scored[stage]["metrics"] is not None

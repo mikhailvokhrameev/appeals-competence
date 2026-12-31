@@ -9,6 +9,7 @@ import numpy as np
 from appeals.config import Settings
 from appeals.eval.metrics import average_precision, best_threshold, binary_metrics
 from appeals.experiments.nested_cache import RequestCache, digest, onejev_key
+from appeals.experiments.nested_three_way import evaluate_scenarios, fit_scenarios
 from appeals.experiments.nested_plan import prepare
 from appeals.models.onejev import synthetic_onejev
 
@@ -100,6 +101,8 @@ def execute(root: Path, config: Path, out: Path, data: dict, *, include_average:
                 "outer_confusion_counts": metrics["confusion_counts"],
             })
         winner = min(range(len(results)), key=lambda i: (-results[i]["inner_fbeta"], candidates[i]["calls_per_appeal"], i))
+        chosen_scores = scores[winner]
+        cases = fit_scenarios(y_inner, [chosen_scores[i] for i in inner], plan.get("scenarios", []))
         repeat_predictions = predictions_by_repeat.setdefault(fold["repeat"], {})
         repeat_predictions.update(zip(test, predictions[winner].tolist(), strict=True))
         sensitivity = {}
@@ -107,7 +110,10 @@ def execute(root: Path, config: Path, out: Path, data: dict, *, include_average:
         decisions = predictions[winner].astype(int).tolist()
         cost = {"llm_calls": len(test) * candidates[winner]["calls_per_appeal"]}
         outer.append({**fold_key, "ids": test, "procedures": {
-            "onejev": {"decisions": decisions, "cost": cost}
+            "onejev": {
+                "decisions": decisions, "cost": cost,
+                "three_outcomes": evaluate_scenarios(y_test, [chosen_scores[i] for i in test], cases),
+            }
         }})
         for question in questions:
             first = by_variant[question, "cb_first"]
@@ -115,7 +121,8 @@ def execute(root: Path, config: Path, out: Path, data: dict, *, include_average:
             stats = paired_scores(test, [(i, first[i]) for i in test], [(i, last[i]) for i in test])
             sensitivity[question] = stats
             table_rows.append({**fold_key, "question": question, **stats})
-        folds.append({**fold_key, "selected_candidate": winner, "candidates": results, "sensitivity": sensitivity})
+        folds.append({**fold_key, "selected_candidate": winner, "candidates": results,
+                      "sensitivity": sensitivity, "three_outcomes": cases})
     repeats = []
     for repeat, predictions_by_id in sorted(predictions_by_repeat.items()):
         metrics = binary_metrics(dev.loc[ids, "label"], [predictions_by_id[i] for i in ids], .5)
