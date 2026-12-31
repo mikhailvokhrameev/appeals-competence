@@ -29,8 +29,8 @@ class ProbeLimits:
     max_retries: int
     max_seconds: int
     timeout_seconds: int
-    max_cost_minor: int
-    cost_per_attempt_minor: int
+    max_cost_minor: int | None
+    cost_per_attempt_minor: int | None
     max_input_bytes: int
     rpm: int
     tpm: int
@@ -40,7 +40,12 @@ class ProbeLimits:
     def load(cls, values: object) -> "ProbeLimits":
         if not isinstance(values, dict) or set(values) != set(cls.__annotations__):
             raise ValueError("требуются все отдельные лимиты проб")
+        cost_fields = {"max_cost_minor", "cost_per_attempt_minor"}
+        if (values["max_cost_minor"] is None) != (values["cost_per_attempt_minor"] is None):
+            raise ValueError("несогласованные денежные лимиты проб")
         for key, value in values.items():
+            if key in cost_fields and value is None:
+                continue
             minimum = 0 if key == "max_retries" else 1
             if type(value) is not int or value < minimum:
                 raise ValueError("некорректный лимит проб")
@@ -49,6 +54,12 @@ class ProbeLimits:
                 or limits.timeout_seconds > limits.max_seconds):
             raise ValueError("несогласованные лимиты проб")
         return limits
+
+    @property
+    def attempt_budget(self) -> int:
+        if self.max_cost_minor is None or self.cost_per_attempt_minor is None:
+            return self.max_attempts
+        return min(self.max_attempts, self.max_cost_minor // self.cost_per_attempt_minor)
 
 
 def _padding(sample: str, extra: int) -> str:
@@ -152,8 +163,7 @@ async def probe(settings: Settings, approval: object, shapes: dict[str, tuple[LL
         report["stop_reason"] = "request_limit"
         atomic_json(target, report)
         return
-    if len(jobs) > min(limits.max_probes, limits.max_attempts,
-                       limits.max_cost_minor // limits.cost_per_attempt_minor):
+    if len(jobs) > min(limits.max_probes, limits.attempt_budget):
         report["stop_reason"] = "insufficient_probe_budget"
         atomic_json(target, report)
         return
@@ -192,8 +202,7 @@ async def probe(settings: Settings, approval: object, shapes: dict[str, tuple[LL
             for retry in range(limits.max_retries + 1):
                 attempts = report["attempts"]
                 delay = max(0., next_send - monotonic())
-                if (len(attempts) >= limits.max_attempts
-                        or (len(attempts) + 1) * limits.cost_per_attempt_minor > limits.max_cost_minor
+                if (len(attempts) >= limits.attempt_budget
                         or monotonic() + delay >= deadline):
                     stop = "probe_budget_exhausted"
                     break
@@ -242,7 +251,8 @@ async def probe(settings: Settings, approval: object, shapes: dict[str, tuple[LL
                   for shape, (_, envelope) in shapes.items())
     report.update(status="synthetic_coverage" if covered and stop is None else "probe_blocked",
                   stop_reason=stop, elapsed_seconds=monotonic() - started,
-                  reserved_cost_minor=len(report["attempts"]) * limits.cost_per_attempt_minor,
+                  reserved_cost_minor=(None if limits.cost_per_attempt_minor is None
+                                       else len(report["attempts"]) * limits.cost_per_attempt_minor),
                   usage_complete=all(row["usage"]["total_tokens"] is not None
                                      or (row["usage"]["prompt_tokens"] is not None
                                          and row["usage"]["completion_tokens"] is not None)

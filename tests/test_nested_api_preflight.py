@@ -114,6 +114,8 @@ def test_probe_with_separate_authorization(tmp_path, monkeypatch, capsys, caplog
 
     assert invoke("missing", "--probe")[0] == 2
     assert probe("without-limits", authorization | {"limits": {}})[1]["stop_reason"] == "invalid_probe_limits"
+    mixed_cost = authorization["limits"] | {"max_cost_minor": None}
+    assert probe("mixed-cost", authorization | {"limits": mixed_cost})[1]["stop_reason"] == "invalid_probe_limits"
     assert probe("mismatch", authorization | {"plan_sha256": "stale"})[1]["stop_reason"] == "approval_mismatch"
     too_small = authorization["limits"] | {"max_input_bytes": 1}
     assert probe("too-small", authorization | {"limits": too_small})[1]["stop_reason"] == "request_limit"
@@ -165,10 +167,13 @@ def test_probe_with_separate_authorization(tmp_path, monkeypatch, capsys, caplog
     outcomes.append("transport_error")
     code, blocked = probe("exhausted", authorization | {
         "reference": "attempt cap",
-        "limits": authorization["limits"] | {"max_attempts": 16},
+        "limits": authorization["limits"] | {
+            "max_attempts": 16, "max_cost_minor": None, "cost_per_attempt_minor": None,
+        },
     })
     assert code == 2 and blocked["stop_reason"] == "probe_budget_exhausted"
     assert len(blocked["attempts"]) == 16
+    assert blocked["reserved_cost_minor"] is None
 
     captured = capsys.readouterr()
     public = captured.out + captured.err + caplog.text
