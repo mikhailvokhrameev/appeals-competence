@@ -2,18 +2,31 @@
 import hashlib
 import json
 from collections import defaultdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import pandas as pd
 
 from appeals.config import Settings
-from appeals.experiments.nested_budget import components
+from appeals.experiments.nested_budget import components, fold_partitions
 from appeals.experiments.nested_cache import digest
 from appeals.models.llm.prompting import LLMPrompt
 from appeals.models.onejev import system_one_request
 from appeals.models.registry import build
 
 ATTEMPTS_PER_CALL = 2
+
+
+@dataclass
+class MessageEnvelope:
+    total: int = 0
+    system: int = 0
+    user: int = 0
+
+    def include(self, system: int, user: int) -> None:
+        self.total = max(self.total, system + user)
+        self.system = max(self.system, system)
+        self.user = max(self.user, user)
 
 
 def input_bytes(messages: list[dict]) -> int:
@@ -36,7 +49,7 @@ def _account(row: dict, sizes: list[int], votes: int) -> None:
     row["max_input_bytes"] = max(row["max_input_bytes"], max(sizes))
 
 
-def schedule_bytes(plan: dict, frame: pd.DataFrame) -> tuple[dict, dict]:
+def schedule_bytes(plan: dict, frame: pd.DataFrame) -> tuple[dict, dict[str, tuple[LLMPrompt, MessageEnvelope]]]:
     """Account for all candidates, including full second-stage outer controls."""
     data = frame.assign(id=frame.id.astype(str)).sort_values("id").set_index("id")
     settings = Settings(data_dir=Path("."), cache_dir=Path("."), fake_backends=True)
@@ -48,15 +61,13 @@ def schedule_bytes(plan: dict, frame: pd.DataFrame) -> tuple[dict, dict]:
                 raise ValueError("несовместимая модель LLM")
             models[method, variant] = model
     rows: dict[tuple[str, ...], dict] = {}
-    shape_maxima: dict[tuple[str, str], list[int]] = {}
+    shape_maxima = {shape: MessageEnvelope() for shape in models}
     outer_bound: dict[str, int] = defaultdict(int)
     partitions_sha = hashlib.sha256()
     stages = list(components(plan))
     for fold in plan["folds"]:
-        train = data.drop(index=fold["test"])
-        partitions = [(train.drop(index=ids), ids, "inner") for ids in fold["inner"]]
-        partitions.append((train, fold["test"], "outer_control"))
-        for fit, ids, phase in partitions:
+        for index, (fit, ids) in enumerate(fold_partitions(data, fold)):
+            phase = "outer_control" if index == len(fold["inner"]) else "inner"
             sizes_by_shape = {}
             bound = _longest_examples(fit)
             for shape, model in models.items():
@@ -67,12 +78,11 @@ def schedule_bytes(plan: dict, frame: pd.DataFrame) -> tuple[dict, dict]:
                 for text in data.loc[ids, "text"]:
                     examples = bound if nearest else model.selected_examples(text)
                     messages = model.render_messages(text, examples)
-                    lengths.append([len(message["content"].encode("utf-8")) for message in messages])
-                sizes_by_shape[shape] = [sum(pair) for pair in lengths]
-                maxima = shape_maxima.setdefault(shape, [0, 0, 0])
-                for index, value in enumerate((max(sizes_by_shape[shape]), *map(max, zip(*lengths)))):
-                    maxima[index] = max(maxima[index], value)
-                partitions_sha.update(bytes.fromhex(digest([fold["repeat"], fold["fold"], phase,
+                    system, user = (len(message["content"].encode("utf-8")) for message in messages)
+                    lengths.append((system, user))
+                    shape_maxima[shape].include(system, user)
+                sizes_by_shape[shape] = [system + user for system, user in lengths]
+                partitions_sha.update(bytes.fromhex(digest([fold["repeat"], fold["fold"], index,
                                                             ids, shape, lengths])))
             selected: dict[tuple[str, str], list[tuple[int, int, int]]] = defaultdict(list)
             for method, candidate, stage, source, variant in stages:
@@ -106,22 +116,32 @@ def schedule_bytes(plan: dict, frame: pd.DataFrame) -> tuple[dict, dict]:
                               "attempt_output_token_reserve")}
         for phase in ("inner", "outer_control")
     }
+    if any(len(text) > 4096 for text in data.text):
+        raise ValueError("превышен предел OneJev")
     onejev = []
+    uses = {
+        "inner": [identifier for fold in plan["folds"] for part in fold["inner"] for identifier in part],
+        "outer_control": [identifier for fold in plan["folds"] for identifier in fold["test"]],
+    }
     for variant in plan["onejev_definitions"]:
         question, order = variant.split("/")
-        if any(len(text) > 4096 for text in data.text):
-            raise ValueError("превышен предел OneJev")
         # Use the same System One object as the local runner. Its transport has its own budget.
-        sizes = [len(json.dumps(system_one_request(text, question, order), ensure_ascii=False).encode("utf-8"))
-                 for text in dict.fromkeys(data.text)]
+        sizes = {text: len(json.dumps(system_one_request(text, question, order),
+                                      ensure_ascii=False).encode("utf-8"))
+                 for text in dict.fromkeys(data.text)}
         attempts = len(sizes) * ATTEMPTS_PER_CALL
-        onejev.append(dict(variant=variant, logical_uses=15 * len(data),
-                          calls_with_reuse=len(sizes), attempts=attempts,
-                          max_reset_requests=attempts, max_payload_bytes=max(sizes),
-                          attempt_payload_bytes=sum(sizes) * ATTEMPTS_PER_CALL))
+        onejev.append(dict(
+            variant=variant,
+            precompute=dict(logical_calls=len(sizes), attempts=attempts, max_reset_requests=attempts,
+                            max_payload_bytes=max(sizes.values()),
+                            attempt_payload_bytes=sum(sizes.values()) * ATTEMPTS_PER_CALL),
+            reuse={phase: dict(logical_uses=len(ids), attempts=0, attempt_payload_bytes=0,
+                               reused_payload_bytes=sum(sizes[text] for text in data.loc[ids, "text"]))
+                   for phase, ids in uses.items()},
+        ))
     schedule = dict(classes=classes, totals=totals, onejev=onejev,
-                    shape_envelopes={"/".join(shape): dict(total=values[0], system=values[1], user=values[2])
-                                     for shape, values in shape_maxima.items()},
+                    shape_envelopes={"/".join(shape): asdict(envelope)
+                                     for shape, envelope in shape_maxima.items()},
                     outer_selected_bound=dict(
                         outer_bound, attempts=outer_bound["logical_calls"] * ATTEMPTS_PER_CALL,
                         attempt_input_bytes=outer_bound["input_bytes"] * ATTEMPTS_PER_CALL,
@@ -129,7 +149,7 @@ def schedule_bytes(plan: dict, frame: pd.DataFrame) -> tuple[dict, dict]:
                     ),
                     partitions_sha256=partitions_sha.hexdigest(),
                     llm_reuse_credit=0, attempts_per_call=ATTEMPTS_PER_CALL)
-    return schedule, {"/".join(shape): (models[shape], *maxima) for shape, maxima in shape_maxima.items()}
+    return schedule, {"/".join(shape): (models[shape], envelope) for shape, envelope in shape_maxima.items()}
 
 
 def plan_fingerprints(plan: dict) -> dict:

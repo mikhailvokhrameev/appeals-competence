@@ -6,10 +6,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic
 
-from openai import APIConnectionError, APIStatusError, AsyncOpenAI, DefaultAsyncHttpxClient
+from openai import APIConnectionError, APIResponseValidationError, APIStatusError, AsyncOpenAI, DefaultAsyncHttpxClient
 
 from appeals.config import Settings
-from appeals.experiments.nested_api_plan import input_bytes
+from appeals.experiments.nested_api_plan import MessageEnvelope, input_bytes
 from appeals.experiments.nested_cache import digest
 from appeals.experiments.protocol import atomic_json
 from appeals.models.llm.client import parse_vote
@@ -75,7 +75,7 @@ def _usage(value) -> dict:
     return counts
 
 
-def _response(response) -> dict:
+def _response(response, model: str, version: str | None) -> dict:
     choices = getattr(response, "choices", None) or []
     choice = choices[0] if len(choices) == 1 else None
     finish = getattr(choice, "finish_reason", None)
@@ -83,23 +83,30 @@ def _response(response) -> dict:
     label, reason = parse_vote(text, finish)
     if label is not None and (not isinstance(text, str) or text.strip().casefold() not in ("да", "нет")):
         reason = "invalid_format"
+    observed_model = getattr(response, "model", None)
+    observed_version = getattr(response, "deployment_version", None)
+    fingerprint = getattr(response, "system_fingerprint", None)
+    if ((observed_model is not None and observed_model != model)
+            or (version is not None and observed_version is not None and observed_version != version)):
+        reason = "deployment_changed"
     return dict(status=reason or "accepted", finish_reason=finish if finish in ("stop", "length") else None,
                 usage=_usage(getattr(response, "usage", None)),
-                observed_identity=digest([getattr(response, field, None) for field in
-                                          ("model", "deployment_version", "system_fingerprint")]),
-                version_observed=bool(getattr(response, "deployment_version", None)),
-                fingerprint_observed=bool(getattr(response, "system_fingerprint", None)))
+                observed_identity=digest([observed_model, observed_version, fingerprint]),
+                version_observed=bool(observed_version), fingerprint_observed=bool(fingerprint))
 
 
-async def _attempt(transport, kwargs: dict, timeout: float) -> dict:
+async def _attempt(transport, kwargs: dict, timeout: float, version: str | None) -> dict:
     try:
         response = await asyncio.wait_for(transport.create(**kwargs), timeout)
+        return _response(response, kwargs["model"], version)
     except APIStatusError as error:
         code = error.status_code
-        if code == 413 or (code == 400 and error.code == "context_length_exceeded"):
-            status = "context_rejected"
-        elif code == 429:
+        if code == 429:
             status = "quota_rejected"
+        elif error.code == "context_length_exceeded":
+            status = "context_rejected"
+        elif code == 413:
+            status = "payload_rejected"
         elif code == 408 or code >= 500:
             status = "transport_error"
         else:
@@ -108,10 +115,15 @@ async def _attempt(transport, kwargs: dict, timeout: float) -> dict:
         return dict(status=status, http_status=code, usage=_usage(usage))
     except (APIConnectionError, TimeoutError, OSError):
         return dict(status="transport_error", usage=_usage(None))
-    return _response(response)
+    except APIResponseValidationError:
+        return dict(status="invalid_response", usage=_usage(None))
+    except Exception:
+        # The request may have been sent. Record the attempt and stop without retrying.
+        return dict(status="unexpected_response_error", usage=_usage(None))
 
 
-async def probe(settings: Settings, approval: dict, shapes: dict, report: dict, target: Path) -> None:
+async def probe(settings: Settings, approval: object, shapes: dict[str, tuple[LLMPrompt, MessageEnvelope]],
+                report: dict, target: Path) -> None:
     if (not isinstance(approval, dict) or approval.get("probes_authorized") is not True
             or not isinstance(approval.get("reference"), str) or not approval["reference"].strip()
             or approval.get("plan_sha256") != report["plan_sha256"]):
@@ -131,8 +143,8 @@ async def probe(settings: Settings, approval: dict, shapes: dict, report: dict, 
                   probe_started=datetime.now(timezone.utc).isoformat(), attempts=[], checked_shapes={},
                   status="probe_blocked")
     jobs = [
-        (shape, sample_id, model, synthetic_messages(model, system_bytes, user_bytes, sample))
-        for shape, (model, _, system_bytes, user_bytes) in sorted(shapes.items())
+        (shape, sample_id, model, synthetic_messages(model, envelope.system, envelope.user, sample))
+        for shape, (model, envelope) in sorted(shapes.items())
         for sample_id, sample in enumerate(SAMPLES)
     ]
     if any(input_bytes(messages) > limits.max_input_bytes or model.max_tokens >= limits.reserved_tokens_per_attempt
@@ -186,7 +198,7 @@ async def probe(settings: Settings, approval: dict, shapes: dict, report: dict, 
                     stop = "probe_budget_exhausted"
                     break
                 await asyncio.sleep(delay)
-                row = dict(shape=shape, sample=sample, retry=retry, status="reserved",
+                row: dict = dict(shape=shape, sample=sample, retry=retry, status="reserved",
                            input_bytes=input_bytes(messages), max_tokens=model.max_tokens,
                            usage=_usage(None), messages_sha256=digest(messages))
                 attempts.append(row)
@@ -199,15 +211,13 @@ async def probe(settings: Settings, approval: dict, shapes: dict, report: dict, 
                 result = await _attempt(sdk.chat.completions, dict(
                     model=model_name, messages=messages, temperature=model.temperature,
                     max_tokens=model.max_tokens,
-                ), min(limits.timeout_seconds, deadline - sent))
+                ), min(limits.timeout_seconds, deadline - sent), settings.llm_deployment_version)
                 row.update(result)
                 row["seconds"] = monotonic() - sent
                 atomic_json(target, report)
                 usage = result["usage"]
-                counted = usage["total_tokens"]
-                if usage["prompt_tokens"] is not None and usage["completion_tokens"] is not None:
-                    counted = max(counted or 0, usage["prompt_tokens"] + usage["completion_tokens"])
-                if counted is not None and counted > limits.reserved_tokens_per_attempt:
+                known_subtotal = (usage["prompt_tokens"] or 0) + (usage["completion_tokens"] or 0)
+                if max(usage["total_tokens"] or 0, known_subtotal) > limits.reserved_tokens_per_attempt:
                     stop = "token_reservation_exceeded"
                     break
                 if row["status"] == "accepted":
@@ -228,8 +238,8 @@ async def probe(settings: Settings, approval: dict, shapes: dict, report: dict, 
                 break
 
     covered = all(len(report["checked_shapes"].get(shape, [])) == len(SAMPLES)
-                  and min(report["checked_shapes"][shape]) >= size
-                  for shape, (_, size, _, _) in shapes.items())
+                  and min(report["checked_shapes"][shape]) >= envelope.total
+                  for shape, (_, envelope) in shapes.items())
     report.update(status="synthetic_coverage" if covered and stop is None else "probe_blocked",
                   stop_reason=stop, elapsed_seconds=monotonic() - started,
                   reserved_cost_minor=len(report["attempts"]) * limits.cost_per_attempt_minor,

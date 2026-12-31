@@ -50,7 +50,7 @@ def _folds(df, profile: dict) -> tuple[list[dict], dict[str, int]]:
     return folds, gid
 
 
-def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_average: bool = False, max_requests: int | None = None) -> tuple[dict, pd.DataFrame]:
+def load_profile(root: Path, config: Path) -> tuple[bytes, dict]:
     raw = config.read_bytes()
     profile = yaml.safe_load(raw)
     if not isinstance(profile, dict) or profile.get("mode") != "synthetic":
@@ -70,7 +70,11 @@ def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_a
         raise ValueError("несовместимое правило сравнения")
     if len(profile["procedures"]) != 9 or profile["limits"]["max_model_calls"] != 0:
         raise ValueError("некорректный состав синтетического плана")
+    return raw, profile
 
+
+def prepare(root: Path, config: Path, out: Path, data: dict, *, include_onejev_average: bool = False, max_requests: int | None = None) -> tuple[dict, pd.DataFrame]:
+    raw, profile = load_profile(root, config)
     base = root / data["dir"]
     rule = base / data["rule"]
     df = load_labeled([base / name for name in data["labeled"]], LabelRule.from_yaml(rule))

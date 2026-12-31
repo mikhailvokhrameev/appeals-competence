@@ -11,6 +11,7 @@ def test_local_plan_is_reproducible_without_network(tmp_path, monkeypatch):
         raise AssertionError("local planning must not create an API client")
 
     monkeypatch.setattr("openai.OpenAI", forbidden)
+    monkeypatch.setattr("appeals.experiments.nested_api_probe.AsyncOpenAI", forbidden)
     reports = []
     for name in ("first", "second"):
         out = tmp_path / name
@@ -61,8 +62,9 @@ def test_probe_with_separate_authorization(tmp_path, monkeypatch, capsys):
         async def create(self, **kwargs):
             sent.append(kwargs)
             outcome = outcomes.pop(0) if outcomes else "accepted"
-            if outcome in {"quota_rejected", "context_rejected"}:
-                status = 429 if outcome == "quota_rejected" else 400
+            error_statuses = {"quota_rejected": 429, "context_rejected": 400, "payload_rejected": 413}
+            if outcome in error_statuses:
+                status = error_statuses[outcome]
                 raise openai.APIStatusError(
                     "protected provider text",
                     response=httpx.Response(status, request=httpx.Request("POST", "https://example.invalid")),
@@ -70,11 +72,15 @@ def test_probe_with_separate_authorization(tmp_path, monkeypatch, capsys):
                 )
             if outcome == "transport_error":
                 raise TimeoutError
+            if outcome == "unexpected_response_error":
+                raise RuntimeError("protected provider text")
             content = "да, пояснение" if outcome == "invalid_format" else "да"
             finish = "length" if outcome == "truncated" else "stop"
             return SimpleNamespace(
                 choices=[SimpleNamespace(finish_reason=finish, message=SimpleNamespace(content=content))],
-                usage=SimpleNamespace(prompt_tokens=42, completion_tokens=None),
+                usage=SimpleNamespace(prompt_tokens=11_000 if outcome == "token_reservation_exceeded" else 42,
+                                      completion_tokens=None),
+                model="different-model" if outcome == "deployment_changed" else kwargs["model"],
             )
 
     monkeypatch.setattr("appeals.experiments.nested_api_probe.AsyncOpenAI", StubSDK)
@@ -109,6 +115,16 @@ def test_probe_with_separate_authorization(tmp_path, monkeypatch, capsys):
     assert probe("mismatch", authorization | {"plan_sha256": "stale"})[1]["stop_reason"] == "approval_mismatch"
     too_small = authorization["limits"] | {"max_input_bytes": 1}
     assert probe("too-small", authorization | {"limits": too_small})[1]["stop_reason"] == "request_limit"
+    with monkeypatch.context() as changed:
+        changed.setenv("LLM_MODEL", "changed-deployment")
+        assert probe("deployment-profile-changed", authorization)[1]["stop_reason"] == "approval_mismatch"
+        moved = tmp_path / "moved"
+        moved.mkdir()
+        changed.setenv("LLM_MODEL", "synthetic-deployment")
+        changed.setenv("APPEALS_DATA_DIR", str(moved))
+        moved_approval = moved / "approval.json"
+        moved_approval.write_text(json.dumps(authorization))
+        assert invoke("moved/out", "--probe", "--approval", str(moved_approval))[1]["stop_reason"] == "approval_mismatch"
     assert sent == []
 
     outcomes.append("transport_error")
@@ -123,7 +139,10 @@ def test_probe_with_separate_authorization(tmp_path, monkeypatch, capsys):
     assert len(report["checked_shapes"]) == 8
     for row in report["schedule"]["classes"]:
         assert min(report["checked_shapes"][row["shape"]]) >= row["max_input_bytes"]
-    for request in sent:
+    for request, attempt in zip(sent, report["attempts"], strict=True):
+        contents = [message["content"] for message in request["messages"]]
+        assert attempt["input_bytes"] == sum(len(content.encode("utf-8")) for content in contents)
+        assert attempt["input_bytes"] > sum(map(len, contents))
         assert request["temperature"] == 0.7 and request["max_tokens"] == 64
         assert [message["role"] for message in request["messages"]] == ["system", "user"]
         assert any(marker in request["messages"][1]["content"] for marker in
@@ -132,7 +151,8 @@ def test_probe_with_separate_authorization(tmp_path, monkeypatch, capsys):
     assert probe("duplicate", authorization)[0] == 2
     assert len(sent) == 17
 
-    for outcome in ("quota_rejected", "context_rejected", "invalid_format", "truncated"):
+    for outcome in ("quota_rejected", "context_rejected", "payload_rejected", "invalid_format", "truncated",
+                    "unexpected_response_error", "token_reservation_exceeded", "deployment_changed"):
         outcomes.append(outcome)
         code, blocked = probe(outcome, authorization | {"reference": outcome})
         assert code == 2

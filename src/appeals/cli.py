@@ -1261,22 +1261,23 @@ def exp3_smoke(args: argparse.Namespace) -> int:
 def nested_api_preflight(args) -> int:
     import asyncio
 
+    from dotenv import load_dotenv
+
     from appeals.experiments.nested_api_plan import plan_fingerprints, schedule_bytes
     from appeals.experiments.nested_api_probe import probe
     from appeals.experiments.nested_cache import digest
-    from appeals.experiments.nested_plan import build_plan
+    from appeals.experiments.nested_plan import build_plan, load_profile
     from appeals.experiments.protocol import atomic_json
 
     try:
         if args.probe != (args.approval is not None):
             raise ValueError("требуются --probe и --approval вместе")
-        raw = args.config.read_bytes()
-        if raw != (REPO_ROOT / "experiments/configs/nested_v1.yaml").read_bytes():
-            raise ValueError("несовместимый профиль вложенного сравнения")
-        profile = yaml.safe_load(raw)
+        raw, profile = load_profile(REPO_ROOT, args.config)
         # Bind the observed backend offline too, with no credential or URL in the report.
-        settings = load_settings(Path(".env"), state_dir=(
-            args.out.parent if args.data == "synthetic" and not args.probe else None
+        load_dotenv(Path(".env"), override=False)
+        has_private_state = bool(os.environ.get("APPEALS_DATA_DIR"))
+        settings = load_settings(state_dir=(
+            args.out.parent if not has_private_state and args.data == "synthetic" and not args.probe else None
         ))
         out = args.out.parent.resolve(strict=True) / args.out.name
         if out.is_relative_to(REPO_ROOT):
@@ -1308,6 +1309,7 @@ def nested_api_preflight(args) -> int:
             backend=digest([settings.llm_base_url, settings.llm_model, settings.llm_deployment_version,
                             settings.llm_api_key]),
             deployment_version_declared=bool(settings.llm_deployment_version),
+            private_state_sha256=digest(str(settings.data_dir.resolve())) if has_private_state else None,
             data_mode=args.data, fingerprints=plan_fingerprints(plan), schedule_sha256=digest(schedule),
         )
         report = dict(identity=identity, plan_sha256=digest(identity), schedule=schedule,

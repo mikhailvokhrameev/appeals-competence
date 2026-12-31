@@ -25,6 +25,14 @@ def components(plan):
         yield "hybrid", name, "second", "llm_few", name
 
 
+def fold_partitions(data, fold):
+    """Yield the eligible training records and evaluation IDs for each partition."""
+    train = data.drop(index=fold["test"])
+    for ids in fold["inner"]:
+        yield train.drop(index=ids), ids
+    yield train, fold["test"]
+
+
 def schedule(plan, frame, maximum):
     data = frame.assign(id=frame.id.astype(str)).sort_values("id").set_index("id")
     settings = Settings(data_dir=Path("."), cache_dir=Path("."), fake_backends=True)
@@ -60,11 +68,8 @@ def schedule(plan, frame, maximum):
             outer_bound += len(fold["test"]) * sum(
                 next(iter(specs[method].values()))["n_runs"] for method in specs
             )
-            for index, ids in enumerate([*fold["inner"], fold["test"]]):
+            for index, (fit, ids) in enumerate(fold_partitions(data, fold)):
                 outer = index == len(fold["inner"])
-                fit = data.drop(index=fold["test"])
-                if not outer:
-                    fit = fit.drop(index=ids)
                 common = dict(repeat=fold["repeat"], fold=fold["fold"],
                               inner=None if outer else index)
                 for method, grid in plan["baseline_candidates"].items():
