@@ -58,11 +58,13 @@ def evaluate_scenarios(labels, scores, cases):
     results = []
     for case in cases:
         status = case["status"]
-        if status in ("infeasible", "no_selected_variant"):
+        if status == "infeasible":
             results.append(case)
             continue
         if status == "control":
             decisions = np.full(len(labels), "keep")
+        elif status == "no_selected_variant":
+            decisions = np.full(len(labels), "review")
         else:
             raw = case["policy"]
             boundaries = tuple(tuple(map(float, pair)) for pair in raw["boundaries"])

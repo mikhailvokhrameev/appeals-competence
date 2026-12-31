@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
+import pandas as pd
 
 from appeals.config import Settings
 from appeals.eval.metrics import average_precision, best_threshold, binary_metrics
@@ -36,10 +37,15 @@ def paired_scores(ids, first, last) -> dict:
 
 
 def execute(root: Path, config: Path, out: Path, data: dict, *, include_average: bool) -> None:
-    destination = out / "onejev"
-    if destination.exists():
+    if (out / "onejev").exists():
         raise ValueError("укажите новый каталог результата OneJev")
     plan, dev = prepare(root, config, out, data, include_onejev_average=include_average)
+    run_onejev(plan, dev, out)
+
+
+def run_onejev(plan: dict, dev: pd.DataFrame, out: Path) -> None:
+    destination = out / "onejev"
+    include_average = plan["include_onejev_average"]
     dev = dev.assign(id=dev.id.astype(str)).sort_values("id").set_index("id")
     ids = dev.index.tolist()
     settings = Settings(data_dir=out / "_state", cache_dir=out / "_state/cache", fake_backends=True)

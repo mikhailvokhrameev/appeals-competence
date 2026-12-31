@@ -101,7 +101,7 @@ def _fail(message: str) -> None:
 
 
 def _check_synthetic_output(root: Path) -> None:
-    """Keep synthetic outputs disjoint from configured private data and cache."""
+    """Keep synthetic paths disjoint from configured private data and cache."""
     output = root.resolve()
     for variable in ('APPEALS_DATA_DIR', 'APPEALS_CACHE_DIR'):
         value = os.environ.get(variable)
@@ -109,7 +109,7 @@ def _check_synthetic_output(root: Path) -> None:
             protected = Path(value).resolve()
             if output.is_relative_to(protected) or protected.is_relative_to(output):
                 raise ConfigError(f'синтетический каталог результата пересекается с {variable}')
-    if not output.exists():
+    if output.is_file() or not output.exists():
         return
     def unreadable(_error):
         raise ConfigError('не удалось проверить синтетический каталог результата')
@@ -1270,6 +1270,12 @@ def main(argv: list[str] | None = None) -> int:
     comparison.add_argument("config", type=Path)
     comparison.add_argument("--out", required=True, type=Path)
     comparison.add_argument("--include-average", action="store_true")
+    cycle = sub.add_parser("nested-cycle-smoke", help="полное вложенное сравнение на синтетике")
+    cycle.add_argument("config", type=Path)
+    cycle.add_argument("--out", required=True, type=Path)
+    nested_render = sub.add_parser("nested-render", help="таблицы из готового синтетического агрегата")
+    nested_render.add_argument("aggregate", type=Path)
+    nested_render.add_argument("--out", required=True, type=Path)
     baselines = sub.add_parser("nested-baselines-smoke", help="синтетическая вложенная оценка базовых процедур")
     baselines.add_argument("config", type=Path)
     baselines.add_argument("--out", required=True, type=Path)
@@ -1370,19 +1376,51 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Логических вызовов {budget['logical']}, уникальных запросов {budget['unique']}, "
               f"верхняя граница исполнения {budget['execution_bound']}")
         return 0
-    if args.command == "nested-comparison-smoke":
-        from appeals.experiments.nested_comparison import collect
-        from appeals.experiments.nested_plan import prepare
-        from appeals.experiments.protocol import atomic_bytes
+    if args.command == "nested-render":
+        from appeals.experiments.nested_render import render
 
         try:
             _check_synthetic_output(args.out)
+            _check_synthetic_output(args.aggregate)
+            render(json.loads(args.aggregate.read_bytes()), args.out)
+        except (ConfigError, ValueError, OSError, LookupError, TypeError, AttributeError) as error:
+            print(f"ошибка: {error}", file=sys.stderr)
+            return 2
+        return 0
+    if args.command in ("nested-cycle-smoke", "nested-comparison-smoke"):
+        from appeals.experiments.nested_comparison import collect
+        from appeals.experiments.nested_plan import prepare
+        from appeals.experiments.protocol import atomic_bytes
+        from appeals.models.onejev import OneJevError
+
+        full_cycle = args.command == "nested-cycle-smoke"
+        try:
+            _check_synthetic_output(args.out)
+            if full_cycle and args.out.exists() and any(args.out.iterdir()):
+                raise ValueError("укажите пустой каталог результата")
             plan, dev = prepare(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA),
-                                include_onejev_average=args.include_average)
+                                include_onejev_average=False if full_cycle else args.include_average)
+            if full_cycle:
+                from appeals.experiments.nested_baselines import run_baselines
+                from appeals.experiments.nested_cache import RequestCache, digest
+                from appeals.experiments.nested_llm import run_llm
+                from appeals.experiments.nested_onejev import run_onejev
+                from appeals.experiments.nested_routing import run_routing
+
+                run_baselines(plan, dev, args.out / "baselines")
+                with RequestCache(args.out, digest(plan)) as cache:
+                    run_llm(plan, dev, args.out / "llm", cache)
+                    run_routing(plan, dev, args.out / "routing", cache)
+                run_onejev(plan, dev, args.out)
             report = collect(plan, dev, args.out)
+            report["kind"] = "synthetic_nested_comparison"
             content = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
             atomic_bytes(args.out / "binary-comparison.json", content.encode())
-        except (ValueError, OSError, yaml.YAMLError) as error:
+            if full_cycle:
+                from appeals.experiments.nested_render import render
+
+                render(report, args.out / "tables")
+        except (BudgetError, ConfigError, OneJevError, ValueError, OSError, yaml.YAMLError) as error:
             print(f"ошибка: {error}", file=sys.stderr)
             return 2
         print(report["status"])

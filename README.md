@@ -52,6 +52,20 @@ uv run python -m appeals.cli run experiments/configs/exp1_grouped_smoke.yaml --s
 
 ![Точность отбора и доля оставленных обращений в демонстрационном запуске](docs/images/smoke.png)
 
+### Полный синтетический цикл вложенного сравнения
+
+```sh
+run_dir=$(mktemp -d)
+uv run python -m appeals.cli nested-cycle-smoke experiments/configs/nested_v1.yaml --out "$run_dir"
+uv run python -m appeals.cli nested-render "$run_dir/binary-comparison.json" --out "$(mktemp -d)"
+```
+
+Цикл сохраняет план, решения внешних фолдов, агрегат сравнения и три CSV
+в каталоге `tables/`. Для повторного построения нужен только агрегат.
+При неполном бинарном покрытии цикл сохраняет диагностику и возвращает код 2.
+Условия и результаты технической приёмки описаны в
+[журнале задачи №103](docs/nested-cycle-verification.md).
+
 ### Вложенная проверка базовых процедур
 
 ```bash
