@@ -14,8 +14,10 @@ import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
@@ -27,9 +29,12 @@ from appeals.eval.bootstrap import group_bootstrap_ci
 from appeals.eval.metrics import best_threshold, binary_metrics, pr_auc
 from appeals.models import registry
 from appeals.models.base import CostLog
-from appeals.experiments.protocol import (ProtocolError, artifact_identity, runtime_identity, freeze_protocol,
+from appeals.experiments.protocol import (Reservation, ProtocolError, artifact_identity, runtime_identity, freeze_protocol,
     digest as protocol_digest, atomic_bytes, atomic_json, snapshot_model, restore_model, reserve_holdout,
     grouped_holdout_reserved)
+
+if TYPE_CHECKING:
+    from appeals.experiments.exp3 import ThreeWayArtifact
 
 CI_METRICS = ("precision", "recall", "fbeta", "pr_auc")
 OVERRIDES_LOG = "overrides.log"
@@ -38,7 +43,7 @@ STATUS_STARTED = "started"
 STATUS_WRITTEN = "results_written"
 STATUS_PREDICTIONS = "predictions_saved"
 # Ключи frozen_state, зависящие от обучающих данных (на всём dev — другие примеры, чем в фолде)
-FIT_DEPENDENT_KEYS = frozenset({"examples_sha", "routing_policy"})
+FIT_DEPENDENT_KEYS = frozenset({"examples_sha", "example_pool_sha", "routing_policy"})
 
 
 class HarnessError(RuntimeError):
@@ -86,6 +91,9 @@ class HoldoutResult:
     config_hash: str = ""
     frozen: dict = field(default_factory=dict)  # frozen_state() метода, обученного на всём dev
     evaluations: int = 0  # оценок отложенной выборки этим методом на этом разбиении и данных, включая эту
+    three_way_artifact: ThreeWayArtifact | None = None
+    reservation: Reservation | None = None
+    forced: bool = False
 
 
 def _canonical(obj) -> str:
@@ -116,8 +124,12 @@ def _part(by_id: pd.DataFrame, ids: list[str]) -> tuple[list[str], np.ndarray, p
     return rows["text"].tolist(), rows["label"].astype(int).to_numpy(), meta
 
 
-def _predict(method, texts: list[str], meta: pd.DataFrame) -> np.ndarray:
-    scores = np.asarray(method.predict_proba(texts, meta), dtype=float)
+def _predict(method, texts: list[str], meta: pd.DataFrame, allow_missing=False) -> np.ndarray:
+    from appeals.models.hybrid import Hybrid
+    # Идентификаторы нужны только для журнала маршрутизации.
+    routing = meta[["id"]] if isinstance(method, Hybrid) else None
+    options = {"allow_missing": True} if allow_missing and isinstance(method, Hybrid) else {}
+    scores = np.asarray(method.predict_proba(texts, routing, **options), dtype=float)
     if scores.shape != (len(texts),):
         raise HarnessError(f"predict_proba вернул форму {scores.shape}, ожидалась ({len(texts)},)")
     return scores
@@ -273,7 +285,7 @@ def validate_evaluation(dev, beta, n_boot, seed):
 
 def complete_holdout(result, lock_dir, *, published):
     """Update both statuses under the active lease; only a successful writer marks publication."""
-    if result.reservation.stream.closed:
+    if result.reservation is None or result.reservation.stream.closed:
         raise HarnessError('publication requires the active holdout lease')
     status = STATUS_WRITTEN if published else STATUS_PREDICTIONS
     set_lock_status(lock_dir, result.config_hash, status)
@@ -302,7 +314,10 @@ def _private_identity(spec, settings):
     collect_files(registry.resolve_spec(spec))
     identity['external_files'] = external
     def has_encoder(obj):
-        return isinstance(obj, dict) and (obj.get("method") == "encoder_lr" or any(has_encoder(v) for v in obj.values()))
+        return isinstance(obj, dict) and (
+            obj.get("method") == "encoder_lr" or obj.get("example_selection") == "nearest"
+            or any(has_encoder(v) for v in obj.values())
+        )
     if has_encoder(spec) and not settings.fake_backends:
         identity["encoder"] = artifact_identity(Path(settings.embedder_path))
         from appeals.models.embeddings import Embedder
@@ -912,6 +927,16 @@ class PendingHoldout:
     cost: CostLog  # затраты метода (сам обученный метод не хранится: он может держать большую модель)
     frozen: dict  # frozen_state() метода, обученного на всём dev
     stages: dict[str, int] | None = None  # сумма stage_counts метода, если они есть
+    three_way_artifact: ThreeWayArtifact | None = None
+    reservation: Reservation = field(kw_only=True)
+    evaluations: int = field(kw_only=True)
+    forced: bool = field(kw_only=True)
+    evaluation: dict = field(kw_only=True)
+    routing: dict = field(default_factory=dict)
+
+    @property
+    def reservation_directory(self) -> Path:
+        return self.reservation.directory
 
 
 def _holdout_key(method_spec: dict, dev: DevResult, df: pd.DataFrame, split: Split) -> tuple[str, str, str, str]:
@@ -1048,25 +1073,32 @@ def prepare_holdout(
             _restore_accounting(method, stored['cost'])
             if stored.get('stages') is not None:
                 method.stage_counts = stored['stages']
-        _require_finite(np.asarray(saved, dtype=float), 'checkpoint')
-        _validate_decisions(np.asarray(saved, dtype=float), frozen['score_kind'])
+        restored = np.asarray(saved, dtype=float)
+        if policies:
+            restored = restored[~np.isnan(restored)]
+        _require_finite(restored, 'checkpoint')
+        _validate_decisions(restored, frozen['score_kind'])
         if len(saved) > len(texts):
             raise HarnessError('invalid holdout checkpoint')
         if reservation.state.get('recovery_only') and len(saved) != len(texts):
             raise HarnessError('saved predictions checkpoint is incomplete; recovery cannot predict')
+        from appeals.models.hybrid import Hybrid
+        predict = partial(_predict, allow_missing=True) if policies and isinstance(method, Hybrid) else _predict
         for index in range(len(saved), len(texts)):
             row_calls_before=method.cost.llm_calls
-            value = binary_execute(planned, name, "predict", 1, _predict, method,
+            value = binary_execute(planned, name, "predict", 1, predict, method,
                                    texts[index:index+1], meta.iloc[index:index+1])
-            _require_finite(value, "на отложенной выборке")
-            _validate_decisions(value, frozen['score_kind'])
+            missing = bool(policies and np.isnan(value[0]))
+            if not missing:
+                _require_finite(value, "на отложенной выборке")
+                _validate_decisions(value, frozen['score_kind'])
             if policies:
                 row=extra_execute(predict_frozen_three_way, method,texts[index:index+1],meta.iloc[index:index+1],
                                              policies,binary_scores=value)[0]
                 row['label']=int(y[index])
                 row['llm_calls']=method.cost.llm_calls-row_calls_before
                 three_way_rows.append(row)
-            saved.append(float(value[0]))
+            saved.append(None if missing else float(value[0]))
             payload={'scores':saved,'cost':vars(method.cost),'stages':_add_stages(None,method)}
             if policies:
                 payload.update(binding=binding,three_way=three_way_rows,
@@ -1075,19 +1107,20 @@ def prepare_holdout(
             reservation.state['checkpoint_hash']=protocol_digest(payload)
             atomic_json(reservation.directory/'reservation.json',reservation.state)
         p = np.asarray(saved, dtype=float)
+        if np.isnan(p).any():
+            atomic_json(reservation.directory / "incomplete.json", {"status": "incomplete",
+                        "vote_failures": getattr(method, "vote_failures", {})})
+            _require_finite(p, "на отложенной выборке")
         reservation.state['status'] = 'predicted'
         atomic_json(reservation.directory / 'reservation.json', reservation.state)
     except BaseException:
         if reservation is not None:
             reservation.finish('failed')
         raise
-    pending = PendingHoldout(name, digest, fingerprint, dhash, locks, y, p, method.cost, frozen,
-                          _add_stages(None, method))
-    pending.reservation_directory = reservation.directory
-    pending.reservation = reservation
-    pending.evaluations = evaluations
-    pending.forced = reservation.state["forced"]
-    pending.evaluation = evaluation
+    pending = PendingHoldout(
+        name, digest, fingerprint, dhash, locks, y, p, method.cost, frozen, _add_stages(None, method),
+        reservation=reservation, evaluations=evaluations, forced=reservation.state["forced"], evaluation=evaluation,
+    )
     if policies:
         from appeals.experiments.exp3 import ThreeWayArtifact
         pending.three_way_artifact=ThreeWayArtifact(reservation.directory,seal_directory,
@@ -1098,7 +1131,7 @@ def prepare_holdout(
 
 def check_holdout_reservation(pending: PendingHoldout) -> int:
     """Check the open lease and return its existing pre-prediction audit count."""
-    if not hasattr(pending, 'reservation') or pending.reservation.stream.closed:
+    if not hasattr(pending, "reservation") or pending.reservation.stream.closed:
         raise HarnessError('holdout must be atomically reserved before predicting')
     return pending.evaluations
 
@@ -1133,12 +1166,11 @@ def score_holdout(
         metrics["stages"] = _stage_shares(pending.stages)
     subgroups = {"banks": evaluate(banks), "other": evaluate(~banks)}
     scores = pd.DataFrame({"id": split.holdout_ids, "score": p})
-    result = HoldoutResult(scores, metrics, subgroups, pending.cost, pending.digest,
-                         pending.frozen, evaluations)
-    result.reservation = getattr(pending, 'reservation', None)
-    result.forced = pending.forced
-    if hasattr(pending,'three_way_artifact'):
-        result.three_way_artifact=pending.three_way_artifact
+    result = HoldoutResult(
+        scores, metrics, subgroups, pending.cost, pending.digest, pending.frozen, evaluations,
+        three_way_artifact=pending.three_way_artifact, reservation=pending.reservation, forced=pending.forced,
+    )
+    if pending.three_way_artifact is not None:
         result.metrics['routing']=pending.routing
     return result
 

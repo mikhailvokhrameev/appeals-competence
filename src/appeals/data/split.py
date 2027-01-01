@@ -80,6 +80,29 @@ def _require_both_classes(labels: dict[str, int], ids: list[str], where: str) ->
             raise SplitError(f"{where}: нет класса «{name}»")
 
 
+def grouped_inputs(df: pd.DataFrame, groups: np.ndarray):
+    ids = df["id"].astype(str).tolist()
+    if len(set(ids)) != len(ids):
+        raise ValueError("id обращений не уникальны")
+    # SGKF упорядочивает уникальные номера групп: одного порядка строк недостаточно.
+    # Минимальный стабильный ID задаёт порядок групп независимо от их входных номеров.
+    representatives = {}
+    for record_id, group in zip(ids, groups.tolist()):
+        representatives[group] = min(record_id, representatives.get(group, record_id))
+    canonical = {group: number for number, group in
+                 enumerate(sorted(representatives, key=representatives.get))}
+    groups = np.array([canonical[group] for group in groups.tolist()], dtype=int)
+    label = dict(zip(ids, df["label"].astype(int)))
+    strata = (df["label"].astype(int) * 2 + df["banks"].astype(int)).tolist()
+    gid = dict(zip(ids, groups.tolist()))
+    stratum = dict(zip(ids, strata))
+    conflicts = pd.DataFrame({"group": groups, "label": df.label.to_numpy()}).groupby("group").label.nunique()
+    if (conflicts > 1).any():
+        raise SplitError(f"конфликт меток внутри групп: {int((conflicts > 1).sum())} групп; требуется проверка автора")
+
+    return ids, gid, label, stratum
+
+
 def make_split(
     df: pd.DataFrame,
     groups: np.ndarray,
@@ -118,25 +141,9 @@ def make_split(
         raise SplitError(f"n_repeats должно быть целым не меньше 1, получено {n_repeats}")
     n_hold = holdout_n_splits
 
-    ids = df["id"].astype(str).tolist()
-    if len(set(ids)) != len(ids):
-        raise ValueError("id обращений не уникальны")
-    # SGKF упорядочивает уникальные номера групп: одного порядка строк недостаточно.
-    # Минимальный стабильный ID задаёт порядок групп независимо от их входных номеров.
-    representatives = {}
-    for record_id, group in zip(ids, groups.tolist()):
-        representatives[group] = min(record_id, representatives.get(group, record_id))
-    canonical = {group: number for number, group in
-                 enumerate(sorted(representatives, key=representatives.get))}
-    groups = np.array([canonical[group] for group in groups.tolist()], dtype=int)
-    label = dict(zip(ids, df["label"].astype(int)))
-    strata = (df["label"].astype(int) * 2 + df["banks"].astype(int)).tolist()
-    gid = dict(zip(ids, groups.tolist()))
-    stratum = dict(zip(ids, strata))
-    conflicts = pd.DataFrame({"group": groups, "label": df.label.to_numpy()}).groupby("group").label.nunique()
-    if (conflicts > 1).any():
-        raise SplitError(f"конфликт меток внутри групп: {int((conflicts > 1).sum())} групп; требуется проверка автора")
-
+    ids, gid, label, stratum = grouped_inputs(df, groups)
+    groups = np.array([gid[i] for i in ids])
+    strata = [stratum[i] for i in ids]
     hold_fold = _assign_groups(ids, groups.tolist(), strata, n_hold, seed)
     selected = int(np.random.default_rng(np.random.SeedSequence([seed, 1729])).integers(n_hold))
     holdout_ids = sorted(i for i in ids if hold_fold[i] == selected)

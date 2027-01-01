@@ -41,6 +41,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import NotRequired, TypedDict
 from urllib.parse import urlsplit
 
 import pandas as pd
@@ -73,7 +74,15 @@ from appeals.models.registry import UnknownMethodError, uses_llm
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESULTS_DIR = REPO_ROOT / "experiments" / "results"
 SMOKE_RESULTS_DIR = RESULTS_DIR / "smoke"  # в .gitignore: числа на синтетике — не результаты
-SYNTHETIC_DATA = {"dir": "data/synthetic-sample", "labeled": ["labeled.jsonl"],
+
+
+class DataConfig(TypedDict):
+    dir: NotRequired[str]
+    rule: str
+    labeled: list[str]
+
+
+SYNTHETIC_DATA: DataConfig = {"dir": "data/synthetic-sample", "labeled": ["labeled.jsonl"],
                   "rule": "label_rule.yaml"}
 SPLIT_KEYS = ("holdout_frac", "holdout_n_splits", "n_folds", "n_repeats", "near_dup_threshold")
 # Ошибки, о которых достаточно одной строки: сообщения не содержат ID и текстов.
@@ -92,7 +101,7 @@ def _fail(message: str) -> None:
 
 
 def _check_synthetic_output(root: Path) -> None:
-    """Keep synthetic outputs disjoint from configured private data and cache."""
+    """Keep synthetic paths disjoint from configured private data and cache."""
     output = root.resolve()
     for variable in ('APPEALS_DATA_DIR', 'APPEALS_CACHE_DIR'):
         value = os.environ.get(variable)
@@ -100,7 +109,7 @@ def _check_synthetic_output(root: Path) -> None:
             protected = Path(value).resolve()
             if output.is_relative_to(protected) or protected.is_relative_to(output):
                 raise ConfigError(f'синтетический каталог результата пересекается с {variable}')
-    if not output.exists():
+    if output.is_file() or not output.exists():
         return
     def unreadable(_error):
         raise ConfigError('не удалось проверить синтетический каталог результата')
@@ -110,8 +119,33 @@ def _check_synthetic_output(root: Path) -> None:
 
 
 def _load_data(cfg: dict, settings: Settings, synthetic: bool = False) -> pd.DataFrame:
-    data = SYNTHETIC_DATA if synthetic else cfg["data"]
-    base = REPO_ROOT / data["dir"] if data.get("dir") else settings.data_dir
+    data = _data_config(cfg, synthetic)
+    return _load_labeled_data(data, _data_base(data, settings))
+
+
+def _data_config(cfg: dict, synthetic: bool) -> DataConfig:
+    if synthetic:
+        return SYNTHETIC_DATA
+    data = cfg.get("data")
+    if not isinstance(data, dict):
+        raise ConfigError("data: ожидается раздел конфигурации")
+    directory = data.get("dir", "")
+    rule = data.get("rule")
+    labeled = data.get("labeled")
+    if not isinstance(directory, str):
+        raise ConfigError("data.dir: ожидается строка")
+    if not isinstance(rule, str):
+        raise ConfigError("data.rule: ожидается строка")
+    if not isinstance(labeled, list) or not all(isinstance(name, str) for name in labeled):
+        raise ConfigError("data.labeled: ожидается список строк")
+    return DataConfig(dir=directory, rule=rule, labeled=labeled)
+
+
+def _data_base(data: DataConfig, settings: Settings) -> Path:
+    return REPO_ROOT / data["dir"] if data.get("dir") else settings.data_dir
+
+
+def _load_labeled_data(data: DataConfig, base: Path) -> pd.DataFrame:
     for name in (data["rule"], *data["labeled"]):
         if not (base / name).is_file():
             raise DataValidationError(f"нет файла {name} в каталоге данных (data.dir конфига или APPEALS_DATA_DIR)")
@@ -952,9 +986,9 @@ def _check_data(args: argparse.Namespace) -> None:
     if synthetic:
         _check_synthetic_output(SMOKE_RESULTS_DIR)
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-    data = SYNTHETIC_DATA if synthetic else cfg["data"]
-    base = REPO_ROOT / data["dir"] if data.get("dir") else settings.data_dir
-    df = _load_data(cfg, settings, synthetic)  # проверки файлов, правила и повторов id между файлами
+    data = _data_config(cfg, synthetic)
+    base = _data_base(data, settings)
+    df = _load_labeled_data(data, base)
     rule = LabelRule.from_yaml(base / data["rule"])
     for name in data["labeled"]:
         print(f"{name}: строк {len(load_labeled([base / name], rule))}")
@@ -1210,10 +1244,13 @@ def exp3_smoke(args: argparse.Namespace) -> int:
         bind_three_way_policies(spec, dev, df, split, settings, scenarios,
                                 lock_dir=settings.data_dir / 'locks', n_boot=20)
         result = run_holdout(spec, dev, df, split, settings, settings.data_dir / 'locks', n_boot=20)
-        points = json.loads(operating_points(result.three_way_artifact).to_json(orient='records'))
+        artifact = result.three_way_artifact
+        if artifact is None:
+            raise HarnessError("отсутствует артефакт трёх исходов")
+        points = json.loads(operating_points(artifact).to_json(orient='records'))
         summary = {'data_source': 'synthetic', 'deployment_point_admitted': False,
                    'source_protocol_hash': source_hash,
-                   'protocol_hash': result.three_way_artifact.protocol_hash, 'scenarios': points}
+                   'protocol_hash': artifact.protocol_hash, 'scenarios': points}
         (root / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
     except (OSError, ValueError, *CLEAN_ERRORS):
         _fail('синтетический эксперимент 3 не завершён; укажите новый каталог и проверьте состояние')
@@ -1221,9 +1258,123 @@ def exp3_smoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def nested_api_preflight(args) -> int:
+    import asyncio
+    import logging
+
+    from dotenv import load_dotenv
+
+    from appeals.experiments.nested_api_plan import plan_fingerprints, schedule_bytes
+    from appeals.experiments.nested_api_probe import probe
+    from appeals.experiments.nested_cache import digest
+    from appeals.experiments.nested_plan import build_plan, load_profile
+    from appeals.experiments.protocol import atomic_json
+
+    try:
+        if args.probe != (args.approval is not None):
+            raise ValueError("требуются --probe и --approval вместе")
+        raw, profile = load_profile(REPO_ROOT, args.config)
+        # Bind the observed backend offline too, with no credential or URL in the report.
+        load_dotenv(Path(".env"), override=False)
+        has_private_state = bool(os.environ.get("APPEALS_DATA_DIR"))
+        settings = load_settings(state_dir=(
+            args.out.parent if not has_private_state and args.data == "synthetic" and not args.probe else None
+        ))
+        out = args.out.parent.resolve(strict=True) / args.out.name
+        if out.is_relative_to(REPO_ROOT):
+            raise ValueError("требуется выходной каталог вне репозитория")
+        if args.probe or args.data == "dev":
+            private = settings.data_dir.resolve(strict=True)
+            if private.is_relative_to(REPO_ROOT) or not out.is_relative_to(private):
+                raise ValueError("требуется защищённый выходной каталог")
+            for path in (args.dev_config, args.approval):
+                if path is not None and not path.resolve(strict=True).is_relative_to(private):
+                    raise ValueError("требуется защищённая конфигурация")
+        if args.data == "synthetic":
+            if args.dev_config is not None:
+                raise ValueError("несовместимый режим данных")
+            data = SYNTHETIC_DATA
+            base = REPO_ROOT / data["dir"]
+        else:
+            if args.dev_config is None:
+                raise ValueError("требуется конфигурация выделенного набора dev")
+            data = _data_config(yaml.safe_load(args.dev_config.read_bytes()), False)
+            base = private / data.get("dir", "")
+            for name in (data["rule"], *data["labeled"]):
+                if not (base / name).resolve(strict=True).is_relative_to(private):
+                    raise ValueError("вход находится вне защищённой среды")
+        frame = _load_labeled_data(data, base)
+        plan = build_plan(REPO_ROOT, raw, profile, frame, base / data["rule"])
+        schedule, shapes = schedule_bytes(plan, frame)
+        identity = dict(
+            backend=digest([settings.llm_base_url, settings.llm_model, settings.llm_deployment_version,
+                            settings.llm_api_key]),
+            deployment_version_declared=bool(settings.llm_deployment_version),
+            private_state_sha256=digest(str(settings.data_dir.resolve())) if has_private_state else None,
+            data_mode=args.data, fingerprints=plan_fingerprints(plan), schedule_sha256=digest(schedule),
+        )
+        report = dict(identity=identity, plan_sha256=digest(identity), schedule=schedule,
+                      execution_admitted=False, status="local_plan",
+                      size_unit="utf8_message_content_excluding_roles_and_framing",
+                      limitation="synthetic_coverage_does_not_establish_real_token_context")
+        out.mkdir(mode=0o700)
+        target = out / "report.json"
+        if args.probe:
+            approval = yaml.safe_load(args.approval.read_bytes())
+            log_level = logging.root.manager.disable
+            logging.disable(max(log_level, logging.CRITICAL))
+            try:
+                asyncio.run(probe(settings, approval, shapes, report, target))
+            finally:
+                logging.disable(log_level)
+        else:
+            atomic_json(target, report)
+    except Exception:
+        # Paths, validation errors and API exceptions can contain protected information.
+        print("Предварительная проверка отклонена", file=sys.stderr)
+        return 2
+    print("Закрытый отчёт предварительной проверки сохранён. Основной запуск заблокирован.")
+    return 2 if report["status"] == "probe_blocked" else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="appeals.cli", description="Прогон эксперимента")
     sub = parser.add_subparsers(dest="command", required=True)
+    nested = sub.add_parser("nested-plan", help="Проверка профиля вложенной CV на синтетике")
+    nested.add_argument("config", type=Path)
+    nested.add_argument("--out", required=True, type=Path)
+    nested.add_argument("--max-requests", type=int)
+    nested.add_argument("--data", choices=["synthetic", "real"], default="synthetic")
+    api_preflight = sub.add_parser("nested-api-preflight", help="план и отдельные синтетические пробы API")
+    api_preflight.add_argument("config", type=Path)
+    api_preflight.add_argument("--out", type=Path, required=True)
+    api_preflight.add_argument("--data", choices=["synthetic", "dev"], required=True)
+    api_preflight.add_argument("--dev-config", type=Path)
+    api_preflight.add_argument("--probe", action="store_true")
+    api_preflight.add_argument("--approval", type=Path)
+    comparison = sub.add_parser("nested-comparison-smoke", help="бинарное сравнение внешних решений на синтетике")
+    comparison.add_argument("config", type=Path)
+    comparison.add_argument("--out", required=True, type=Path)
+    comparison.add_argument("--include-average", action="store_true")
+    cycle = sub.add_parser("nested-cycle-smoke", help="полное вложенное сравнение на синтетике")
+    cycle.add_argument("config", type=Path)
+    cycle.add_argument("--out", required=True, type=Path)
+    nested_render = sub.add_parser("nested-render", help="таблицы из готового синтетического агрегата")
+    nested_render.add_argument("aggregate", type=Path)
+    nested_render.add_argument("--out", required=True, type=Path)
+    baselines = sub.add_parser("nested-baselines-smoke", help="синтетическая вложенная оценка базовых процедур")
+    baselines.add_argument("config", type=Path)
+    baselines.add_argument("--out", required=True, type=Path)
+    llm_nested = sub.add_parser("nested-llm-smoke", help="синтетическая вложенная оценка самостоятельных LLM")
+    llm_nested.add_argument("config", type=Path)
+    llm_nested.add_argument("--out", required=True, type=Path)
+    routing_nested = sub.add_parser("nested-routing-smoke", help="синтетическая вложенная оценка каскада и гибрида")
+    routing_nested.add_argument("config", type=Path)
+    routing_nested.add_argument("--out", required=True, type=Path)
+    onejev_nested = sub.add_parser("nested-onejev-smoke", help="синтетическая вложенная оценка OneJev")
+    onejev_nested.add_argument("config", type=Path)
+    onejev_nested.add_argument("--out", required=True, type=Path)
+    onejev_nested.add_argument("--include-average", action="store_true")
     p_onejev_compare = sub.add_parser('onejev-compare-smoke', help='синтетическое сравнение OneJev и LLM')
     p_onejev_compare.add_argument('--out', required=True, help='новый каталог результата')
     p_exp3 = sub.add_parser('exp3-smoke', help='полный сценарий эксперимента 3 на синтетике')
@@ -1295,6 +1446,118 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("config", help="YAML-конфиг эксперимента")
     p_check.add_argument("--data", choices=["synthetic"], help="synthetic: данные из data/synthetic-sample")
     args = parser.parse_args(argv)
+    if args.command == "nested-api-preflight":
+        return nested_api_preflight(args)
+    if args.command == "nested-plan":
+        from appeals.experiments.nested_plan import prepare
+
+        try:
+            if args.data != "synthetic":
+                raise ValueError("защищённый запуск требует отдельного допуска автора")
+            _check_synthetic_output(args.out)
+            plan, _ = prepare(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA),
+                              max_requests=args.max_requests)
+        except (ValueError, OSError, yaml.YAMLError) as error:
+            print(f"ошибка: {error}", file=sys.stderr)
+            return 2
+        budget = plan["budget"]
+        print(f"Логических вызовов {budget['logical']}, уникальных запросов {budget['unique']}, "
+              f"верхняя граница исполнения {budget['execution_bound']}")
+        return 0
+    if args.command == "nested-render":
+        from appeals.experiments.nested_render import render
+
+        try:
+            _check_synthetic_output(args.out)
+            _check_synthetic_output(args.aggregate)
+            render(json.loads(args.aggregate.read_bytes()), args.out)
+        except (ConfigError, ValueError, OSError, LookupError, TypeError, AttributeError) as error:
+            print(f"ошибка: {error}", file=sys.stderr)
+            return 2
+        return 0
+    if args.command in ("nested-cycle-smoke", "nested-comparison-smoke"):
+        from appeals.experiments.nested_comparison import collect
+        from appeals.experiments.nested_plan import prepare
+        from appeals.experiments.protocol import atomic_bytes
+        from appeals.models.onejev import OneJevError
+
+        full_cycle = args.command == "nested-cycle-smoke"
+        try:
+            _check_synthetic_output(args.out)
+            if full_cycle and args.out.exists() and any(args.out.iterdir()):
+                raise ValueError("укажите пустой каталог результата")
+            plan, dev = prepare(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA),
+                                include_onejev_average=False if full_cycle else args.include_average)
+            if full_cycle:
+                from appeals.experiments.nested_baselines import run_baselines
+                from appeals.experiments.nested_cache import RequestCache, digest
+                from appeals.experiments.nested_llm import run_llm
+                from appeals.experiments.nested_onejev import run_onejev
+                from appeals.experiments.nested_routing import run_routing
+
+                run_baselines(plan, dev, args.out / "baselines")
+                with RequestCache(args.out, digest(plan)) as cache:
+                    run_llm(plan, dev, args.out / "llm", cache)
+                    run_routing(plan, dev, args.out / "routing", cache)
+                run_onejev(plan, dev, args.out)
+            report = collect(plan, dev, args.out)
+            report["kind"] = "synthetic_nested_comparison"
+            content = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
+            atomic_bytes(args.out / "binary-comparison.json", content.encode())
+            if full_cycle:
+                from appeals.experiments.nested_render import render
+
+                render(report, args.out / "tables")
+        except (BudgetError, ConfigError, OneJevError, ValueError, OSError, yaml.YAMLError) as error:
+            print(f"ошибка: {error}", file=sys.stderr)
+            return 2
+        print(report["status"])
+        return 0 if report["status"] == "complete" else 2
+    if args.command == "nested-baselines-smoke":
+        from appeals.experiments.nested_baselines import execute
+
+        try:
+            _check_synthetic_output(args.out)
+            execute(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA))
+        except (ConfigError, ValueError, OSError, yaml.YAMLError) as error:
+            print(f"ошибка: {error}", file=sys.stderr)
+            return 2
+        print("Синтетическая вложенная оценка базовых процедур завершена")
+        return 0
+    if args.command == "nested-llm-smoke":
+        from appeals.experiments.nested_llm import execute
+
+        try:
+            _check_synthetic_output(args.out)
+            execute(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA))
+        except (BudgetError, ConfigError, ValueError, OSError, yaml.YAMLError) as error:
+            print(f"ошибка: {error}", file=sys.stderr)
+            return 2
+        print("Синтетическая вложенная оценка самостоятельных LLM завершена")
+        return 0
+    if args.command == "nested-routing-smoke":
+        from appeals.experiments.nested_routing import execute
+
+        try:
+            _check_synthetic_output(args.out)
+            execute(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA))
+        except (BudgetError, ConfigError, ValueError, OSError, yaml.YAMLError) as error:
+            print(f"ошибка: {error}", file=sys.stderr)
+            return 2
+        print("Синтетическая вложенная оценка каскада и гибрида завершена")
+        return 0
+    if args.command == "nested-onejev-smoke":
+        from appeals.experiments.nested_onejev import execute
+        from appeals.models.onejev import OneJevError
+
+        try:
+            _check_synthetic_output(args.out)
+            execute(REPO_ROOT, args.config, args.out, dict(SYNTHETIC_DATA), include_average=args.include_average)
+        except (ValueError, OneJevError, OSError, yaml.YAMLError) as error:
+            print(f"ошибка: {error}", file=sys.stderr)
+            return 2
+        print("Синтетическая вложенная оценка OneJev завершена")
+        return 0
     if args.command == 'onejev-compare-smoke':
         from appeals.experiments.onejev_smoke import execute
         try:

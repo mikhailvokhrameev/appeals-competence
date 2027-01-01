@@ -1,7 +1,7 @@
 """Vote fraction followed by an independently scored verification prompt."""
 from appeals.models.hybrid import Hybrid
 from appeals.models.llm.prompting import LLMPrompt
-from appeals.models.llm.client import DEFAULT_MAX_TOKENS
+from appeals.models.llm.client import MAX_OUTPUT_TOKENS
 
 
 class Cascade(Hybrid):
@@ -9,9 +9,9 @@ class Cascade(Hybrid):
 
     def __init__(self, client, classify_prompt, verify_prompt, n_runs=3, k_shot=0,
                  max_chars=None, temperature=None, seed=20261022,
-                 max_tokens=DEFAULT_MAX_TOKENS, scoring_mode=None,
+                 max_tokens=MAX_OUTPUT_TOKENS, scoring_mode=None,
                  verify_scoring='votes', verify_runs=3, verify_temperature=.7,
-                 verify_max_tokens=DEFAULT_MAX_TOKENS, n_splits=3, beta=.5):
+                 verify_max_tokens=MAX_OUTPUT_TOKENS, n_splits=3, beta=.5):
         if scoring_mode not in (None, 'votes'):
             raise ValueError('cascade first stage requires complete votes')
         def first():

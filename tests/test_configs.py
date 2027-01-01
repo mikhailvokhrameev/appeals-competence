@@ -10,6 +10,7 @@ CONFIGS = sorted((Path(__file__).resolve().parents[1] / "experiments" / "configs
 # Исследовательские конфиги проверяются отдельными тестами.
 NOT_EXPERIMENTS = {
     "protocol.yaml",
+    "nested_v1.yaml",
     "exp1.yaml",
     "exp1_base.yaml",
     "exp1_llm.yaml",

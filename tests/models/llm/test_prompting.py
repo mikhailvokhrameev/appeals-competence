@@ -118,7 +118,7 @@ def test_votes_ignore_unparsed_runs():
     assert math.isnan(p[0]) and math.isnan(p[1])
 
 
-def test_single_run_without_logprobs_votes_at_zero_temperature():
+def test_votes_without_logprobs_use_default_profile():
     seen = []
 
     class Spy(FakeLLM):
@@ -128,7 +128,7 @@ def test_single_run_without_logprobs_votes_at_zero_temperature():
 
     m = LLMPrompt(Spy(logprobs=False), PROMPT).fit([], np.array([]), None)
     assert m.predict_proba(["a"], None).tolist() == [1.0]
-    assert seen == [(0.0, 0, False)]
+    assert seen == [(0.7, run, False) for run in range(3)]
 
 
 def test_vote_runs_use_vote_temperature_and_distinct_runs():
@@ -139,8 +139,8 @@ def test_vote_runs_use_vote_temperature_and_distinct_runs():
             seen.append((temperature, run))
             return super().complete(messages, temperature=temperature, run=run, logprobs=logprobs, **kw)
 
-    LLMPrompt(Spy(), PROMPT, n_runs=2).fit([], np.array([]), None).predict_proba(["a"], None)
-    assert seen == [(VOTE_TEMPERATURE, 0), (VOTE_TEMPERATURE, 1)]
+    LLMPrompt(Spy(), PROMPT, scoring_mode="votes").fit([], np.array([]), None).predict_proba(["a"], None)
+    assert seen == [(VOTE_TEMPERATURE, run) for run in range(3)]
 
 
 def test_logprobs_reply_without_p_yes_falls_back_to_answer():
@@ -200,7 +200,7 @@ def test_frozen_state_keys_and_prompt_sha(tmp_path):
     assert set(state) == {"prompt_sha", "k_shot", "examples_sha", "n_runs", "scoring", "max_tokens",
                           "render_version", "parse_version", "logprobs_probe_status"}
     assert state["prompt_sha"] == hashlib.sha256(PROMPT.read_bytes()).hexdigest()
-    assert state["k_shot"] == 2 and state["n_runs"] == 1
+    assert state["k_shot"] == 2 and state["n_runs"] == 3
     assert len(state["examples_sha"]) == 64  # во frozen — только хэш примеров, не тексты
     assert LLMPrompt(FakeLLM(), PROMPT).frozen_state()["examples_sha"] is None
     other = tmp_path / "p.md"
@@ -251,7 +251,7 @@ def test_votes_only_skips_logprobs_probe():
         def supports_logprobs(self):
             raise AssertionError("проба не нужна")
 
-    fake = NoProbe(script=[["нет"]])
+    fake = NoProbe(script=[["нет"] * 3])
     m = LLMPrompt(fake, PROMPT, votes_only=True).fit([], np.array([]), None)
     assert m.predict_proba(["a"], None).tolist() == [0.0]
     assert m.frozen_state()["scoring"] == "votes"
@@ -273,8 +273,8 @@ def test_max_tokens_sent_and_frozen():
     m.predict_proba(["a"], None)
     assert spy.max_tokens == [4] and m.frozen_state()["max_tokens"] == 4
     votes = MaxTokensSpy(logprobs=False)
-    LLMPrompt(votes, PROMPT, n_runs=2).fit([], np.array([]), None).predict_proba(["a"], None)
-    assert votes.max_tokens == [16, 16]
+    LLMPrompt(votes, PROMPT, n_runs=3).fit([], np.array([]), None).predict_proba(["a"], None)
+    assert votes.max_tokens == [64, 64, 64]
 
 
 def test_render_version_frozen():
@@ -318,3 +318,132 @@ def test_votes_only_does_not_replace_explicit_real_mode():
 def test_votes_only_conflicting_mode_rejected():
     with pytest.raises(ValueError, match="votes_only"):
         LLMPrompt(FakeLLM(), PROMPT, votes_only=True, scoring_mode="label_logprobs")
+
+
+@pytest.mark.parametrize("role", ["classify", "verify"])
+@pytest.mark.parametrize(("context", "outside", "inside"), [
+    ("Банк прислал рекламу кредита. ", "Проверьте только законность рекламы.",
+     "Проверьте законность рекламы и соблюдение требований к расчёту полной стоимости кредита."),
+    ("Банк передал партнёру мои данные. ", "Проверьте только согласие на обработку персональных данных.",
+     "Проверьте соблюдение банковской тайны при передаче данных."),
+    ("Банк списал комиссию. ", "Взыщите с банка убытки по договору.",
+     "Проверьте соблюдение обязательных требований к раскрытию комиссии."),
+])
+def test_v2_request_and_label_direction(role, context, outside, inside):
+    fake = FakeLLM(script=["нет"] * 3 + ["да"] * 3)
+    model = LLMPrompt(fake, PROMPT.with_name(f"{role}_v2.md"), scoring_mode="votes")
+    texts = [context + outside, context + inside]
+    assert model.predict_proba(texts, None).tolist() == [0, 1]
+    for messages, appeal in zip(fake.seen, [text for text in texts for _ in range(3)], strict=True):
+        system, user = messages
+        assert system["role"] == "system" and user["role"] == "user"
+        assert user["content"].count(appeal) == 1
+        assert context not in system["content"]
+        assert "{examples}" not in system["content"]
+        assert "«нет»" in system["content"] and "«да»" in system["content"]
+
+
+def test_v1_prompts_preserved():
+    hashes = {
+        "classify": "e1c4461cc4389f15cf1ab343bbd479fa0cdc0f40627bb29453a2414e7de8dca8",
+        "verify": "a7631a70ff7bb836a2d7947a1b55e9ef33f3b65f9b7afc9e1fa2b4067eb5099f",
+    }
+    for role, expected in hashes.items():
+        model = LLMPrompt(FakeLLM(), PROMPT.with_name(f"{role}_v1.md"), scoring_mode="votes")
+        assert model.frozen_state()["prompt_sha"] == expected
+
+
+def test_nearest_examples_use_cosine_and_break_ties_by_id():
+    import pandas as pd
+
+    vectors = {
+        "пример А": [1, 0], "пример Б": [5, 0], "пример В": [4, 10],
+        "пример Г": [1, 0], "пример Д": [0, 2], "пример Е": [0, 1],
+        "запрос первый": [1, 0], "запрос второй": [0, 1],
+    }
+
+    class Embedder:
+        def encode(self, texts):
+            return np.array([vectors[text] for text in texts])
+
+    fake = FakeLLM()
+    model = LLMPrompt(fake, PROMPT, k_shot=4, example_selection="nearest", embedder=Embedder())
+    model.fit(list(vectors)[:6], np.array([0, 0, 0, 1, 1, 1]),
+              pd.DataFrame({"id": ["3", "2", "1", "6", "5", "4"]}))
+    from appeals.experiments.budget import request_context
+    with request_context(max_input_tokens=512, context_window=576,
+                         count_tokens=lambda messages: sum(len(m["content"].split()) for m in messages)):
+        model.predict_proba(["запрос первый", "запрос второй"], None)
+    selected = [{text for text in list(vectors)[:6] if text in messages[0]["content"]}
+                for messages in fake.seen]
+    assert selected == [
+        {"пример А", "пример Б", "пример Г", "пример Е"},
+        {"пример Б", "пример В", "пример Д", "пример Е"},
+    ]
+
+
+@pytest.mark.parametrize("strategy", ["random", "nearest"])
+def test_query_selection_validates_full_context_and_class_counts(settings, strategy):
+    import pandas as pd
+
+    from appeals.experiments.budget import BudgetError, request_context
+
+    fake_settings = dataclasses.replace(settings, fake_backends=True)
+    spec = {"method": "llm_few", "example_selection": strategy, "k_shot": 4,
+            "scoring_mode": "votes", "seed": 20261023}
+    model = registry.build(registry.resolve_spec(spec), fake_settings)
+    texts = [f"пример [{i}]" for i in range(10)]
+    labels = np.repeat([0, 1], 5)
+    meta = pd.DataFrame({"id": range(10)})
+    with pytest.raises(ValueError, match="requires 2 examples of class 1"):
+        model.fit(texts[:6], labels[:6], meta.iloc[:6])
+    assert model.client.calls == 0
+
+    model.fit(texts, labels, meta)
+    with pytest.raises(BudgetError, match="verified context budget"):
+        model.score("запрос первый")
+    assert model.client.calls == 0
+
+    def count(messages):
+        system, user = messages
+        assert system["content"].count("пример [") == 4
+        assert "запрос первый" in user["content"]
+        return 95
+
+    with request_context(max_input_tokens=100, context_window=150, count_tokens=count):
+        with pytest.raises(BudgetError, match=r"95 \+ 64"):
+            model.score("запрос первый")
+    assert model.client.calls == 0
+
+    with pytest.raises(ValueError, match="requires 2 examples of class 1"):
+        model.fit(texts[:6], labels[:6], meta.iloc[:6])
+    with pytest.raises(ValueError, match="fit is required"):
+        model.score("запрос первый")
+    assert model.client.calls == 0
+
+
+def test_random_selection_is_reproducible_across_batch_and_training_order(settings):
+    import pandas as pd
+
+    from appeals.experiments.budget import request_context
+
+    spec = registry.resolve_spec({"method": "llm_few", "example_selection": "random",
+                                  "k_shot": 4, "seed": 20261023})
+    settings = dataclasses.replace(settings, fake_backends=True)
+    texts = [f"пример [{i}]" for i in range(10)]
+    labels = np.repeat([0, 1], 5)
+    meta = pd.DataFrame({"id": range(10)})
+    first = registry.build(spec, settings).fit(texts, labels, meta)
+    second = registry.build(spec, settings).fit(texts[::-1], labels[::-1], meta.iloc[::-1])
+    queries = ["запрос первый", "запрос второй"]
+    with request_context(max_input_tokens=1024, context_window=1088,
+                         count_tokens=lambda messages: sum(len(m["content"].split()) for m in messages)):
+        first.predict_proba(queries, None)
+        second.predict_proba(queries[::-1], None)
+    assert first.client.seen == second.client.seen[::-1]
+    assert first.frozen_state() == second.frozen_state()
+    for messages in first.client.seen:
+        content = messages[0]["content"]
+        assert sum(text in content for text in texts[:5]) == 2
+        assert sum(text in content for text in texts[5:]) == 2
+    assert first.client.seen[0][0] != first.client.seen[1][0]

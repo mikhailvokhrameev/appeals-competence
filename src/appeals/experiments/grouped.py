@@ -4,12 +4,11 @@ import numpy as np
 
 from appeals.eval.routing import RoutingPolicy, apply_routing
 from appeals.experiments.protocol import digest
+from appeals.models.llm.client import MAX_OUTPUT_TOKENS, VOTES
 
 BASE_METHODS = ("all_cb", "tfidf_lr", "encoder_lr")
 COMPONENTS = (("llm_zero", "classify_v1", 0), ("llm_few", "classify_v1", 4),
               ("llm_verify", "verify_v1", 0))
-VOTES = 3
-MAX_OUTPUT_TOKENS = 64
 ROUTES = {"cascade": ["llm_zero", "llm_verify"], "hybrid": ["encoder_lr", "llm_few"]}
 
 

@@ -11,17 +11,24 @@ from appeals.experiments.exp2 import GroupedSelectionProtocol
 from appeals.experiments.preflight import _validate_labels, build_inner_folds
 
 
-def build_nested_folds(dev: pd.DataFrame, *, seed: int) -> list[dict]:
+def _five_folds(part: pd.DataFrame, seed: int, k_values: tuple[int, ...]):
+    counts = part.groupby("label", observed=True)["group"].nunique()
+    if counts.reindex([0, 1], fill_value=0).min() < 5:
+        raise ValueError("nested CV requires at least 5 groups per class")
+    return build_inner_folds(part, inner_folds=5, seed=seed, k_values=k_values)
+
+
+def build_nested_folds(dev: pd.DataFrame, *, seed: int, k_values: tuple[int, ...] = ()) -> list[dict]:
     if dev.attrs.get("stage", "dev") != "dev":
         raise ValueError("nested CV requires dev")
     graph = []
     for repeat in range(3):
-        outer = build_inner_folds(dev, inner_folds=5, seed=seed + repeat)
+        outer = _five_folds(dev, seed + repeat, k_values)
         for fold, (train, val) in enumerate(outer):
-            inner = build_inner_folds(dev.iloc[train], inner_folds=5,
-                                      seed=seed + 3 + repeat * 5 + fold)
+            inner = _five_folds(dev.iloc[train], seed + 3 + repeat * 5 + fold, k_values)
             graph.append(dict(repeat=repeat, fold=fold, train_idx=train, val_idx=val,
                               inner_folds=inner))
+    _validate_graph(dev, graph, ())
     return graph
 
 

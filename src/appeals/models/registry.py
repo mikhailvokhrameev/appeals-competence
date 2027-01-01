@@ -28,6 +28,19 @@ DEFAULT_PROMPT = "experiments/prompts/classify_v1.md"
 DEFAULT_VERIFY_PROMPT = "experiments/prompts/verify_v1.md"
 
 
+def _embedder(settings: Settings, *, artifact=None, **options) -> Embedder | FakeEmbedder:
+    if settings.fake_backends:
+        if artifact not in (None, "fake"):
+            raise ValueError("embedder_artifact mismatch")
+        return FakeEmbedder()
+    if artifact is not None:
+        from appeals.experiments.protocol import embedder_fingerprint
+        if artifact != embedder_fingerprint(Path(settings.embedder_path)):
+            raise ValueError("embedder_artifact fingerprint mismatch; repeat dev")
+    return Embedder(settings.embedder_path, settings.cache_dir / "embeddings",
+                    **{k: v for k, v in options.items() if v is not None})
+
+
 def _encoder_lr(
     settings: Settings,
     max_length: int | None = None,
@@ -35,29 +48,8 @@ def _encoder_lr(
     device: str | None = None,
     **params,
 ) -> Method:
-    """Эмбеддер — подделка при `fake_backends`, иначе настоящий с кэшем в `<cache_dir>/embeddings`.
-
-    `max_length`, `batch_size`, `device` — параметры эмбеддера; остальное уходит в `EncoderLR`.
-    """
-    artifact = params.pop("embedder_artifact", None)
-    if artifact is not None:
-        if settings.fake_backends:
-            if artifact != "fake":
-                raise ValueError("embedder_artifact mismatch")
-        else:
-            from appeals.experiments.protocol import embedder_fingerprint
-            actual = embedder_fingerprint(Path(settings.embedder_path))
-            if artifact != actual:
-                raise ValueError("embedder_artifact fingerprint mismatch; repeat dev")
-    if settings.fake_backends:
-        embedder = FakeEmbedder()
-    else:
-        given = {"max_length": max_length, "batch_size": batch_size, "device": device}
-        embedder = Embedder(
-            settings.embedder_path,
-            settings.cache_dir / "embeddings",
-            **{k: v for k, v in given.items() if v is not None},
-        )
+    embedder = _embedder(settings, artifact=params.pop("embedder_artifact", None),
+                         max_length=max_length, batch_size=batch_size, device=device)
     return EncoderLR(embedder, **params)
 
 
@@ -65,7 +57,12 @@ def _llm_client(settings: Settings):
     """Заглушка при `fake_backends`, иначе клиент с кэшем ответов в `<cache_dir>/llm/cache.sqlite`."""
     if settings.fake_backends:
         return FakeLLM()
-    return LLMClient(settings, settings.cache_dir / "llm" / "cache.sqlite")
+    cache = settings.cache_dir / "llm" / "cache.sqlite"
+    if settings.protected_nested:
+        from appeals.experiments.nested_transport import NestedLLMClient
+
+        return NestedLLMClient(settings, cache)
+    return LLMClient(settings, cache)
 
 
 def _llm_prompt(name: str, settings: Settings, prompt: str, k_shot: int, **params) -> Method:
@@ -87,7 +84,15 @@ def _llm_prompt(name: str, settings: Settings, prompt: str, k_shot: int, **param
         if "scoring_mode" in params and params["scoring_mode"] != scoring:
             raise ValueError("scoring conflicts with scoring_mode")
         params["scoring_mode"] = scoring
-    method = LLMPrompt(_llm_client(settings), REPO_ROOT / prompt, k_shot=k_shot, **params)
+    artifact = params.pop("embedder_artifact", None)
+    if artifact is not None and params.get("example_selection") != "nearest":
+        raise ValueError("embedder_artifact requires nearest example selection")
+    embedder = (
+        _embedder(settings, artifact=artifact, device="cuda:0" if settings.protected_nested else None)
+        if params.get("example_selection") == "nearest" else None
+    )
+    method = LLMPrompt(_llm_client(settings), REPO_ROOT / prompt, k_shot=k_shot,
+                       embedder=embedder, **params)
     method.name = name
     return method
 
@@ -225,7 +230,7 @@ def resolve_spec(spec: dict) -> dict:
         wrapped = None
     if wrapped:
         for name, parameter in inspect.signature(wrapped).parameters.items():
-            if name != "settings" and parameter.default is not inspect.Parameter.empty:
+            if name not in {"settings", "embedder", "example_selection"} and parameter.default is not inspect.Parameter.empty:
                 resolved.setdefault(name, deepcopy(parameter.default))
     if spec.get("method") in {"llm_zero", "llm_few", "llm_verify", "cascade"} and "first_stage_spec" not in spec and resolved.get("temperature") is None:
         resolved["temperature"] = 0.0 if resolved.get("n_runs", 1) == 1 else 0.7

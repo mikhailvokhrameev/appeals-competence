@@ -24,14 +24,43 @@ def test_run_dev_uses_only_train_ids(sample_df, sample_split, settings):
 
     class Spy(AllCB):
         def fit(self, texts, labels, meta):
-            seen.append(set(meta.id))
+            assert meta is None
+            seen.append(set(texts))
             return self
+
+        def predict_proba(self, texts, meta):
+            assert meta is None
+            return super().predict_proba(texts, meta)
 
     with registry.override("spy", Spy):
         run_dev({"method": "spy"}, sample_df, sample_split, settings)
     assert len(seen) == 3 * 2 + 1
-    assert seen[-1] == set(sample_split.dev_ids)
-    assert all(not s & set(sample_split.holdout_ids) for s in seen)
+    by_id = sample_df.set_index("id").text
+    assert seen[-1] == set(by_id.loc[sample_split.dev_ids])
+    assert all(not s & set(by_id.loc[sample_split.holdout_ids]) for s in seen)
+
+
+def test_service_fields_do_not_change_model_inputs(sample_df, sample_split, settings):
+    calls = []
+
+    class Spy(AllCB):
+        def fit(self, texts, labels, meta):
+            calls.append((tuple(texts), meta))
+            return self
+
+        def predict_proba(self, texts, meta):
+            calls.append((tuple(texts), meta))
+            return super().predict_proba(texts, meta)
+
+    changed = sample_df.assign(category="SYN-NEW", banks=False, registry="SYN-ORG",
+                               outcome_code="SYN-MIXED")
+    with registry.override("spy", Spy):
+        run_dev({"method": "spy"}, sample_df, sample_split, settings)
+        original = calls.copy()
+        calls.clear()
+        run_dev({"method": "spy"}, changed, sample_split, settings)
+    assert all(meta is None for _, meta in calls)
+    assert calls == original
 
 
 def test_dev_refuses_mixed_frozen_scoring(sample_df, sample_split, settings):
@@ -99,8 +128,13 @@ def test_holdout_restores_without_fit(sample_df, sample_split, settings, tmp_pat
 
     class Spy(AllCB):
         def fit(self, texts, labels, meta):
-            seen.append(set(meta.id))
+            assert meta is None
+            seen.append(set(texts))
             return self
+
+        def predict_proba(self, texts, meta):
+            assert meta is None
+            return super().predict_proba(texts, meta)
 
     with registry.override("spy", Spy):
         dev = run_dev({"method": "spy"}, sample_df, sample_split, settings, n_boot=50)

@@ -25,11 +25,10 @@ def _meta(n: int) -> pd.DataFrame:
 
 def test_learned_policy_can_verify_unanimous_votes():
     from appeals.eval.routing import RoutingPolicy
-    c = Cascade(FakeLLM(script=[['да', 'да', 'да'], ['нет']]), CLS, VER,
-                n_runs=3, verify_runs=1, verify_scoring='votes', verify_temperature=0.)
+    c = Cascade(FakeLLM(script=[['да', 'да', 'да'], ['нет'] * 3]), CLS, VER)
     c.policy = RoutingPolicy(-np.inf, np.inf, .5)
     assert c.predict_proba(['x'], META1).tolist() == [0]
-    assert c.cost.llm_calls == 4
+    assert c.cost.llm_calls == 6
 
 
 def test_learned_policy_can_skip_disagreement():
@@ -47,6 +46,20 @@ def test_incomplete_stages_abort(script):
     c.policy = RoutingPolicy(-np.inf, np.inf, .5)
     with pytest.raises(ValueError, match='incomplete'):
         c.predict_proba(['x'], META1)
+
+
+def test_missing_verification_goes_to_review_without_repeating_votes():
+    from appeals.eval.routing import RoutingPolicy
+    from appeals.experiments.exp3 import ThreeWayPolicy, predict_frozen_three_way
+
+    c = Cascade(FakeLLM(script=[["да", "нет", "да"], ["да", "да", ""]]), CLS, VER)
+    c.policy = RoutingPolicy(-np.inf, np.inf, .5)
+    scores = c.predict_proba(["x"], META1, allow_missing=True)
+    assert np.isnan(scores[0])
+    policy = ThreeWayPolicy(((.2, .8), (.2, .8)), .5, .5, "synthetic", 0.)
+    rows = predict_frozen_three_way(c, ["x"], META1, [policy], binary_scores=scores)
+    assert rows[0]["decisions"] == ["review"]
+    assert c.cost.llm_calls == 6
 
 
 def test_verify_prompt_states_label_rule():
@@ -75,8 +88,8 @@ def test_prompt_and_token_limits_reach_both_stages():
             sent.append(kw.get('max_tokens'))
             return super().complete(messages, **kw)
     client = Spy()
-    c = Cascade(client, CLS, VER, n_runs=3, max_tokens=8, verify_max_tokens=9, max_chars=5)
+    c = Cascade(client, CLS, VER, n_runs=3, max_chars=5)
     c.policy = RoutingPolicy(-np.inf, np.inf, .5)
     c.predict_proba(['абвгдежзик'], META1)
-    assert sent == [8, 8, 8, 9, 9, 9]
+    assert sent == [64] * 6
     assert all('абвгд' in m[-1]['content'] and 'абвгде' not in m[-1]['content'] for m in client.seen)

@@ -34,6 +34,7 @@ class Settings:
     forbidden_patterns_file: Path | None = None
     fake_backends: bool = False
     llm_deployment_version: str | None = None
+    protected_nested: bool = False
 
     def require_llm(self) -> tuple[str, str, str]:
         values = {

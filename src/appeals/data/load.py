@@ -28,6 +28,15 @@ def _is_blank(series: pd.Series) -> pd.Series:
     return series.isna() | series.astype(str).str.strip().eq("")
 
 
+def _json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key == "outcome_code" and key in result:
+            raise DataValidationError("Неоднозначный код итога")
+        result[key] = value
+    return result
+
+
 def _read_jsonl(path: Path) -> pd.DataFrame:
     rows, numbers = [], []
     with path.open(encoding="utf-8") as stream:
@@ -35,7 +44,7 @@ def _read_jsonl(path: Path) -> pd.DataFrame:
             if not line.strip():
                 continue
             try:
-                row = json.loads(line)
+                row = json.loads(line, object_pairs_hook=_json_object)
             except json.JSONDecodeError:
                 raise DataValidationError(f"{path.name}: строка {number} не является корректным JSON") from None
             if not isinstance(row, dict):
@@ -103,11 +112,12 @@ def _finalize(df: pd.DataFrame, rule: LabelRule | None, require_code: bool) -> p
             f"повторные вхождения: {_rows_text(repeats)}"
         )
     if require_code:
+        assert rule is not None
         blank = _is_blank(df["outcome_code"])
         if blank.any():
             raise DataValidationError(f"Пропущен код итога: {blank.sum()} шт., {_rows_text(df[blank])}")
-        df["outcome_code"] = df["outcome_code"].astype(str)
         df["label"] = rule.apply(df["outcome_code"])
+        df["outcome_code"] = df["outcome_code"].astype(str)
     else:
         df["outcome_code"] = None
         df["label"] = pd.Series([pd.NA] * len(df), dtype="Int8")

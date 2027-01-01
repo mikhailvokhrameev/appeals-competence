@@ -69,7 +69,7 @@ def test_selection_quality_precedes_cost(sample_df, sample_split, settings):
             self.cost.llm_calls = 10 if self.good else 0
             return self
         def predict_proba(self, texts, meta):
-            labels = sample_df.set_index('id').loc[meta.id, 'label'].to_numpy()
+            labels = sample_df.drop_duplicates('text').set_index('text').loc[texts, 'label'].to_numpy()
             return labels.astype(float) if self.good else np.ones(len(texts))
     with registry.override('candidate', Candidate):
         selected = select_method([{'method': 'candidate', 'good': False},
@@ -105,7 +105,7 @@ def test_pooled_oof_threshold_not_median_of_repeat_optima(sample_df, sample_spli
             nonlocal count
             repeat = count // len(sample_split.folds[0])
             count += 1
-            labels = sample_df.set_index('id').loc[meta.id, 'label'].to_numpy()
+            labels = sample_df.drop_duplicates('text').set_index('text').loc[texts, 'label'].to_numpy()
             return np.where(labels, .2 if repeat == 0 else .9, .1 if repeat == 0 else .8)
     with registry.override('changing', Changing):
         dev = run_dev({'method': 'changing'}, sample_df, sample_split, settings)
@@ -184,9 +184,9 @@ def test_original_group_leak_refused_before_fit(sample_df, sample_split, setting
 
 def test_llm_full_resolution_includes_wrapped_defaults():
     spec = registry.resolve_spec({'method': 'llm_zero', 'scoring_mode': 'votes'})
-    assert spec['n_runs'] == 1
+    assert spec['n_runs'] == 3
     assert spec['seed'] == 20261022
-    assert spec['temperature'] == 0.
+    assert spec['temperature'] == 0.7
 
 
 def test_fractional_binary_decision_is_invalid(sample_df, sample_split, settings):

@@ -56,11 +56,10 @@ def test_zero_target_mass_does_not_produce_nan_quality():
     assert result['precision_keep'] is None
 
 
-def test_unrouted_second_scores_may_be_missing_but_routed_must_exist():
+def test_missing_routed_scores_go_to_review():
     p=exp3.ThreeWayPolicy(((.2,.8),(.3,.7)),1.,0.,'research',0.)
     assert exp3.apply_three_way([[.1,np.nan],[.9,np.nan],[.5,.5]],p).tolist()==['cut','keep','review']
-    with pytest.raises(ValueError,match='second'):
-        exp3.apply_three_way([[.5,np.nan]],p)
+    assert exp3.apply_three_way([[.5,np.nan],[np.nan,.9]],p).tolist()==['review','review']
 
 
 def test_exact_optimizer_matches_brute_force_global_objective():

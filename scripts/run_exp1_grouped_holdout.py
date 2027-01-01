@@ -87,19 +87,21 @@ def llm_scores(directory, settings, profile, jobs, backend, run_hash, n_records)
             atomic_json(directory / "llm-usage.json", summary(db, jobs, profile))
             raise
         atomic_json(directory / "llm-usage.json", report)
-        if report["status"] != "ok":
-            raise FreezeError("неполный набор голосов; сводное сравнение остановлено")
-        scores = {name: np.zeros(n_records) for name, _, _ in COMPONENTS}
+        scores = {name: [None] * n_records for name, _, _ in COMPONENTS}
         for name, position, total in db.execute("""SELECT component, position, sum(label)
-                FROM attempts WHERE status = 'valid' GROUP BY component, position"""):
+                FROM attempts WHERE status = 'valid' GROUP BY component, position HAVING count(*) = ?""", (VOTES,)):
             scores[name][position] = total / VOTES
-    return {name: values.tolist() for name, values in scores.items()}, report
+    return scores, report
 
 
 def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, seed, dependent_rows=False):
     n = len(labels)
+    scores = {name: np.asarray(values, dtype=float) for name, values in scores.items()}
+    three_way = summarize_three_way(labels, scores, scenarios)
+    if any(np.isnan(values).any() for values in scores.values()):
+        return {"status": "incomplete", "methods": {}, "confirmatory_pairs": [],
+                "three_outcomes": three_way}
     decisions = combine_scores(methods, scores, n)
-    scores = {name: np.asarray(values) for name, values in scores.items()}
     for name in ROUTES:
         scores[name] = np.asarray(decisions[name]["decisions"])
     thresholds = {name: item["threshold"] for name, item in methods.items()}
@@ -127,6 +129,11 @@ def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, 
     pairs = grouped_comparison_family(comparison["pairs"], assignments, labels, groups, comparison,
                                       beta=BETA, seed=seed, dependent_rows=dependent_rows)
 
+    return _clean({"methods": per_method, "confirmatory_pairs": pairs, "three_outcomes": three_way})
+
+
+def summarize_three_way(labels, scores, scenarios):
+    n = len(labels)
     three_way = {}
     for name, policies in scenarios.items():
         matrix = np.column_stack([scores[stage] for stage in ROUTES.get(name, [name])])
@@ -145,7 +152,7 @@ def summarize(labels, groups, banks, scores, methods, scenarios, comparison, *, 
             item["logical_calls_if_executed_separately"] = standalone_calls(name, n, routed)
             rows.append(item)
         three_way[name] = rows
-    return _clean({"methods": per_method, "confirmatory_pairs": pairs, "three_outcomes": three_way})
+    return _clean(three_way)
 
 
 def lock_group(settings, split, package, methods):
@@ -221,6 +228,8 @@ def execute(args, settings, split, seal, cfg, profiles, models, scenarios, polic
             "base_cost": {name: item["cost"] for name, item in base.items()},
         }
         atomic_json(reservation.directory / "metrics.json", aggregate)
+        if usage["status"] != "ok":
+            raise FreezeError("неполный набор голосов; решения для трёх исходов сохранены без бинарного сравнения")
         render_grouped_holdout(_clean(aggregate), reservation.directory / "comparison")
         status = "results_written"
     finally:

@@ -69,7 +69,8 @@ def test_failed_prediction_keeps_reservation_and_resumes_checkpoint_without_fit(
     original = AllCB.predict_proba
     calls = []
     def crash(self, texts, meta):
-        calls.extend(meta.id)
+        assert meta is None
+        calls.extend(texts)
         if len(calls) == 3:
             raise RuntimeError('synthetic crash')
         return original(self, texts, meta)

@@ -5,18 +5,20 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from time import perf_counter
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from appeals.models.base import CostLog
+from appeals.models.embeddings import Backend, _normalise
 from appeals.models.llm import client as llm_client
-from appeals.models.llm.client import DEFAULT_MAX_TOKENS, LLMReply, parse_yes_no
+from appeals.models.llm.client import LLMReply, reply_vote, vote_share
 
 USER_MARKER = "<!-- user -->"
-MAX_RUNS = 3
-VOTE_TEMPERATURE = 0.7
+MAX_RUNS = llm_client.VOTES
+VOTE_TEMPERATURE = llm_client.VOTE_TEMPERATURE
 _ANSWER = {1: "да", 0: "нет"}
 _BLANK_RUN = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)+")
 # Версия сборки сообщений в коде (блок примеров, сжатие пустых строк шаблона); не входит в prompt_sha,
@@ -48,14 +50,23 @@ class LLMPrompt:
         client,
         prompt_path: str | Path,
         k_shot: int = 0,
-        n_runs: int = 1,
+        n_runs: int = 3,
         temperature: float | None = None,
         max_chars: int | None = None,
         seed: int = 20261022,
         votes_only: bool = False,
         scoring_mode: str | None = None,
-        max_tokens: int = DEFAULT_MAX_TOKENS,
+        max_tokens: int = llm_client.MAX_OUTPUT_TOKENS,
+        example_selection: str | None = None,
+        *,
+        embedder: Backend | None = None,
     ) -> None:
+        if example_selection not in (None, "random", "nearest"):
+            raise ValueError("example_selection must be random or nearest")
+        if example_selection and (k_shot != 4 or max_chars is not None):
+            raise ValueError("example_selection requires k_shot=4 and full texts")
+        if (example_selection == "nearest") != (embedder is not None):
+            raise ValueError("nearest requires an embedder")
         if scoring_mode not in (None, "label_logprobs", "votes"):
             raise ValueError("scoring_mode must be label_logprobs or votes")
         if scoring_mode is None and not isinstance(client, llm_client.FakeLLM):
@@ -70,12 +81,17 @@ class LLMPrompt:
             raise ValueError(f"n_runs должно быть от 1 до {MAX_RUNS}, получено {n_runs}")
         if k_shot < 0:
             raise ValueError(f"k_shot не может быть отрицательным, получено {k_shot}")
+        if scoring_mode == "votes" or votes_only or (scoring_mode is None and not client.logprobs):
+            if (n_runs != MAX_RUNS or temperature not in (None, VOTE_TEMPERATURE)
+                    or max_tokens != llm_client.MAX_OUTPUT_TOKENS):
+                raise ValueError("голосование требует 3 запросов при температуре 0.7 и лимите 64 токена")
         if temperature is None:
             temperature = 0.0 if n_runs == 1 else VOTE_TEMPERATURE
         elif n_runs > 1 and temperature <= 0:
             raise ValueError("при n_runs > 1 нужна температура > 0, иначе прогоны совпадают")
         self.client = client
         self.cost = CostLog()
+        self.vote_failures: dict[str, int] = {}
         self.prompt_path = Path(prompt_path)
         raw = self.prompt_path.read_bytes()
         self._prompt_sha = hashlib.sha256(raw).hexdigest()
@@ -84,6 +100,15 @@ class LLMPrompt:
             raise ValueError(f"в промпте {self.prompt_path.name} должна быть ровно одна строка {USER_MARKER}")
         system, user = text.split(USER_MARKER)
         self._system, self._user = system.strip(), user.strip()
+        if example_selection and (self._system.count("{examples}") != 1
+                                  or self._user.count("{text}") != 1):
+            raise ValueError("example_selection requires one examples slot and one text slot")
+        self.example_selection = example_selection
+        self.embedder = embedder
+        self._pool: list[tuple[str, int]] = []
+        self._class_indices: list[np.ndarray] = []
+        self._vectors: np.ndarray | None = None
+        self._pool_sha: str | None = None
         self.k_shot = k_shot
         self.n_runs = n_runs
         self.temperature = float(temperature)
@@ -99,12 +124,20 @@ class LLMPrompt:
     def examples_texts(self) -> list[str]:
         return [text for text, _ in self.examples]
 
-    def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame) -> LLMPrompt:
-        """Выбрать `k_shot` примеров поровну по классам (нечётное — лишний «ЦБ»); больше ничего."""
+    def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame | None) -> LLMPrompt:
+        """Подготовить кандидатов для каждого запроса или фиксированный набор прежнего профиля."""
+        if self.example_selection:
+            self._pool = []
+            self._pool_sha = None
+            self._class_indices = []
+            self._vectors = None
         if self.k_shot == 0:
             self.examples = []
             return self
-        labels = np.asarray(labels).astype(int)
+        labels = np.asarray(labels)
+        if self.example_selection and (labels.shape != (len(texts),) or not np.isin(labels, (0, 1)).all()):
+            raise ValueError("example_selection requires aligned binary labels")
+        labels = labels.astype(int)
         class_examples = [
             (cls, np.flatnonzero(labels == cls), need)
             for cls, need in ((1, (self.k_shot + 1) // 2), (0, self.k_shot // 2))
@@ -114,6 +147,21 @@ class LLMPrompt:
                 raise ValueError(
                     f"k_shot={self.k_shot} requires {need} examples of class {cls}, found {len(indices)}"
                 )
+        if self.example_selection:
+            if meta is None or "id" not in meta or len(meta) != len(texts) or meta["id"].isna().any():
+                raise ValueError("example_selection requires training IDs")
+            ids = meta["id"].astype(str).tolist()
+            if len(set(ids)) != len(ids):
+                raise ValueError("example_selection requires unique training IDs")
+            order = sorted(range(len(ids)), key=ids.__getitem__)
+            pool = [(texts[i], int(labels[i])) for i in order]
+            vectors = self._encode([text for text, _ in pool]) if self.embedder is not None else None
+            self._pool = pool
+            self._class_indices = [np.flatnonzero(labels[order] == cls) for cls in (1, 0)]
+            self._vectors = vectors
+            payload = json.dumps([(ids[i], texts[i], int(labels[i])) for i in order], ensure_ascii=False)
+            self._pool_sha = hashlib.sha256(payload.encode()).hexdigest()
+            return self
         rng = np.random.default_rng(self.seed)
         picked: list[int] = []
         for _, indices, need in class_examples:
@@ -122,10 +170,50 @@ class LLMPrompt:
         self.examples = [(texts[i], int(labels[i])) for i in picked]
         return self
 
+    def _encode(self, texts: list[str]) -> np.ndarray:
+        assert self.embedder is not None
+        vectors = np.asarray(self.embedder.encode(texts))
+        if vectors.ndim != 2 or vectors.shape[0] != len(texts) or not np.isfinite(vectors).all():
+            raise ValueError("invalid few-shot embeddings")
+        return _normalise(vectors)
+
+    def _select_examples(self, text: str) -> list[tuple[str, int]]:
+        if not self._pool:
+            raise ValueError("fit is required before selecting examples")
+        start = perf_counter()
+        if self._vectors is None:
+            query_seed = int.from_bytes(hashlib.sha256(text.encode()).digest(), "big")
+            rng = np.random.default_rng([self.seed, query_seed])
+            picked = [rng.choice(indices, size=2, replace=False) for indices in self._class_indices]
+        else:
+            before = getattr(self.embedder, "charged_seconds", 0.0)
+            query = self._encode([text])[0]
+            self.cost.seconds += getattr(self.embedder, "charged_seconds", 0.0) - before
+            start = perf_counter()
+            similarity = self._vectors @ query
+            picked = [indices[np.argsort(-similarity[indices], kind="stable")[:2]]
+                      for indices in self._class_indices]
+        # Both policies render the same class slots and use ascending IDs within each class.
+        examples = [self._pool[i] for pair in zip(*(sorted(indices) for indices in picked), strict=True)
+                    for i in pair]
+        self.cost.seconds += perf_counter() - start
+        return examples
+
+    def selected_examples(self, text: str) -> list[tuple[str, int]]:
+        return self._select_examples(text) if self.example_selection else self.examples
+
     def _messages(self, text: str) -> list[dict]:
+        messages = self.render_messages(text, self.selected_examples(text))
+        if self.example_selection:
+            from appeals.experiments.budget import validate_request_size
+            validate_request_size(messages, self.max_tokens, required=True)
+        return messages
+
+    def render_messages(self, text: str, examples: list[tuple[str, int]]) -> list[dict]:
+        """Render explicit examples for size planning or for scoring."""
         block = ""
-        if self.examples:
-            shots = [f"Обращение:\n{_cut(t, self.max_chars)}\nОтвет: {_ANSWER[y]}" for t, y in self.examples]
+        if examples:
+            shots = [f"Обращение:\n{_cut(t, self.max_chars)}\nОтвет: {_ANSWER[y]}" for t, y in examples]
             block = "Примеры с правильными ответами:\n\n" + "\n\n".join(shots)
         # без примеров на месте {examples} не остаётся лишних пустых строк; сжимается только шаблон,
         # пустые строки внутри текстов примеров не трогаются
@@ -136,9 +224,8 @@ class LLMPrompt:
 
     def _scoring_mode(self) -> str:
         if self._scoring is None:
-            use_logprobs = self.n_runs == 1 and self.client.supports_logprobs()
-            if self.n_runs == 1:
-                self._probe_status = getattr(self.client, 'logprobs_probe_status', None)
+            use_logprobs = self.client.supports_logprobs()
+            self._probe_status = getattr(self.client, 'logprobs_probe_status', None)
             self._scoring = "logprobs" if use_logprobs else "votes"
         return self._scoring
 
@@ -180,7 +267,8 @@ class LLMPrompt:
             self.stage_counts["logprob_missing"] += 1
             return float("nan")
         votes = self.votes(text)
-        return float(np.mean(votes)) if len(votes) == self.n_runs else float("nan")
+        share = vote_share(votes)
+        return share if share is not None else float("nan")
 
     def votes(self, text: str) -> list[int]:
         """Полный набор `n_runs` голосов; при любом отказе возвращается пустой список."""
@@ -190,7 +278,9 @@ class LLMPrompt:
             reply = self._complete(
                 messages, temperature=self.temperature, run=run, logprobs=False, max_tokens=self.max_tokens
             )
-            answer = None if reply.failed else parse_yes_no(reply.text)
+            answer, reason = reply_vote(reply)
+            if reason:
+                self.vote_failures[reason] = self.vote_failures.get(reason, 0) + 1
             if answer is not None:
                 votes.append(answer)
         return votes if len(votes) == self.n_runs else []
@@ -199,7 +289,7 @@ class LLMPrompt:
         """Оценка одного обращения способом из `frozen_state()["scoring"]`; `NaN` — отказ."""
         return self._score(text, self._scoring_mode())
 
-    def predict_proba(self, texts: list[str], meta: pd.DataFrame) -> np.ndarray:
+    def predict_proba(self, texts: list[str], meta: pd.DataFrame | None) -> np.ndarray:
         return np.array([self.score(t) for t in texts], dtype=float)
 
     def frozen_state(self) -> dict:
@@ -207,7 +297,12 @@ class LLMPrompt:
         if self.examples:
             payload = json.dumps(self.examples, ensure_ascii=False)
             examples_sha = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        selection = {}
+        if self.example_selection:
+            selection = {"example_selection": self.example_selection, "selection_seed": self.seed,
+                         "example_pool_sha": self._pool_sha}
         return {
+            **selection,
             "prompt_sha": self._prompt_sha,
             "k_shot": self.k_shot,
             "examples_sha": examples_sha,

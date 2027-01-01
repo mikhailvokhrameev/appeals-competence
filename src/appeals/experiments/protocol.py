@@ -13,6 +13,7 @@ import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import BinaryIO
 
 VERSION = 1
 GROUPED_RESERVATION_NAME = 'exp1-grouped'
@@ -125,7 +126,7 @@ def atomic_json(path: Path, content: dict) -> None:
 class Reservation:
     directory: Path
     state: dict
-    stream: object
+    stream: BinaryIO
     resumed: bool
 
     def finish(self, status: str) -> None:

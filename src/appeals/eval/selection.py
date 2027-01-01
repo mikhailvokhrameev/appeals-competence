@@ -127,8 +127,10 @@ def declared_candidates(name: str, protocol: dict) -> list[dict]:
         allowed |= {"C", "class_weight", "seed", "max_iter", "embedder_artifact"}
     elif name in {"llm_zero", "llm_few", "llm_verify"}:
         from appeals.models.llm.prompting import LLMPrompt
-        allowed |= set(inspect.signature(LLMPrompt).parameters) - {"client", "prompt_path"}
+        allowed |= set(inspect.signature(LLMPrompt).parameters) - {"client", "prompt_path", "embedder"}
         allowed |= {"scoring", "prompt_sha", "parser_version", "render_version", "selection_policy"}
+        if name == "llm_few":
+            allowed.add("embedder_artifact")
     fixed = definition.get("fixed_proposal", {})
     candidates = definition.get("candidates", [])
     if not candidates:

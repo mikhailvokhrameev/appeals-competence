@@ -25,7 +25,7 @@ def _scores(scores, *, complete=True):
     a=np.asarray(scores,dtype=float)
     if a.ndim==1:
         a=a[:,None]
-    if a.ndim!=2 or not len(a) or a.shape[1] not in (1,2) or not np.isfinite(a[:,0]).all() or (complete and not np.isfinite(a).all()):
+    if a.ndim!=2 or not len(a) or a.shape[1] not in (1,2) or np.isinf(a[:,0]).any() or (complete and not np.isfinite(a).all()):
         raise ValueError('complete one- or two-stage scores required')
     return a
 
@@ -37,8 +37,9 @@ def apply_three_way(scores, policy):
     decisions=np.full(len(a),'review',dtype='<U6')
     for stage,(low,high) in enumerate(policy.boundaries):
         pending=decisions=='review'
-        if not np.isfinite(a[pending,stage]).all():
-            raise ValueError('incomplete second-stage scores for routed rows')
+        pending &= np.isfinite(a[:,stage])
+        if stage:
+            pending &= np.isfinite(a[:,0])
         decisions[pending & (a[:,stage]<low)]='cut'
         decisions[pending & (a[:,stage]>=high)]='keep'
     return decisions
@@ -51,7 +52,7 @@ def flow_estimate(decisions):
     return {'shares':{name:float(np.mean(d==name)) for name in ('keep','cut','review')}}
 
 
-def _quality(y, decisions, weights=None):
+def branch_quality(y, decisions, weights=None):
     y=np.asarray(y)
     if y.shape!=decisions.shape or not np.isin(y,[0,1]).all():
         raise ValueError('aligned binary labels required')
@@ -64,7 +65,7 @@ def _quality(y, decisions, weights=None):
 def evaluate_three_way(labels, scores, policy):
     """Evaluate frozen decisions and common flow and quality metrics."""
     decisions = apply_three_way(scores, policy)
-    return decisions, {**flow_estimate(decisions)['shares'], **_quality(labels, decisions)}
+    return decisions, {**flow_estimate(decisions)['shares'], **branch_quality(labels, decisions)}
 
 
 def _lexicographic_min_index(*keys):
@@ -77,18 +78,30 @@ def _lexicographic_min_index(*keys):
     return int(active[0])
 
 
-def fit_three_way(labels, stage_oof_scores, *, x, y_max, basis, stage='dev', score_kind='stage_score'):
+def _boundaries(unique, strict):
+    if strict:
+        # Distinct thresholds may describe the same partition between observations.
+        unique = np.union1d(unique, np.nextafter(unique, np.inf))
+    return np.r_[-np.inf, unique, np.inf]
+
+
+def fit_three_way(labels, stage_oof_scores, *, x, y_max, basis, stage='dev',
+                  score_kind='stage_score', strict=False):
     """Exact maximum automatic share; each branch has its own reachable boundaries.
 
     A second stage is invoked only for first-stage review. Complete train-OOF
     scores for both stages permit exact policy search without binary-score mixing.
     Callers must obtain OOF scores with all upstream selection nested in train.
+    The nested profile uses strict bounds and requires both automatic branches
+    to be nonempty. Missing scores handled by this profile stay with the operator.
     """
     if (stage!='dev' or score_kind=='decision' or not basis.strip()
             or not 0<=x<=1 or not 0<=y_max<=1):
         raise ValueError('dev scores and explicit scenario basis required')
-    a=_scores(stage_oof_scores)
-    _quality(labels,np.full(len(a),'review'))
+    a=_scores(stage_oof_scores, complete=not strict)
+    if np.isinf(a).any():
+        raise ValueError('infinite stage scores are invalid')
+    branch_quality(labels,np.full(len(a),'review'))
     # Histogram over the two score ranks gives sufficient counts for every
     # routed rectangle. For fixed first-stage bounds, cut and keep constraints
     # depend on separate prefixes/suffixes of the routed second scores. A prefix
@@ -96,53 +109,78 @@ def fit_three_way(labels, stage_oof_scores, *, x, y_max, basis, stage='dev', sco
     # All first-stage boundary pairs are considered: O(u^2 v), O(uv) memory.
     y=np.asarray(labels, dtype=int)
     if a.shape[1]==1:
-        bounds=np.r_[-np.inf,np.unique(a[:,0]),np.inf]
-        order=np.argsort(a[:,0],kind='stable')
-        counts=np.searchsorted(a[order,0],bounds,side='left')
-        positives=np.r_[0,np.cumsum(y[order])][counts]
-        cut_valid=positives<=y_max*counts
-        keep_valid=y.sum()-positives>=x*(len(y)-counts)
-        low,high=np.where(cut_valid[:,None]&keep_valid[None,:]&
-                          (np.arange(len(bounds))[:,None]<=np.arange(len(bounds))[None,:]))
-        auto=counts[low]+len(y)-counts[high]
+        finite = np.flatnonzero(np.isfinite(a[:,0]))
+        order = finite[np.argsort(a[finite,0], kind='stable')]
+        bounds = _boundaries(np.unique(a[order,0]), strict)
+        counts = np.searchsorted(a[order,0], bounds, side='left')
+        positives = np.r_[0, np.cumsum(y[order])][counts]
+        keep_count = len(order) - counts
+        cut_valid = positives <= y_max * counts
+        keep_valid = positives[-1] - positives >= x * keep_count
+        if strict:
+            cut_valid &= counts > 0
+            keep_valid &= keep_count > 0
+        low, high = np.where(np.triu(cut_valid[:,None] & keep_valid[None,:], k=int(strict)))
+        if not len(low):
+            return None
+        auto = counts[low] + keep_count[high]
         chosen=_lexicographic_min_index(-auto,low,high)
         i,j=int(low[chosen]),int(high[chosen])
         return ThreeWayPolicy(((float(bounds[i]),float(bounds[j])),),x,y_max,basis,
                               float(auto[chosen]/len(y)))
-    unique=[np.unique(a[:,i]) for i in (0,1)]
-    bounds=[np.r_[-np.inf,u,np.inf] for u in unique]
-    ranks=[np.searchsorted(unique[i],a[:,i]) for i in (0,1)]
-    shape=tuple(map(len,unique))
-    histogram=np.zeros(shape,dtype=np.int64)
-    positives=np.zeros(shape,dtype=np.int64)
-    np.add.at(histogram,tuple(ranks),1)
-    np.add.at(positives,tuple(ranks),y)
-    offsets=[np.r_[0,np.arange(len(u)),len(u)] for u in unique]
+    # Missing first-stage scores never enter either stage. Missing second-stage
+    # scores count toward the route size but never toward cut or keep there.
+    first_valid = np.isfinite(a[:,0])
+    first, second = a[first_valid].T
+    target = y[first_valid]
+    unique = [np.unique(first), np.unique(second[np.isfinite(second)])]
+    bounds = [_boundaries(u, strict) for u in unique]
+    offsets = [np.searchsorted(u, b, side='left') for u, b in zip(unique, bounds, strict=True)]
+    first_rank = np.searchsorted(unique[0], first)
+    second_rank = np.searchsorted(unique[1], second)
+    shape = (len(unique[0]), len(unique[1]) + 1)
+    histogram = np.zeros(shape, dtype=np.int64)
+    positives = np.zeros_like(histogram)
+    np.add.at(histogram, (first_rank, second_rank), 1)
+    np.add.at(positives, (first_rank, second_rank), target)
+
     def cumulative(grid):
-        padded=np.pad(grid.cumsum(0).cumsum(1),((1,0),(1,0)))
-        return padded[np.ix_(*offsets)]
-    count,positive=cumulative(histogram),cumulative(positives)
-    n=len(a); total_positive=int(y.sum()); m=len(bounds[1])
-    index=np.arange(m)[None,:]
+        padded = np.pad(grid.cumsum(0).cumsum(1), ((1,0), (1,0)))
+        totals = padded[offsets[0], -1]
+        return padded[np.ix_(*offsets)], totals
+
+    count, first_count = cumulative(histogram)
+    positive, first_positive = cumulative(positives)
+    n = len(a)
+    m = len(bounds[1])
+    index = np.arange(m)[None,:]
     best_key=None; best=None
     for left in range(len(bounds[0])):
-        right=np.arange(left,len(bounds[0]))
-        routed=count[right,-1]-count[left,-1]
+        right=np.arange(left + int(strict),len(bounds[0]))
+        if not len(right):
+            continue
+        routed=first_count[right]-first_count[left]
         cut_count=count[right]-count[left]
         cut_positive=positive[right]-positive[left]
-        outside_cut=count[left,-1]; outside_cut_positive=positive[left,-1]
-        outside_keep=n-count[right,-1]
-        outside_keep_positive=total_positive-positive[right,-1]
+        outside_cut=first_count[left]; outside_cut_positive=first_positive[left]
+        outside_keep=len(first)-first_count[right]
+        outside_keep_positive=first_positive[-1]-first_positive[right]
         cut_valid=(cut_positive+outside_cut_positive <= y_max*(cut_count+outside_cut))
+        if strict:
+            cut_valid &= cut_count + outside_cut > 0
         # Encoding maximizes number cut, then minimizes lower boundary index.
         encoded=np.where(cut_valid,cut_count*(m+1)+(m-index),-1)
         prefix=np.maximum.accumulate(encoded,axis=1)
+        if strict:
+            prefix = np.pad(prefix[:, :-1], ((0, 0), (1, 0)), constant_values=-1)
         lower=m-(prefix % (m+1))
         best_cut=prefix//(m+1)
-        keep_count=routed[:,None]-cut_count
+        keep_count=cut_count[:, -1:] - cut_count
         keep_positive=(positive[right,-1]-positive[left,-1])[:,None]-cut_positive
         keep_valid=(keep_positive+outside_keep_positive[:,None] >=
                     x*(keep_count+outside_keep[:,None]))
+        if strict:
+            keep_valid &= keep_count + outside_keep[:,None] > 0
         automatic=outside_cut+outside_keep[:,None]+best_cut+keep_count
         valid=keep_valid & (prefix>=0)
         # Per-left vectorized winner; exact lexicographic tie order matches brute force.
@@ -181,20 +219,22 @@ def predict_frozen_three_way(model, texts, meta, policies, *, binary_scores):
         first=log.first_score.to_numpy(float)
         second=log.second_score.to_numpy(float).copy()
         binary_routed=np.isfinite(second)
+        if hasattr(model, "policy"):
+            binary_routed |= (first >= model.policy.low) & (first < model.policy.high)
         needed=np.zeros(len(texts),dtype=bool)
         for p in policies:
             if len(p.boundaries)!=2:
                 raise ValueError('inconsistent frozen stage counts')
             low,high=p.boundaries[0]
             needed |= (first>=low)&(first<high)
-        missing=np.flatnonzero(needed & ~np.isfinite(second))
+        missing=np.flatnonzero(needed & ~binary_routed)
         if len(missing):
             if hasattr(model,'stage_counts'):
                 model.stage_counts['llm']+=len(missing)
             from appeals.experiments.execution import planned
             values=np.asarray(planned("additional-second", "predict", len(missing), model.llm.predict_proba, [texts[i] for i in missing],
-                meta.iloc[missing].reset_index(drop=True)),float)
-            if values.shape!=(len(missing),) or not np.isfinite(values).all():
+                None),float)
+            if values.shape!=(len(missing),):
                 if hasattr(model,'stage_counts'):
                     model.stage_counts['llm_fallback']+=len(missing)
                 raise ValueError('incomplete second-stage responses')
@@ -287,7 +327,7 @@ def operating_points(artifact, *unprotected, **kwargs):
             raise ValueError('checkpoint decisions differ from frozen policy')
         records.append({'x':p.x,'y_max':p.y_max,'basis':p.basis,
                         **{k+'_share':v for k,v in flow_estimate(d)['shares'].items()},
-                        **_quality(labels,d)})
+                        **branch_quality(labels,d)})
     return pd.DataFrame(records)
 
 
@@ -305,4 +345,4 @@ def poststratified_metrics(labels, strata, decisions, target_sizes, *, assumptio
     if set(strata)-set(target_sizes):
         return {'status':'unavailable','reason':'incomplete target census'}
     weights=np.array([target_sizes[k]/np.sum(strata==k) for k in strata])
-    return {'status':'estimated_under_assumptions',**_quality(labels,d,weights)}
+    return {'status':'estimated_under_assumptions',**branch_quality(labels,d,weights)}

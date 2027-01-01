@@ -7,7 +7,7 @@ import pandas as pd
 from sklearn.model_selection import StratifiedGroupKFold
 from appeals.eval.routing import apply_routing, fit_routing
 from appeals.models.base import CostLog
-from appeals.experiments.execution import planned
+from appeals.experiments.execution import fit_metadata, planned
 
 
 class Hybrid:
@@ -48,12 +48,12 @@ class Hybrid:
                              if factory is not None else deepcopy(original))
                 op = 'lr_fit' if getattr(component, 'name', '') in {'encoder_lr', 'tfidf_lr'} else 'fit'
                 planned(prefix, op, len(train), component.fit, [texts[i] for i in train],
-                        labels[train], meta.iloc[train].reset_index(drop=True))
+                        labels[train], fit_metadata(component, meta.iloc[train]))
                 # Per-row costs are required for exact lexicographic policy selection.
                 for i in val:
                     before = deepcopy(component.cost)
                     prediction = np.asarray(planned(f'{stage}/oof', 'predict', 1, component.predict_proba,
-                                                    [texts[i]], meta.iloc[[i]].reset_index(drop=True)))
+                                                    [texts[i]], None))
                     if prediction.shape != (1,) or not np.isfinite(prediction).all():
                         raise ValueError('incomplete component OOF responses')
                     scores[i, stage] = prediction[0]
@@ -67,14 +67,14 @@ class Hybrid:
         self.oof_stage_scores = scores
         for stage, component in enumerate((self.cheap, self.llm)):
             op = 'lr_fit' if getattr(component, 'name', '') in {'encoder_lr', 'tfidf_lr'} else 'fit'
-            planned(f'{stage}/refit', op, len(texts), component.fit, texts, labels, meta)
+            planned(f'{stage}/refit', op, len(texts), component.fit, texts, labels, fit_metadata(component, meta))
         return self
 
-    def predict_proba(self, texts, meta):
+    def predict_proba(self, texts, meta, *, allow_missing=False):
         if self.policy is None:
             raise ValueError('routing policy has not been fitted')
-        first = np.asarray(planned('0', 'predict', len(texts), self.cheap.predict_proba, texts, meta), float)
-        if first.shape != (len(texts),) or not np.isfinite(first).all():
+        first = np.asarray(planned('0', 'predict', len(texts), self.cheap.predict_proba, texts, None), float)
+        if first.shape != (len(texts),) or np.isinf(first).any() or (not allow_missing and np.isnan(first).any()):
             raise ValueError('incomplete first-stage responses')
         routed = (first >= self.policy.low) & (first < self.policy.high)
         idx = np.flatnonzero(routed)
@@ -83,15 +83,20 @@ class Hybrid:
         self.stage_counts['llm'] += len(idx)
         if len(idx):
             values = np.asarray(planned('1', 'predict', len(idx), self.llm.predict_proba,
-                                        [texts[i] for i in idx], meta.iloc[idx].reset_index(drop=True)), float)
-            if values.shape != (len(idx),) or not np.isfinite(values).all():
+                                        [texts[i] for i in idx], None), float)
+            if values.shape != (len(idx),) or np.isinf(values).any() or (not allow_missing and np.isnan(values).any()):
                 self.stage_counts['llm_fallback'] += len(idx)
                 raise ValueError('incomplete second-stage responses')
             second[idx] = values
-        decision = apply_routing(first, second, self.policy)
+        missing = np.isnan(first) | (routed & np.isnan(second))
+        if missing.any():
+            decision = np.full(len(texts), np.nan)
+            decision[~missing] = apply_routing(first[~missing], second[~missing], self.policy)
+        else:
+            decision = apply_routing(first, second, self.policy)
         for i in range(len(texts)):
             self._stage_log.append({'id': meta.iloc[i]['id'], 'first_score': first[i],
-                                    'second_score': second[i], 'decision': int(decision[i])})
+                                    'second_score': second[i], 'decision': None if missing[i] else int(decision[i])})
         return decision
 
     @property

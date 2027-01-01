@@ -40,7 +40,7 @@ class CostLog:
 class Method(Protocol):
     """Метод классификации; оценка — P(ЦБ), `NaN` — отказ.
 
-    `meta` — столбцы `id, banks, category` тех же строк, что и `texts`. Конструктор принимает
+    Классификаторы получают `meta=None`. Гибрид использует группы для разбиения и ID для журнала. Конструктор принимает
     `settings` (`appeals.config.Settings`) и параметры из спецификации эксперимента.
     `frozen_state()` — всё, что фиксируется до отложенной выборки: хэши промптов, число и хэш
     примеров few-shot (не их ID), полоса гибрида и т. п.
@@ -49,8 +49,8 @@ class Method(Protocol):
     name: str
     cost: CostLog
 
-    def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame) -> Method: ...
+    def fit(self, texts: list[str], labels: np.ndarray, meta: pd.DataFrame | None) -> Method: ...
 
-    def predict_proba(self, texts: list[str], meta: pd.DataFrame) -> np.ndarray: ...
+    def predict_proba(self, texts: list[str], meta: pd.DataFrame | None) -> np.ndarray: ...
 
     def frozen_state(self) -> dict: ...

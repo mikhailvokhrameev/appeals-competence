@@ -219,13 +219,14 @@ def test_actual_zero_and_few_shot_share_outer_validation(settings, monkeypatch):
 
     dev = _synthetic_llm_frame(128)
     folds = build_nested_folds(dev, seed=42)[:2]
-    expected = [tuple(dev.iloc[fold['val_idx']].id.astype(str)) for fold in folds]
+    expected = [tuple(dev.iloc[fold['val_idx']].text) for fold in folds]
     held_out = set(expected)
     seen = {'llm_zero': [], 'llm_few': []}
     predict_proba = LLMPrompt.predict_proba
 
     def record(self, texts, meta):
-        ids = tuple(meta.id)
+        assert meta is None
+        ids = tuple(texts)
         if ids in held_out:
             assert set(texts).isdisjoint(self.examples_texts)
             assert len(self.examples) == self.k_shot

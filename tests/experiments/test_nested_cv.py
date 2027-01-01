@@ -140,3 +140,74 @@ def test_baseline_and_cascade_controls_predict_same_outer_positions(settings, mo
         for _, method_rows in rows.groupby("method"):
             assert list(zip(method_rows.repeat, method_rows.fold)) == coordinates
     assert set(cascade_rows.method) == {"cascade", "cascade_first_stage", "cascade_verify_all"}
+
+
+def test_nested_rejects_class_in_too_few_groups():
+    dev = synthetic_dev()
+    dev["label"] = (dev.group < 4).astype(int)
+    with pytest.raises(ValueError, match="5 groups per class"):
+        build_nested_folds(dev, seed=42)
+
+
+def test_nested_unequal_groups_cover_380_rows():
+    sizes = np.tile([1, 2, 3, 4], 38)
+    groups = np.repeat(np.arange(len(sizes)), sizes)
+    dev = pd.DataFrame(dict(id=np.arange(380), group=groups,
+                            label=groups // 4 % 2, banks=groups // 8 % 2))
+    folds = build_nested_folds(dev, seed=20261022, k_values=(4,))
+    again = build_nested_folds(dev, seed=20261022, k_values=(4,))
+    for repeat in range(3):
+        parts = [f for f in folds if f["repeat"] == repeat]
+        assert len(parts) == 5
+        assert sorted(i for f in parts for i in f["val_idx"]) == list(range(380))
+    for fold, other in zip(folds, again, strict=True):
+        np.testing.assert_array_equal(fold["val_idx"], other["val_idx"])
+        train = fold["train_idx"]
+        assert len(fold["inner_folds"]) == 5
+        checks = [train[val] for _, val in fold["inner_folds"]]
+        assert sorted(np.concatenate(checks)) == sorted(train)
+        for part in [fold["val_idx"], *checks]:
+            assert set(groups[part]).isdisjoint(groups[np.setdiff1d(dev.index, part)])
+            assert set(dev.label.iloc[part]) == {0, 1}
+        for (_, val), (_, second) in zip(fold["inner_folds"], other["inner_folds"], strict=True):
+            np.testing.assert_array_equal(val, second)
+
+
+@pytest.mark.parametrize("method", ["llm_few", "hybrid"])
+def test_query_few_shot_never_renders_examples_from_validation_groups(settings, monkeypatch, method):
+    import re
+
+    from appeals.experiments.execution import active_operation
+    from appeals.models.llm.client import FakeLLM
+
+    dev = synthetic_dev().iloc[:40].copy()
+    dev["text"] = dev.id.map(lambda idx: f"синтетический текст [{idx}]")
+    folds = build_nested_folds(dev, seed=42)
+    groups = dict(zip(dev.id, dev.group, strict=True))
+    original = FakeLLM.complete
+    seen = set()
+
+    def check_examples(self, messages, **kwargs):
+        query, = re.findall(r"синтетический текст \[(\d+)\]", messages[1]["content"])
+        examples = re.findall(r"синтетический текст \[(\d+)\]", messages[0]["content"])
+        assert len(set(examples)) == 4
+        key = active_operation()["key"].split("/")
+        outer = folds[int(key[2])]
+        forbidden = set(dev.iloc[outer["val_idx"]].group) | {groups[query]}
+        if key[3].startswith("candidate-"):
+            _, inner_val = outer["inner_folds"][int(key[4].removeprefix("fold-"))]
+            forbidden.update(dev.iloc[outer["train_idx"]].iloc[inner_val].group)
+        assert {groups[item] for item in examples}.isdisjoint(forbidden)
+        assert sorted(int(item) % 2 for item in examples) == [0, 0, 1, 1]
+        seen.add(query)
+        return original(self, messages, **kwargs)
+
+    monkeypatch.setattr(FakeLLM, "complete", check_examples)
+    settings = replace(settings, fake_backends=True)
+    few = {"method": "llm_few", "k_shot": 4, "scoring_mode": "votes", "seed": 20261023}
+    specs = [{**few, "example_selection": strategy} for strategy in ("random", "nearest")]
+    if method == "hybrid":
+        specs = [{"method": "hybrid", "cheap": {"method": "encoder_lr"}, "llm": spec} for spec in specs]
+    rows = evaluate_nested(dev, folds=folds, candidates=specs, settings=settings, beta=.5)
+    assert len(rows) == 15
+    assert seen == set(dev.id)

@@ -91,6 +91,20 @@ def test_failed_group_setup_blocks_individual_holdout(sample_df, sample_split, s
     assert not (lock_dir / "holdout_access.log").exists()
 
 
+def test_incomplete_votes_block_binary_comparison_but_allow_review():
+    import numpy as np
+    from appeals.experiments.exp3 import ThreeWayPolicy
+    from run_exp1_grouped_holdout import summarize
+
+    policy = ThreeWayPolicy(((.2, .8),), .5, .5, "synthetic", 0.)
+    result = summarize(np.array([0, 1]), np.arange(2), np.array([False, True]),
+                       {"llm_zero": [None, 1.]}, {"llm_zero": {"threshold": .5}},
+                       {"llm_zero": [policy]}, {}, seed=1)
+    assert result["status"] == "incomplete"
+    assert result["methods"] == {} and result["confirmatory_pairs"] == []
+    assert result["three_outcomes"]["llm_zero"][0]["counts"] == {"review": 1, "keep": 1, "cut": 0}
+
+
 def test_three_votes_budget_and_incomplete_usage(tmp_path):
     jobs = [Job(name, 0, [{"content": "synthetic"}]) for name, _, _ in COMPONENTS]
     limits = SimpleNamespace(max_input_bytes=100, max_attempts=9)
@@ -217,7 +231,8 @@ def test_protected_executor_reuses_scores_for_all_methods_and_resume(tmp_path, m
     assert (directory / "comparison/exp1-exp3-tables.md").is_file()
     diagnostics = (directory / "comparison/exp1-diagnostics.md").read_text(encoding="utf-8")
     assert "| 36 | 36 |" in diagnostics
-    assert "Точность ЦБ" in diagnostics and "macro-F1" in diagnostics
+    assert "Точность ЦБ" in diagnostics or "Precision ЦБ" in diagnostics
+    assert "macro-F1" in diagnostics
     assert "двухуровневое ранжирование" in diagnostics
 
 

@@ -106,7 +106,7 @@ def test_real_hybrid_runner_uses_three_way_route_outside_binary_band(
     from appeals.models.base import CostLog
     from appeals.eval.routing import RoutingPolicy
     from appeals.models import registry
-    labels=dict(zip(sample_df.id,sample_df.label))
+    labels=dict(zip(sample_df.text,sample_df.label))
     class Component:
         def __init__(self,second=False):
             self.second=second;self.cost=CostLog()
@@ -115,7 +115,7 @@ def test_real_hybrid_runner_uses_three_way_route_outside_binary_band(
         def predict_proba(self,texts,meta):
             if self.second:
                 self.cost.llm_calls+=len(texts)
-                return np.array([.9 if labels[i] else .1 for i in meta.id])
+                return np.array([.9 if labels[i] else .1 for i in texts])
             return np.full(len(texts),.5)
         def frozen_state(self):
             return {'score_kind':'uncalibrated_score','second':self.second}
@@ -137,11 +137,11 @@ def test_real_hybrid_runner_uses_three_way_route_outside_binary_band(
         if interrupt:
             original=harness._predict
             seen=[]
-            def fail(model,texts,meta):
+            def fail(model,texts,meta,**kwargs):
                 seen.extend(meta.id)
                 if len(seen)==3:
                     raise RuntimeError('synthetic counter interruption')
-                return original(model,texts,meta)
+                return original(model,texts,meta,**kwargs)
             with monkeypatch.context() as patch:
                 patch.setattr(harness,'_predict',fail)
                 with pytest.raises(RuntimeError):
@@ -153,9 +153,9 @@ def test_real_hybrid_runner_uses_three_way_route_outside_binary_band(
             assert partial['routing']['binary']['second_rows']==0
             assert all(p['second_rows']==2 for p in partial['routing']['three_way'])
             saved={r['id'] for r in partial['three_way']}
-            def resume(model,texts,meta):
+            def resume(model,texts,meta,**kwargs):
                 assert not set(meta.id)&saved
-                return original(model,texts,meta)
+                return original(model,texts,meta,**kwargs)
             monkeypatch.setattr(harness,'_predict',resume)
         result=harness.run_holdout(spec,dev,sample_df,sample_split,settings,tmp_path/'locks',n_boot=5)
     checkpoint=json.loads((result.three_way_artifact.reservation_directory/'scores.json').read_text())
